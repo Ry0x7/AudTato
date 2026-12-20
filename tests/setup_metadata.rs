@@ -21,7 +21,10 @@ fn read(rel: &str) -> String {
 }
 
 fn quoted_after<'a>(text: &'a str, marker: &str) -> &'a str {
-    let start = text.find(marker).unwrap_or_else(|| panic!("marker not found: {marker}")) + marker.len();
+    let start = text
+        .find(marker)
+        .unwrap_or_else(|| panic!("marker not found: {marker}"))
+        + marker.len();
     let end = text[start..].find('"').expect("closing quote not found") + start;
     &text[start..end]
 }
@@ -34,8 +37,17 @@ fn setup_script_names_chryypt_publisher_with_copyright() {
         "AppCopyright=Copyright (c) 2026 Chryypt",
         "AppPublisherURL=https://audtato.ry0x7.dev/",
         "AppSupportURL=https://audtato.ry0x7.dev/",
+        "VersionInfoVersion={#MyAppVersion}.0",
+        "VersionInfoProductVersion={#MyAppVersion}.0",
+        "VersionInfoCompany=Chryypt",
+        "VersionInfoCopyright=Copyright (c) 2026 Chryypt",
+        "VersionInfoDescription={#MyAppName} Setup",
+        "VersionInfoProductName={#MyAppName}",
     ] {
-        assert!(iss.contains(required), "AudTatoSetup.iss missing: {required}");
+        assert!(
+            iss.contains(required),
+            "AudTatoSetup.iss missing: {required}"
+        );
     }
 }
 
@@ -45,7 +57,10 @@ fn setup_default_version_matches_cargo_version() {
     let iss_version = quoted_after(&iss, "#define MyAppVersion \"");
     let cargo = read("Cargo.toml");
     let cargo_version = quoted_after(&cargo, "version = \"");
-    assert_eq!(iss_version, cargo_version, "setup default version must match Cargo.toml");
+    assert_eq!(
+        iss_version, cargo_version,
+        "setup default version must match Cargo.toml"
+    );
 }
 
 #[test]
