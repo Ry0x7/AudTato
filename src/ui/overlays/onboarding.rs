@@ -13,7 +13,9 @@ use gpui::{
 };
 use tracing::warn;
 
-use crate::audio::app_routing::{classify_virtual_sink, detect_virtual_sink_summary};
+use crate::audio::app_routing::{
+    classify_virtual_sink, detect_virtual_sink_summary, VirtualSinkProvider,
+};
 use crate::domain::models::{
     AudioDeviceInfo, AudioDirection, BananaBus, ChannelId, ChannelKind, CustomMixPatch,
     DualOutputMode, InputChannelMode, MixId, MixKind, MixerState, VoicePreset,
@@ -24,10 +26,12 @@ use crate::system::state_store::{
     default_state_path, flush_mixer_state, load_workspace_snapshot, save_workspace_snapshot,
     MixerWorkspace,
 };
+use crate::system::vst_chains::VST_HOST_GUIDES;
 use crate::ui::components::controls::{button, primary_button, segmented, switch, ViewAction};
 use crate::ui::design::icons::{
-    brand_mark, icon, AUDIOPHILE_WAVE, BROADCAST, CHECK, FOLDER, GLOBE, HEADPHONES, IEM_EARPHONE,
-    MICROPHONE, REFRESH, SLIDERS, SPARKLES, SPEAKERS_DUAL, WAVE,
+    brand_mark, icon, ALERT_TRIANGLE, AUDIOPHILE_WAVE, BROADCAST, CHECK, CHEVRON_DOWN, DOWNLOAD,
+    FOLDER, GLOBE, HEADPHONES, HELP_CIRCLE, IEM_EARPHONE, MICROPHONE, REFRESH, ROUTING,
+    SHIELD_CHECK, SLIDERS, SPEAKERS_DUAL, WAVE,
 };
 use crate::ui::design::theme::{alpha, modal_shadows, opaque, specular_top_rim, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
@@ -152,11 +156,13 @@ impl TransitionPath {
 
     const fn blurb(self) -> &'static str {
         match self {
-            Self::WaveLink => "Matrix mixer, Wave Charcoal theme and Easy Discord MicFX.",
-            Self::Voicemeeter => {
-                "Banana / Potato: Console strips, full DSP and 1-click .xml import."
+            Self::WaveLink => {
+                "Grid mixer with Wave Charcoal theme. Reuses Wave Link virtual devices."
             }
-            Self::Fresh => "Pick your favorite mixer layout and configure outputs cleanly.",
+            Self::Voicemeeter => {
+                "1-screen Potato console (A1-A5 / B1-B3) plus 1-click .xml import."
+            }
+            Self::Fresh => "Start clean and pick either the Wave Link grid or Potato console.",
         }
     }
 
@@ -190,6 +196,26 @@ pub struct OnboardingState {
     pub load_voicemeeter_potato: bool,
     /// Automatically separate running audio apps onto individual channels on finish.
     pub auto_separate_apps: bool,
+    /// Expands the "Where do I get this file?" path guide for optional Mic VST Chain import.
+    pub vst_guide_expanded: bool,
+}
+
+/// True when onboarding should prominently warn the user not to uninstall Voicemeeter / Wave Link.
+pub(crate) fn should_show_keep_virtual_audio_warning(
+    path: TransitionPath,
+    devices: &[AudioDeviceInfo],
+) -> bool {
+    path != TransitionPath::Fresh || has_reusable_virtual_host_devices(devices)
+}
+
+/// True when Wave Link or Voicemeeter virtual devices are currently detected on the host.
+pub(crate) fn has_reusable_virtual_host_devices(devices: &[AudioDeviceInfo]) -> bool {
+    devices.iter().any(|d| {
+        matches!(
+            classify_virtual_sink(d),
+            Some(VirtualSinkProvider::ElgatoWaveLink | VirtualSinkProvider::Voicemeeter)
+        )
+    })
 }
 
 impl OnboardingState {
@@ -278,6 +304,7 @@ impl OnboardingState {
             setup_micfx: true,
             load_voicemeeter_potato: false,
             auto_separate_apps: settings.auto_separate_apps_on_launch,
+            vst_guide_expanded: false,
         }
     }
 
@@ -328,6 +355,7 @@ impl MixerView {
         self.fx_sheet = None;
         self.sheet_nonce = self.sheet_nonce.wrapping_add(1);
         self.reset_wizard_scroll();
+        self.refresh_detected_migration_files();
         self.onboarding = Some(OnboardingState::new(
             &self.devices,
             &self.state,
@@ -359,6 +387,7 @@ impl MixerView {
         };
         self.sync_meter_visibility_flag();
         self.settings.onboarding_completed = true;
+        self.settings.quickstart_tips_dismissed = false;
 
         let state_path = default_state_path();
         let enable_vm_mode = wiz.path == TransitionPath::Voicemeeter
@@ -450,9 +479,9 @@ impl MixerView {
         }
         let msg = match micfx_hint {
             Some(hint) => {
-                format!("You're all set — in Discord / OBS pick \"{hint}\" as your Input Device.")
+                format!("You're all set. In Discord / OBS pick \"{hint}\" as your Input Device.")
             }
-            None => "You're all set — happy mixing.".to_owned(),
+            None => "You're all set. Happy mixing.".to_owned(),
         };
         self.push_toast(msg, ToastKind::Success, cx);
     }
@@ -466,17 +495,17 @@ impl MixerView {
             0 => (
                 WAVE,
                 "Welcome to AudTato",
-                "Coming from Wave Link or Voicemeeter? Pick your path and AudTato sets up the rest.",
+                "Let's get your headphones, mic, and apps wired up in under a minute.",
             ),
             1 => (
                 HEADPHONES,
-                "Listening & Dual Output",
-                "Pick your headphones / IEMs, optional desktop speakers and playback fidelity.",
+                "Where Do You Listen?",
+                "Pick your real headphones, IEMs, or speakers (not a virtual cable). My Mix plays here.",
             ),
             2 => (
                 MICROPHONE,
-                "Microphone & Discord MicFX",
-                "Choose your mic, input mode, and voice preset, then send it to Discord or OBS.",
+                "Microphone & Optional Extras",
+                "Pick your real mic and a voice preset. VST import and Discord MicFX below are optional.",
             ),
             _ => (
                 CHECK,
@@ -674,8 +703,54 @@ impl MixerView {
         )
     }
 
-    /// Step 0: Wave Link / Voicemeeter / Fresh path cards plus that path's quick options.
+    /// Step 0: plain-English "How AudTato works" explainer, keep-virtual-audio warning,
+    /// Wave Link / Voicemeeter / Fresh path cards, and that path's quick options.
     fn wizard_step_path(&self, wiz: &OnboardingState, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let how_it_works = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(section_label("How AudTato works", p))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .child(explainer_mini_card(
+                        SLIDERS,
+                        "Channels",
+                        "Each app (Discord, Spotify, Games) and your mic gets its own volume slider.",
+                        p,
+                    ))
+                    .child(explainer_mini_card(
+                        HEADPHONES,
+                        "My Mix & Stream",
+                        "My Mix goes to your headphones. Stream Mix goes to OBS or recordings.",
+                        p,
+                    ))
+                    .child(explainer_mini_card(
+                        ROUTING,
+                        "App Separation",
+                        "Virtual audio sinks keep apps separate so nothing plays twice.",
+                        p,
+                    )),
+            );
+
+        let keep_virtual_banner = if should_show_keep_virtual_audio_warning(wiz.path, &self.devices)
+        {
+            warning_callout(
+                "Important: Keep Voicemeeter / Wave Link installed",
+                "Do not uninstall them. Just close the old app and turn off its auto-start. AudTato reuses their virtual audio devices to separate your apps cleanly with zero echo. Only uninstall them if you install free VB-Cable instead.",
+                p,
+            )
+        } else {
+            note(
+                SHIELD_CHECK,
+                "Using Voicemeeter or Wave Link? Do not uninstall them. Just close them so AudTato can reuse their virtual audio devices for clean app separation.",
+                p,
+            )
+        };
+
         let mut cards = div().flex_none().flex().gap(px(10.0));
         for path in TransitionPath::ALL {
             cards = cards.child(
@@ -697,8 +772,8 @@ impl MixerView {
             TransitionPath::WaveLink => {
                 options = options
                     .child(note(
-                        SPARKLES,
-                        "Familiar on day one: Matrix mixer + Wave Charcoal theme, and your mic is auto-wired to Discord / OBS when a loopback cable is present.",
+                        SHIELD_CHECK,
+                        "Familiar on day one: grid mixer + Wave Charcoal theme. Keep Wave Link installed (closed) so AudTato reuses its virtual devices for per-app separation.",
                         p,
                     ))
                     .child(labeled_row(
@@ -731,7 +806,7 @@ impl MixerView {
                     imports = imports.child(
                         button(
                             ElementId::Name(format!("wiz-vm-import-{idx}").into()),
-                            Some(SPARKLES),
+                            Some(DOWNLOAD),
                             format!("Import {name}"),
                             p,
                         )
@@ -747,7 +822,7 @@ impl MixerView {
                 options = options
                     .child(note(
                         SLIDERS,
-                        "1-screen Potato console with 3 Hardware + 3 Virtual strips and A1–A5 / B1–B3 buses. Load Potato directly or import your .xml.",
+                        "1-screen Potato console with 3 Hardware + 3 Virtual strips and A1-A5 / B1-B3 buses. Keep Voicemeeter installed (closed) and load Potato or import your .xml.",
                         p,
                     ))
                     .child(labeled_row(
@@ -801,7 +876,9 @@ impl MixerView {
         div()
             .flex()
             .flex_col()
-            .gap(px(14.0))
+            .gap(px(12.0))
+            .child(how_it_works)
+            .child(keep_virtual_banner)
             .child(cards)
             .child(options)
     }
@@ -1086,6 +1163,17 @@ impl MixerView {
             }
         }
 
+        let default_is_virtual = outputs
+            .iter()
+            .any(|d| d.is_default && is_virtual_endpoint(d));
+        let virtual_default_note = default_is_virtual.then(|| {
+            note(
+                SHIELD_CHECK,
+                "Physical headphones and speakers are listed first so AudTato sends your mix to real hardware, not back into a virtual device.",
+                p,
+            )
+        });
+
         let audiophile_card = div()
             .flex_none()
             .p(px(12.0))
@@ -1133,7 +1221,7 @@ impl MixerView {
                         div()
                             .text_size(px(TEXT_CAPTION))
                             .text_color(p.text_secondary)
-                            .child("Bit-transparent 0 dB listening: bypasses coloration on music/listening channels, prefers 48/96 kHz low-jitter playback & optional Exclusive WASAPI"),
+                            .child("Bit-transparent 0 dB listening: skips extra effects on music channels and prefers 48/96 kHz playback."),
                     ),
             )
             .child(switch(
@@ -1157,6 +1245,7 @@ impl MixerView {
             .child(mode_row)
             .children(dual_slots)
             .children(listen_row)
+            .children(virtual_default_note)
             .child(list)
             .child(audiophile_card)
     }
@@ -1273,7 +1362,7 @@ impl MixerView {
         };
         let xlr_row = labeled_row(
             "Mic Input Mode",
-            Some("Stereo fits headset/USB/laptop mics; Left/Right isolates a 2-ch interface jack."),
+            Some("Use Stereo for USB or headset mics. Pick Left or Right only if a 2-channel XLR interface plays in one ear."),
             segmented(
                 "wiz-xlr-mode",
                 MIC_INPUT_MODES
@@ -1313,23 +1402,105 @@ impl MixerView {
             .child(mic_list)
             .child(xlr_row)
             .child(preset_row)
-            .child(labeled_row(
-                "Mic VST Chain",
-                Some("Bring plugins over from Cantabile, Wave Link or Light Host."),
+            .child(self.wizard_vst_import_card(wiz, p, cx))
+            .child(self.wizard_micfx_card(wiz, p, cx))
+    }
+
+    /// Optional Mic VST Chain migration card with lazy config auto-detection and a path guide.
+    fn wizard_vst_import_card(
+        &self,
+        wiz: &OnboardingState,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut actions = div().flex().flex_wrap().items_center().gap(px(8.0));
+        for (idx, found) in self.detected_vst_chains.iter().enumerate() {
+            let label = format!("Import {} ({})", found.host, found.file_name);
+            let import_path = found.path.clone();
+            actions = actions.child(
                 button(
-                    "wiz-import-vst-chain",
-                    Some(FOLDER),
-                    "Import Mic VST Chain…",
+                    ElementId::Name(format!("wiz-vst-auto-{idx}").into()),
+                    Some(DOWNLOAD),
+                    label,
                     p,
                 )
-                .on_click(cx.listener(|view, _, _, cx| {
+                .on_click(cx.listener(move |view, _, _, cx| {
                     if let Some(id) = view.mic_or_first_channel_id() {
-                        view.pick_and_import_vst_chain(id, cx);
+                        view.import_vst_chain_file(id, import_path.clone(), cx);
                     }
                 })),
-                p,
-            ))
-            .child(self.wizard_micfx_card(wiz, p, cx))
+            );
+        }
+        actions = actions
+            .child(
+                button("wiz-import-vst-chain", Some(FOLDER), "Browse file...", p).on_click(
+                    cx.listener(|view, _, _, cx| {
+                        if let Some(id) = view.mic_or_first_channel_id() {
+                            view.pick_and_import_vst_chain(id, cx);
+                        }
+                    }),
+                ),
+            )
+            .child(
+                button(
+                    "wiz-vst-guide-toggle",
+                    Some(if wiz.vst_guide_expanded {
+                        CHEVRON_DOWN
+                    } else {
+                        HELP_CIRCLE
+                    }),
+                    "Where do I get this file?",
+                    p,
+                )
+                .on_click(cx.listener(|v, _, _, cx| {
+                    v.update_wizard(cx, |w| w.vst_guide_expanded = !w.vst_guide_expanded);
+                })),
+            );
+
+        div()
+            .flex_none()
+            .p(px(12.0))
+            .rounded(px(RADIUS_CARD))
+            .bg(p.bg_elevated)
+            .border_1()
+            .border_color(p.border_subtle)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(TEXT_CONTROL))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("Migrate Mic VST Plugins"),
+                    )
+                    .child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(1.5))
+                            .rounded(px(RADIUS_PILL))
+                            .bg(p.bg_inset)
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_muted)
+                            .child("Optional"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(TEXT_CAPTION))
+                    .text_color(p.text_secondary)
+                    .child("Skip this if you do not use external VST plugins. AudTato's Voice Presets above already handle noise removal and EQ."),
+            )
+            .child(actions)
+            .when(wiz.vst_guide_expanded, |d| d.child(vst_host_guide_box(p)))
     }
 
     /// Easy Discord / OBS MicFX: opt-in wiring when a two-way cable exists, otherwise a
@@ -1379,7 +1550,7 @@ impl MixerView {
                         .flex()
                         .items_center()
                         .gap(px(10.0))
-                        .child(title("Auto-create MicFX mix for Discord / OBS"))
+                        .child(title("Auto-create MicFX for Discord / OBS"))
                         .child(switch(
                             "wiz-micfx-sw",
                             wiz.setup_micfx,
@@ -1390,26 +1561,26 @@ impl MixerView {
                         )),
                 )
                 .when(wiz.setup_micfx, |d| {
-                    d.child(caption(format!("1. AudTato MicFX → {}", sink.name)))
-                        .child(caption(format!("2. Discord Input Device → {hint}")))
+                    d.child(caption(format!("1. AudTato MicFX -> {}", sink.name)))
+                        .child(caption(format!("2. Discord Input Device -> {hint}")))
                 })
                 .child(
                     div()
                         .text_size(px(TEXT_CAPTION))
                         .text_color(p.text_muted)
-                        .child("1 VB-Cable is all you need — playback apps use Windows Process Loopback. Only your mic goes to MicFX, so friends never hear echo."),
+                        .child("1 VB-Cable is all you need. Playback apps use Windows Process Loopback, and only your mic goes to MicFX so friends never hear echo."),
                 )
             }
             None => {
                 let elgato = self.devices.iter().any(|d| d.is_elgato_virtual);
                 card.child(title("Easy Discord / OBS MicFX"))
                     .child(caption(
-                        "No two-way loopback cable found yet. Install the free VB-Cable, then click Refresh Devices — 1 VB-Cable is all you need."
+                        "No two-way loopback cable found yet. Install the free VB-Cable, then click Refresh Devices. 1 VB-Cable is all you need."
                             .to_owned(),
                     ))
                     .when(elgato, |d| {
                         d.child(caption(
-                            "Elgato Virtual Audio endpoints are one-way without Wave Link running, so they can't carry MicFX."
+                            "Keep Wave Link installed (closed) for per-app separation. Elgato devices are one-way without Wave Link running, so for Discord/OBS MicFX install 1 free VB-Cable and click Refresh Devices."
                                 .to_owned(),
                         ))
                     })
@@ -1510,9 +1681,46 @@ impl MixerView {
                     .discord_capture_hint()
                     .unwrap_or_else(|| sink.name.clone())
             ),
-            (Some(_), false) => "Off — set it up anytime from Routing".to_owned(),
-            (None, _) => "Not set up — no loopback cable (get VB-Cable from Routing)".to_owned(),
+            (Some(_), false) => "Off. Set it up anytime from Routing.".to_owned(),
+            (None, _) => "Not set up. No two-way loopback cable found (get VB-Cable from Routing)."
+                .to_owned(),
         };
+
+        let next_steps = div()
+            .flex_none()
+            .p(px(12.0))
+            .rounded(px(RADIUS_CARD))
+            .bg(p.bg_inset)
+            .border_1()
+            .border_color(p.border_subtle)
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .text_size(px(TEXT_CONTROL))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_primary)
+                    .child("What to do right after clicking Start Mixing"),
+            )
+            .child(
+                div()
+                    .text_size(px(TEXT_CAPTION))
+                    .text_color(p.text_secondary)
+                    .child("1. Close Wave Link or Voicemeeter if running (keep them installed for virtual audio)."),
+            )
+            .child(
+                div()
+                    .text_size(px(TEXT_CAPTION))
+                    .text_color(p.text_secondary)
+                    .child("2. Use + Create channel or Routing -> Auto-Separate Apps to give running apps their own faders."),
+            )
+            .child(
+                div()
+                    .text_size(px(TEXT_CAPTION))
+                    .text_color(p.text_secondary)
+                    .child("3. Press F1 anytime for the guide or to re-run this Setup Wizard."),
+            );
 
         div()
             .flex()
@@ -1522,6 +1730,7 @@ impl MixerView {
             .child(review_row(SPEAKERS_DUAL, "Outputs", out, p))
             .child(review_row(MICROPHONE, "Microphone", mic, p))
             .child(review_row(BROADCAST, "Discord MicFX", micfx, p))
+            .child(next_steps)
     }
 }
 
@@ -1579,6 +1788,134 @@ fn note(glyph: IconName, text: &'static str, p: &Palette) -> Div {
                 .text_color(p.text_secondary)
                 .child(text),
         )
+}
+
+/// Prominent amber warning callout used for "Keep Voicemeeter / Wave Link installed".
+fn warning_callout(title: &'static str, body: &'static str, p: &Palette) -> Div {
+    div()
+        .flex_none()
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(RADIUS_CARD))
+        .bg(alpha(p.warn, 0.11))
+        .border_1()
+        .border_color(alpha(p.warn, 0.45))
+        .flex()
+        .items_start()
+        .gap(px(10.0))
+        .child(div().pt(px(1.0)).child(icon(ALERT_TRIANGLE, 16.0, p.warn)))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(TEXT_CONTROL))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_primary)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(TEXT_CAPTION))
+                        .line_height(px(16.0))
+                        .text_color(p.text_secondary)
+                        .child(body),
+                ),
+        )
+}
+
+/// Compact 3-up explainer card for Step 0 ("How AudTato works").
+fn explainer_mini_card(
+    glyph: IconName,
+    title: &'static str,
+    body: &'static str,
+    p: &Palette,
+) -> Div {
+    div()
+        .flex_1()
+        .min_w(px(0.0))
+        .p(px(10.0))
+        .rounded(px(RADIUS_CONTROL))
+        .bg(p.bg_inset)
+        .border_1()
+        .border_color(p.border_subtle)
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(icon(glyph, 13.0, p.accent))
+                .child(
+                    div()
+                        .text_size(px(TEXT_CAPTION))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_primary)
+                        .child(title),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(10.5))
+                .line_height(px(14.5))
+                .text_color(p.text_secondary)
+                .child(body),
+        )
+}
+
+/// Expandable guide box showing exact Windows paths and file types for VST chain imports.
+pub(crate) fn vst_host_guide_box(p: &Palette) -> Div {
+    let mut box_el = div()
+        .flex_none()
+        .p(px(10.0))
+        .rounded(px(RADIUS_CONTROL))
+        .bg(p.bg_inset)
+        .border_1()
+        .border_color(p.border_subtle)
+        .flex()
+        .flex_col()
+        .gap(px(7.0));
+    for guide in VST_HOST_GUIDES {
+        box_el = box_el.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(TEXT_CAPTION))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
+                                .child(guide.host),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(p.text_muted)
+                                .child(format!("{}  |  {}", guide.extensions, guide.location)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(p.text_secondary)
+                        .child(guide.how_to_get),
+                ),
+        );
+    }
+    box_el
 }
 
 /// Review summary line: glyph badge, label, chosen value.
@@ -2075,5 +2412,47 @@ mod tests {
         );
         assert!(!wiz.dual_output, "Voicemeeter uses independent A1-A5 buses");
         assert!(!wiz.auto_separate_apps);
+    }
+
+    #[test]
+    fn onboarding_vst_guide_defaults_collapsed_and_keep_virtual_warning_triggers() {
+        let state = MixerState::default_studio();
+        let settings = UserSettings::default();
+        let wiz = OnboardingState::new(&[], &state, UiMode::Simple, &settings);
+        assert!(!wiz.vst_guide_expanded);
+
+        // Fresh with no virtual devices does not trigger the prominent amber banner.
+        assert!(!should_show_keep_virtual_audio_warning(
+            TransitionPath::Fresh,
+            &[]
+        ));
+        // Wave Link and Voicemeeter paths always show the warning.
+        assert!(should_show_keep_virtual_audio_warning(
+            TransitionPath::WaveLink,
+            &[]
+        ));
+        assert!(should_show_keep_virtual_audio_warning(
+            TransitionPath::Voicemeeter,
+            &[]
+        ));
+        // Fresh path with Wave Link or Voicemeeter devices installed also shows the warning.
+        let wl = [output(
+            "wl-1",
+            "Wave Link System (Elgato Virtual Audio)",
+            true,
+        )];
+        let vm = [output(
+            "vm-1",
+            "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)",
+            false,
+        )];
+        assert!(should_show_keep_virtual_audio_warning(
+            TransitionPath::Fresh,
+            &wl
+        ));
+        assert!(should_show_keep_virtual_audio_warning(
+            TransitionPath::Fresh,
+            &vm
+        ));
     }
 }

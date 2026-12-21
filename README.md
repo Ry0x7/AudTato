@@ -31,9 +31,9 @@ Want portable? Get the [zip](https://github.com/Ry0x7/AudTato/releases/download/
 - Portable backup export/import and automatic migration from AudLink.
 - A local [control API](./docs/ARCHITECTURE.md#control-api) for Stream Deck and scripts.
 
-### Sending a mix to Discord or OBS
+### Virtual audio and Discord or OBS
 
-That needs a virtual output. If Wave Link, Voicemeeter or Sonar is installed, AudTato can use its devices with that app closed. Otherwise install the free [VB-Cable](https://vb-audio.com/Cable/), click **Refresh Devices** on the Routing page, then **Route Stream Mix**.
+Do not uninstall Wave Link, Voicemeeter, or Sonar. Just close them and turn off auto-start so AudTato can reuse their virtual audio devices for clean per-app separation and routing. Otherwise install the free [VB-Cable](https://vb-audio.com/Cable/), click **Refresh Devices** on the Routing page, then **Route Stream Mix**.
 
 ## Compared
 

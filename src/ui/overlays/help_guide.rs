@@ -14,8 +14,8 @@ use gpui::{
 use crate::ui::components::controls::{button, primary_button, segmented, ViewAction};
 use crate::ui::design::icons::{
     brand_mark, icon, AUDIOPHILE_WAVE, EQ_BANDS, FOLDER, GEAR, GLOBE, HEADPHONES, LAYOUT_MATRIX,
-    MICROPHONE, MIXER, PAD_GRID, PLUG, PLUS, ROUTING, SHIELD_CHECK, SLIDERS, SPARKLES,
-    SPEAKERS_DUAL, SPECTRUM_BARS, SUN, TAPE_REEL, WAVE, WAVEFORM,
+    MICROPHONE, MIXER, PAD_GRID, PLUG, PLUS, ROUTING, SHIELD_CHECK, SLIDERS, SPEAKERS_DUAL,
+    SPECTRUM_BARS, SUN, TAPE_REEL, WAVE, WAVEFORM,
 };
 use crate::ui::design::theme::{modal_shadows, opaque, specular_top_rim, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL};
@@ -50,7 +50,7 @@ const QUICK_START: [HelpCard; 8] = [
     card(SLIDERS, "My Mix vs Stream Mix", "Every channel has two faders: My Mix is what you hear, Stream Mix is what your audience and recordings hear. Link them to move both together."),
     card(LAYOUT_MATRIX, "Wave Link & Potato", "Switch between the calm Wave Link routing matrix and the Voicemeeter Potato studio console right from the Mixer header. Each workspace keeps its own strips, routing and settings."),
     card(HEADPHONES, "Hearing", "The Hearing switch picks what reaches your ears: My Mix, Stream, or Both. Press Space to cycle from anywhere in the console."),
-    card(PLUS, "Add a channel", "+ Add Channel captures a running app, a microphone or a device loopback. Real app logos show which program is which."),
+    card(PLUS, "Add a channel", "Click + Create channel or Routing -> Auto-Separate Apps to give a running app, mic, or device its own fader. Real app logos show which program is which."),
     card(MIXER, "Per-App Sub-Mixer", "Virtual strips in Potato show live per-app sliders inline or as a compact Apps pill. Click Open to manage all routed apps in the roomy Apps Modal."),
     card(SUN, "17 Themes", "From Obsidian Pro and Wave Charcoal to Catppuccin, Nord and Dracula, plus custom accent colors. Pick one under Settings."),
     card(SHIELD_CHECK, "Saved State & Updates", "Channels, routing and FX are saved atomically and restored on launch. Update checks stay off until you opt in under Settings."),
@@ -68,7 +68,7 @@ const MIXER_AUDIO: [HelpCard; 6] = [
 const FX_SPATIAL: [HelpCard; 7] = [
     card(EQ_BANDS, "8-Band EQ", "A high-pass filter plus an 8-band visual EQ with a live response curve."),
     card(SPECTRUM_BARS, "32-Band FFT", "A real-time 32-band spectrum analyzer shows what the selected channel is doing."),
-    card(SPARKLES, "Noise Removal", "RNNoise neural suppression removes fans, keyboards and room hum from your mic."),
+    card(SHIELD_CHECK, "Noise Removal", "RNNoise neural suppression removes fans, keyboards and room hum from your mic."),
     card(MICROPHONE, "De-Esser & Dynamics", "Split-band de-essing tames harsh S sounds; gate, compressor and limiter keep levels steady."),
     card(WAVEFORM, "Tone / Pan Pad", "Drag one point to warm or brighten a source and place it left or right."),
     card(GLOBE, "3D / 8D Spatial", "Intellipan places a source around your head; the 8D presets orbit it slowly or spin it club-style."),
@@ -77,7 +77,7 @@ const FX_SPATIAL: [HelpCard; 7] = [
 
 const VIRTUAL_SINKS: [HelpCard; 4] = [
     card(ROUTING, "Per-App Capture", "Windows Process Loopback captures a single app's audio with no driver install, so it is anti-cheat safe."),
-    card(SHIELD_CHECK, "Existing Sinks, Auto-Detected", "Wave Link, Voicemeeter, VB-Cable and Sonar virtual devices are recognized and offered for per-app routing."),
+    card(SHIELD_CHECK, "Existing Sinks, Auto-Detected", "Do not uninstall Wave Link, Voicemeeter, or Sonar. Just close them and disable auto-start so AudTato can reuse their virtual audio devices for clean app separation."),
     card(MICROPHONE, "Discord & OBS MicFX", "The Setup Wizard builds a MicFX mix that carries only your processed mic into a virtual cable. Pick that cable as the input in Discord or OBS."),
     card(PLUG, "One VB-Cable Is Enough", "Playback apps use Windows Process Loopback, so a single free VB-Cable covers Discord and OBS MicFX. No extra drivers needed."),
 ];

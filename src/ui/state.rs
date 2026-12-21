@@ -57,6 +57,7 @@ use crate::system::state_store::{
 };
 use crate::system::updater::ReleaseInfo;
 use crate::system::voicemeeter::detect_voicemeeter_xml_paths;
+use crate::system::vst_chains::{detect_vst_chain_paths, DetectedVstChain};
 use crate::ui::components::app_avatar::{
     clear_negative_process_cache, render_image_for_process, snapshot_window_titles,
 };
@@ -360,6 +361,8 @@ pub struct MixerView {
     pub(crate) draft_safe_buffer_mode: bool,
     pub(crate) vst_path_draft: String,
     pub(crate) detected_voicemeeter_xmls: Vec<PathBuf>,
+    pub(crate) detected_vst_chains: Vec<DetectedVstChain>,
+    pub(crate) settings_vst_guide_open: bool,
     pub(crate) detected_legacy_installs: Vec<LegacyAppInstallation>,
 
     // Single-line text input state
@@ -596,6 +599,7 @@ impl MixerView {
         let draft_safe_buffer_mode = settings.safe_buffer_mode;
         let mini_mode = settings.mini_mode;
         let detected_voicemeeter_xmls = detect_voicemeeter_xml_paths();
+        let detected_vst_chains = detect_vst_chain_paths();
         let detected_legacy_installs = detect_legacy_installations();
 
         let mut view = Self {
@@ -686,6 +690,8 @@ impl MixerView {
             draft_safe_buffer_mode,
             vst_path_draft: String::new(),
             detected_voicemeeter_xmls,
+            detected_vst_chains,
+            settings_vst_guide_open: false,
             detected_legacy_installs,
             focused_field: None,
             source_search: String::new(),
@@ -1171,41 +1177,19 @@ impl MixerView {
             .map(|c| c.id)
     }
 
-    /// Picks a Cantabile / Wave Link / Light Host / JSON plugin chain (max 2 MiB) and appends
-    /// every plugin found in the scanned catalog onto `channel_id`, scanning first if needed.
-    pub(crate) fn pick_and_import_vst_chain(
+    /// Imports a Cantabile / Wave Link / Light Host / JSON plugin chain file (max 2 MiB)
+    /// and appends every plugin found in the scanned catalog onto `channel_id`.
+    pub(crate) fn import_vst_chain_file(
         &mut self,
         channel_id: ChannelId,
+        path: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Select Cantabile / Wave Link / Light Host plugin chain".into()),
-        });
         let service = self.service.clone();
         let catalog = self.plugin_catalog.clone().filter(|c| !c.is_empty());
         let scan_dirs = self.settings.vst_scan_paths.clone();
         let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let path = match rx.await {
-                Ok(Ok(Some(mut paths))) => match paths.pop() {
-                    Some(path) => path,
-                    None => return,
-                },
-                Ok(Err(err)) => {
-                    let _ = this.update(cx, |view, cx| {
-                        view.push_toast(
-                            format!("Could not open file picker: {err}"),
-                            ToastKind::Error,
-                            cx,
-                        );
-                    });
-                    return;
-                }
-                _ => return,
-            };
             let result = bg
                 .spawn(async move {
                     let read_err =
@@ -1247,7 +1231,7 @@ impl MixerView {
                             " · {} not found: {}{}",
                             missing.len(),
                             shown.join(", "),
-                            if missing.len() > 3 { "…" } else { "" }
+                            if missing.len() > 3 { "..." } else { "" }
                         );
                     }
                     let kind = if summary.matched_plugins.is_empty() {
@@ -1263,6 +1247,41 @@ impl MixerView {
                     cx,
                 ),
             });
+        })
+        .detach();
+    }
+
+    /// Picks a Cantabile / Wave Link / Light Host / JSON plugin chain (max 2 MiB) and appends
+    /// every plugin found in the scanned catalog onto `channel_id`, scanning first if needed.
+    pub(crate) fn pick_and_import_vst_chain(
+        &mut self,
+        channel_id: ChannelId,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select Cantabile / Wave Link / Light Host plugin chain".into()),
+        });
+        cx.spawn(async move |this, cx| match rx.await {
+            Ok(Ok(Some(mut paths))) => {
+                if let Some(path) = paths.pop() {
+                    let _ = this.update(cx, |view, cx| {
+                        view.import_vst_chain_file(channel_id, path, cx)
+                    });
+                }
+            }
+            Ok(Err(err)) => {
+                let _ = this.update(cx, |view, cx| {
+                    view.push_toast(
+                        format!("Could not open file picker: {err}"),
+                        ToastKind::Error,
+                        cx,
+                    );
+                });
+            }
+            _ => {}
         })
         .detach();
     }
@@ -1562,6 +1581,22 @@ impl MixerView {
         self.sync_meter_store(cx);
     }
 
+    pub(crate) fn dismiss_quickstart_tips(&mut self, cx: &mut Context<Self>) {
+        self.settings.quickstart_tips_dismissed = true;
+        self.save_user_settings();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_settings_vst_guide(&mut self, cx: &mut Context<Self>) {
+        self.settings_vst_guide_open = !self.settings_vst_guide_open;
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_detected_migration_files(&mut self) {
+        self.detected_voicemeeter_xmls = detect_voicemeeter_xml_paths();
+        self.detected_vst_chains = detect_vst_chain_paths();
+    }
+
     fn refresh_devices_quiet(&mut self) {
         if let Ok(devices) = self.service.list_devices() {
             self.devices = devices;
@@ -1570,6 +1605,7 @@ impl MixerView {
 
     pub(crate) fn refresh_devices(&mut self, cx: &mut Context<Self>) {
         self.detected_voicemeeter_xmls = detect_voicemeeter_xml_paths();
+        self.detected_vst_chains = detect_vst_chain_paths();
         self.detected_legacy_installs = detect_legacy_installations();
         match self.service.list_devices() {
             Ok(devices) => {

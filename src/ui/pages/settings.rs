@@ -22,8 +22,8 @@ use crate::ui::components::controls::{
     TextFieldId, ViewAction,
 };
 use crate::ui::design::icons::{
-    icon, CHECK, CHEVRON_DOWN, COFFEE, DOWNLOAD, FOLDER, GEAR, LINK, PLUS, REFRESH, SHIELD_CHECK,
-    SLIDERS, SPARKLES, SPEAKERS_DUAL, TRASH, UPLOAD,
+    icon, CHECK, CHEVRON_DOWN, COFFEE, DOWNLOAD, FOLDER, GEAR, HELP_CIRCLE, LINK, PLUS, REFRESH,
+    SHIELD_CHECK, SLIDERS, SPEAKERS_DUAL, TRASH, UPLOAD, WAVE,
 };
 use crate::ui::design::theme::{alpha, ink_on, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
@@ -1260,7 +1260,7 @@ impl MixerView {
             .child(setting_row(
                 "Setup Wizard",
                 "Re-configure headphones/speakers, microphone setup, and Discord stream protection",
-                button("set-rerun-wiz", Some(SPARKLES), "Re-run Setup Wizard", &p)
+                button("set-rerun-wiz", Some(WAVE), "Re-run Setup Wizard", &p)
                     .on_click(cx.listener(|view, _, _, cx| view.open_onboarding(cx))),
                 &p,
             ));
@@ -1438,17 +1438,108 @@ impl MixerView {
                 p,
             ))
             .child(setting_row(
-                "Import Mic VST Chain",
-                "Cantabile, Wave Link, Light Host or JSON list · adds matched plugins to your Mic",
-                button("set-vst-chain-import", Some(FOLDER), "Import VST Chain…", p).on_click(
-                    cx.listener(|view, _, _, cx| {
-                        if let Some(id) = view.mic_or_first_channel_id() {
-                            view.pick_and_import_vst_chain(id, cx);
-                        }
-                    }),
-                ),
+                "Import Mic VST Chain (Optional)",
+                "Optional: copy your mic plugins from Wave Link, Cantabile, or Light Host.",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        button(
+                            "set-vst-guide-toggle",
+                            Some(if self.settings_vst_guide_open {
+                                CHEVRON_DOWN
+                            } else {
+                                HELP_CIRCLE
+                            }),
+                            "Where to find file",
+                            p,
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.toggle_settings_vst_guide(cx);
+                        })),
+                    )
+                    .child(
+                        button("set-vst-chain-import", Some(FOLDER), "Import VST Chain...", p)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                if let Some(id) = view.mic_or_first_channel_id() {
+                                    view.pick_and_import_vst_chain(id, cx);
+                                }
+                            })),
+                    ),
                 p,
-            ));
+            ))
+            .when(self.settings_vst_guide_open, |d| {
+                d.child(crate::ui::overlays::onboarding::vst_host_guide_box(p))
+            });
+
+        if !self.detected_vst_chains.is_empty() {
+            let mut vst_rows = div().flex().flex_col().gap(px(6.0));
+            for (idx, found) in self.detected_vst_chains.iter().enumerate() {
+                let title = format!("{} · {}", found.host, found.file_name);
+                let full_path = found.path.display().to_string();
+                let import_path = found.path.clone();
+                vst_rows = vst_rows.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(RADIUS_CONTROL))
+                        .bg(p.bg_inset)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(TEXT_CONTROL))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(TEXT_CAPTION))
+                                        .text_color(p.text_muted)
+                                        .child(full_path),
+                                ),
+                        )
+                        .child(
+                            button(
+                                ElementId::Name(format!("set-vst-import-auto-{idx}").into()),
+                                Some(DOWNLOAD),
+                                "Import Now",
+                                p,
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, _, cx| {
+                                    if let Some(id) = view.mic_or_first_channel_id() {
+                                        view.import_vst_chain_file(id, import_path.clone(), cx);
+                                    }
+                                },
+                            )),
+                        ),
+                );
+            }
+            card = card
+                .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
+                .child(
+                    div()
+                        .text_size(px(TEXT_CAPTION))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_muted)
+                        .child("Detected Mic VST Chains"),
+                )
+                .child(vst_rows);
+        }
 
         if !self.detected_voicemeeter_xmls.is_empty() {
             let mut rows = div().flex().flex_col().gap(px(6.0));
@@ -1496,7 +1587,7 @@ impl MixerView {
                         .child(
                             button(
                                 ElementId::Name(format!("set-vm-import-auto-{idx}").into()),
-                                Some(SPARKLES),
+                                Some(DOWNLOAD),
                                 "Import Now",
                                 p,
                             )

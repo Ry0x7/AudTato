@@ -395,6 +395,8 @@ pub struct UserSettings {
     pub secondary_speakers_device_id: Option<String>,
     pub dual_output_mode: DualOutputMode,
     pub onboarding_completed: bool,
+    #[serde(default)]
+    pub quickstart_tips_dismissed: bool,
     pub recordings_dir: Option<String>,
     pub vst_scan_paths: Vec<String>,
     pub sample_rate: u32,
@@ -508,6 +510,7 @@ impl Default for UserSettings {
             secondary_speakers_device_id: None,
             dual_output_mode: DualOutputMode::Primary,
             onboarding_completed: false,
+            quickstart_tips_dismissed: false,
             recordings_dir: None,
             vst_scan_paths: Vec::new(),
             sample_rate: 48_000,

@@ -559,7 +559,13 @@ impl MixerView {
                 )
         });
 
-        let diag_banner = self.render_mixer_diagnostic_banner(&p, cx).map(|b| {
+        let diag_banner_inner = self.render_mixer_diagnostic_banner(&p, cx);
+        let tip_bar = if diag_banner_inner.is_none() {
+            self.render_quickstart_tip_bar(&p, cx)
+        } else {
+            None
+        };
+        let diag_banner = diag_banner_inner.or(tip_bar).map(|b| {
             div()
                 .flex_none()
                 .w_full()

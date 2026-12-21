@@ -15,8 +15,8 @@ use crate::ui::components::controls::{
     button, button_raw, icon_button, segmented_compact, toggle_pill, ViewAction,
 };
 use crate::ui::design::icons::{
-    icon, ALERT_TRIANGLE, CHEVRON_LEFT, CHEVRON_RIGHT, EYE, LAYOUT_MATRIX, MIXER, PLUS, ROUTING,
-    SPECTRUM_BARS, WIN_CLOSE,
+    icon, ALERT_TRIANGLE, CHEVRON_LEFT, CHEVRON_RIGHT, EYE, HELP_CIRCLE, LAYOUT_MATRIX, MIXER,
+    PLUS, ROUTING, SPECTRUM_BARS, WIN_CLOSE,
 };
 use crate::ui::design::theme::{alpha, Palette};
 use crate::ui::design::tokens::{CARD_WIDTH_PRO_PX, CARD_WIDTH_SIMPLE_PX, RADIUS_CONTROL};
@@ -404,6 +404,93 @@ impl MixerView {
         )
     }
 
+    /// Dismissible one-line orientation bar shown until the user clicks Got it / X
+    /// (hidden whenever a diagnostic banner is active so two banners never stack).
+    pub(crate) fn render_quickstart_tip_bar(
+        &self,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if self.settings.quickstart_tips_dismissed || self.onboarding.is_some() {
+            return None;
+        }
+        let vm = self.state.master.voicemeeter_mode;
+        let msg = if vm {
+            "Quick start: Keep Voicemeeter / Wave Link installed (closed) for virtual audio separation. Manage buses in Routing or press F1 for the guide."
+        } else {
+            "Quick start: Click + Create channel or Auto-Separate Apps to give apps their own faders. Keep Voicemeeter / Wave Link installed (closed) for clean app separation."
+        };
+        let primary_btn = if vm {
+            button("qs-routing", Some(ROUTING), "Routing", p)
+                .h(px(24.0))
+                .px(px(9.0))
+                .text_size(px(TEXT_CAPTION))
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.navigate(crate::ui::model::NavPage::Routing, cx);
+                    cx.notify();
+                }))
+        } else {
+            button(
+                "qs-auto-sep",
+                Some(ROUTING),
+                if self.separating_apps {
+                    "Separating..."
+                } else {
+                    "Auto-Separate Apps"
+                },
+                p,
+            )
+            .h(px(24.0))
+            .px(px(9.0))
+            .text_size(px(TEXT_CAPTION))
+            .on_click(cx.listener(|view, _, _, cx| view.auto_separate_running_apps(cx)))
+        };
+
+        Some(
+            div()
+                .w_full()
+                .min_h(px(34.0))
+                .px(px(12.0))
+                .py(px(6.0))
+                .rounded(px(RADIUS_CONTROL + 2.0))
+                .bg(p.bg_surface)
+                .border_1()
+                .border_color(p.border_subtle)
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(icon(HELP_CIRCLE, 14.0, p.accent))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(TEXT_CAPTION))
+                        .text_color(p.text_secondary)
+                        .child(msg),
+                )
+                .child(primary_btn)
+                .child(
+                    button("qs-guide", Some(HELP_CIRCLE), "Guide (F1)", p)
+                        .h(px(24.0))
+                        .px(px(9.0))
+                        .text_size(px(TEXT_CAPTION))
+                        .on_click(cx.listener(|view, _, _, cx| view.toggle_help(cx))),
+                )
+                .child(
+                    button("qs-dismiss", None, "Got it", p)
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .text_size(px(TEXT_CAPTION))
+                        .on_click(cx.listener(|view, _, _, cx| view.dismiss_quickstart_tips(cx))),
+                )
+                .child(
+                    icon_button("qs-close", WIN_CLOSE, p.text_muted, p)
+                        .size(px(22.0))
+                        .on_click(cx.listener(|view, _, _, cx| view.dismiss_quickstart_tips(cx))),
+                ),
+        )
+    }
+
     pub(crate) fn render_mixer_page(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let layout = self.settings.effective_mixer_layout();
         if layout == MixerLayout::Matrix {
@@ -677,8 +764,14 @@ impl MixerView {
             )
             .child(header_controls);
 
-        let diag_banner = self
-            .render_mixer_diagnostic_banner(&p, cx)
+        let diag_banner_inner = self.render_mixer_diagnostic_banner(&p, cx);
+        let tip_bar = if diag_banner_inner.is_none() {
+            self.render_quickstart_tip_bar(&p, cx)
+        } else {
+            None
+        };
+        let diag_banner = diag_banner_inner
+            .or(tip_bar)
             .map(|b| div().flex_none().w_full().px(px(16.0)).pt(px(4.0)).child(b));
 
         if horizontal {

@@ -22,7 +22,7 @@ use crate::ui::components::controls::{
 };
 use crate::ui::design::icons::{
     icon, ALERT_TRIANGLE, CHECK, CHEVRON_DOWN, FOLDER, GRIP_VERTICAL, PENCIL, PLUS, REFRESH,
-    ROUTING, SHIELD_CHECK, SPARKLES, SPEAKER, TRASH, VOLUME, VOLUME_MUTED,
+    ROUTING, SHIELD_CHECK, SPEAKER, TRASH, VOLUME, VOLUME_MUTED,
 };
 use crate::ui::design::theme::{alpha, ink_on, parse_hex_color, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
@@ -126,9 +126,9 @@ impl MixerView {
                         d.child(
                             button(
                                 "rt-auto-sep",
-                                Some(SPARKLES),
+                                Some(ROUTING),
                                 if self.separating_apps {
-                                    "Separating…"
+                                    "Separating..."
                                 } else {
                                     "Auto-Separate Apps"
                                 },
@@ -253,9 +253,9 @@ impl MixerView {
             actions = actions.child(
                 button(
                     "rt-diag-autosep",
-                    Some(SPARKLES),
+                    Some(ROUTING),
                     if self.separating_apps {
-                        "Separating…"
+                        "Separating..."
                     } else {
                         "Auto-Separate Apps"
                     },
@@ -1330,6 +1330,18 @@ impl MixerView {
                 )
         };
 
+        let has_host_virtuals = summary.available_sinks.iter().any(|(_, prov)| {
+            matches!(
+                prov,
+                VirtualSinkProvider::ElgatoWaveLink | VirtualSinkProvider::Voicemeeter
+            )
+        });
+        let keep_note = if has_host_virtuals {
+            "Keep Wave Link / Voicemeeter installed (just close the app and turn off its auto-start). AudTato reuses these virtual devices for clean per-app separation."
+        } else {
+            "Using Wave Link or Voicemeeter? Do not uninstall them. Just close the app and click Refresh Devices so AudTato can reuse their virtual audio sinks, or install free VB-Cable below."
+        };
+
         div()
             .p(px(20.0))
             .rounded(px(RADIUS_CARD))
@@ -1379,7 +1391,7 @@ impl MixerView {
                                             .child(if has_sinks {
                                                 "Auto-detected WHQL virtual sinks for per-app AudioPolicyConfig isolation and Discord/OBS MicFX."
                                             } else {
-                                                "Zero-Driver WASAPI Process Loopback active — add optional WHQL virtual cables anytime."
+                                                "Zero-Driver WASAPI Process Loopback active. Add optional WHQL virtual cables anytime."
                                             }),
                                     ),
                             ),
@@ -1392,6 +1404,26 @@ impl MixerView {
                     ),
             )
             .child(provider_pills)
+            .child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(RADIUS_CONTROL))
+                    .bg(alpha(p.accent, 0.08))
+                    .border_1()
+                    .border_color(alpha(p.accent, 0.25))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(icon(SHIELD_CHECK, 14.0, p.accent))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(p.text_secondary)
+                            .child(keep_note),
+                    ),
+            )
             .child(self.render_system_isolation_box(
                 summary.recommended_system_output.as_ref().map(|(d, _)| d),
                 p,
