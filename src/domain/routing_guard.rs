@@ -16,6 +16,26 @@ pub fn process_stem_key(name: &str) -> String {
     lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
 }
 
+/// Maps known child helper executables to their owning parent app stem so duplicate-channel
+/// validation and diagnostics treat parent + helper as one application family.
+pub fn canonical_app_family_stem(process_name: &str) -> String {
+    let stem = process_stem_key(process_name);
+    match stem.as_str() {
+        "soloist" => "spotifast".to_owned(),
+        "steamwebhelper" => "steam".to_owned(),
+        "discordhookhelper" | "discordhookhelper64" => "discord".to_owned(),
+        _ => stem,
+    }
+}
+
+/// True when `process_name` is a known helper/audio child executable owned by a parent app.
+pub fn is_known_helper_child(process_name: &str) -> bool {
+    matches!(
+        process_stem_key(process_name).as_str(),
+        "soloist" | "steamwebhelper" | "discordhookhelper" | "discordhookhelper64"
+    )
+}
+
 /// Returns `true` when `process_name` belongs to a voice-chat / conferencing client whose
 /// incoming peer voices must never feed back into `Stream Mix` (`B1`) or a Discord mic cable.
 pub fn is_voice_chat_process(process_name: &str) -> bool {
@@ -169,11 +189,33 @@ pub fn analyze_routing_diagnostics_with_status(
     let mut output_loopback_conflicts = Vec::new();
     let mut seen_default_system = false;
     let mut seen_loopbacks: HashSet<&str> = HashSet::new();
+    let mut seen_app_families: std::collections::HashMap<String, (ChannelId, bool)> =
+        std::collections::HashMap::new();
 
     for ch in &state.channels {
         match &ch.source {
-            AudioSource::Application { .. } if !ch.source.is_isolated() => {
-                unisolated_app_channels.push(ch.id);
+            AudioSource::Application { process_name, .. } => {
+                if !ch.source.is_isolated() {
+                    unisolated_app_channels.push(ch.id);
+                }
+                let family = canonical_app_family_stem(process_name);
+                if !family.is_empty() {
+                    let is_helper = is_known_helper_child(process_name);
+                    match seen_app_families.get(&family).copied() {
+                        None => {
+                            seen_app_families.insert(family, (ch.id, is_helper));
+                        }
+                        Some((prev_id, prev_is_helper)) => {
+                            if prev_is_helper && !is_helper {
+                                // Prefer keeping the parent app channel and flagging the helper child.
+                                duplicate_loopback_channels.push(prev_id);
+                                seen_app_families.insert(family, (ch.id, false));
+                            } else {
+                                duplicate_loopback_channels.push(ch.id);
+                            }
+                        }
+                    }
+                }
             }
             AudioSource::DefaultSystemLoopback => {
                 if seen_default_system {
@@ -343,13 +385,13 @@ pub(crate) fn validate_source_conflicts(
             }
         }
         AudioSource::Application { process_name, .. } => {
-            let stem = process_stem_key(process_name);
+            let family = canonical_app_family_stem(process_name);
             if let Some(other) = state.channels.iter().find(|c| {
                 Some(c.id) != exclude_channel
                     && matches!(
                         &c.source,
                         AudioSource::Application { process_name: p, .. }
-                            if process_stem_key(p) == stem
+                            if canonical_app_family_stem(p) == family
                     )
             }) {
                 return Err(AudTatoError::validation(
@@ -614,5 +656,49 @@ mod tests {
         let excl_diag = analyze_routing_diagnostics_with_status(&state, &[], Some(&excl_status));
         assert!(!excl_diag.discord_screenshare_voice_leak_risk);
         assert!(excl_diag.primary_exclusive_active);
+    }
+
+    #[test]
+    fn spotifast_and_soloist_conflict_and_flag_helper_as_duplicate() {
+        let mut state = MixerState::empty();
+        let soloist = ChannelState::from_config(
+            ChannelConfig {
+                name: "Soloist".into(),
+                kind: ChannelKind::Custom,
+                input_device_id: None,
+                color_accent: None,
+                source: Some(AudioSource::Application {
+                    process_name: "soloist.exe".into(),
+                    pid: Some(6104),
+                    isolated_device_id: None,
+                    isolated_device_name: None,
+                }),
+            },
+            0,
+        );
+        let spotifast = ChannelState::from_config(
+            ChannelConfig {
+                name: "Spotifast".into(),
+                kind: ChannelKind::Music,
+                input_device_id: None,
+                color_accent: None,
+                source: Some(AudioSource::Application {
+                    process_name: "spotifast.exe".into(),
+                    pid: Some(20388),
+                    isolated_device_id: None,
+                    isolated_device_name: None,
+                }),
+            },
+            1,
+        );
+        let soloist_id = soloist.id;
+        state.channels.push(soloist);
+        // Validation rejects adding spotifast when soloist is already bound (and vice versa).
+        assert!(validate_source_conflicts(&state, None, &spotifast.source,).is_err());
+
+        // Pre-existing saved state containing both flags the helper child (`soloist`), keeping `Spotifast`.
+        state.channels.push(spotifast);
+        let diag = analyze_routing_diagnostics(&state, &[]);
+        assert_eq!(diag.duplicate_loopback_channels, vec![soloist_id]);
     }
 }

@@ -101,6 +101,7 @@ const KNOWN_APPS: &[(&str, &str)] = &[
     ("waterfox", "Waterfox"),
     ("librewolf", "LibreWolf"),
     ("spotify", "Spotify"),
+    ("spotifast", "Spotifast"),
     ("applemusic", "Apple Music"),
     ("tidal", "TIDAL"),
     ("foobar2000", "foobar2000"),
@@ -203,18 +204,243 @@ pub fn display_name(process_name: &str) -> String {
     }
 }
 
-/// Deduplicates processes by name (preferring a PID with an audio session, then the
-/// root of a same-named process tree) and sorts active sessions first, then by name.
+/// Maps known helper / audio-engine child executables to their owning parent app stem.
+pub fn known_helper_parent_stem(stem: &str) -> Option<&'static str> {
+    match stem {
+        "soloist" => Some("spotifast"),
+        "steamwebhelper" => Some("steam"),
+        "discordhookhelper" | "discordhookhelper64" => Some("discord"),
+        _ => None,
+    }
+}
+
+/// Shells, terminals, IDEs, game launchers, and browsers that legitimately spawn independent apps.
+fn is_spawner_parent_stem(stem: &str) -> bool {
+    matches!(
+        stem,
+        "explorer"
+            | "cmd"
+            | "powershell"
+            | "pwsh"
+            | "windowsterminal"
+            | "wt"
+            | "conhost"
+            | "openconsole"
+            | "services"
+            | "svchost"
+            | "taskhostw"
+            | "sihost"
+            | "runtimebroker"
+            | "applicationframehost"
+            | "dllhost"
+            | "wininit"
+            | "winlogon"
+            | "steam"
+            | "epicgameslauncher"
+            | "riotclientservices"
+            | "riotclientux"
+            | "riotclientuxrender"
+            | "battle.net"
+            | "agent"
+            | "eadesktop"
+            | "eabackgroundservice"
+            | "upc"
+            | "ubisoftconnect"
+            | "galaxyclient"
+            | "playnite.desktopapp"
+            | "playnite.fullscreenapp"
+            | "xboxpcapp"
+            | "prism"
+            | "prismlauncher"
+            | "curseforge"
+            | "overwolf"
+            | "code"
+            | "devenv"
+            | "idea64"
+            | "clion64"
+            | "rustrover64"
+            | "wezterm-gui"
+            | "alacritty"
+            | "kitty"
+            | "mintty"
+            | "bash"
+            | "zsh"
+            | "chryypt-os"
+            | "chryypt_os"
+            | "chryypt-tauri"
+            | "chrome"
+            | "msedge"
+            | "firefox"
+            | "brave"
+            | "opera"
+            | "vivaldi"
+            | "arc"
+            | "zen"
+            | "waterfox"
+            | "librewolf"
+    )
+}
+
+fn is_embedded_audio_helper_stem(stem: &str, ancestor_stem: &str) -> bool {
+    matches!(
+        stem,
+        "soloist"
+            | "msedgewebview2"
+            | "qtwebengineprocess"
+            | "cefsharp.browsersubprocess"
+            | "webviewhost"
+            | "steamwebhelper"
+            | "discordhookhelper"
+            | "discordhookhelper64"
+    ) || (!ancestor_stem.is_empty()
+        && stem
+            .strip_prefix(ancestor_stem)
+            .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('_')))
+}
+
+fn is_known_standalone_app_stem(stem: &str) -> bool {
+    stem != "steamwebhelper"
+        && (KNOWN_APPS.iter().any(|(k, _)| *k == stem) || stem.contains("shipping"))
+}
+
+/// True iff `child_pid != ancestor_pid` and `ancestor_pid` appears on `child_pid`'s parent chain.
+pub fn is_process_descendant(
+    processes: &[ProcessEntry],
+    child_pid: u32,
+    ancestor_pid: u32,
+) -> bool {
+    if child_pid == 0 || ancestor_pid == 0 || child_pid == ancestor_pid {
+        return false;
+    }
+    let mut cur = child_pid;
+    let mut visited = HashSet::new();
+    for _ in 0..64 {
+        if !visited.insert(cur) {
+            break;
+        }
+        let Some(parent) = processes
+            .iter()
+            .find(|p| p.pid == cur)
+            .map(|p| p.parent_pid)
+        else {
+            break;
+        };
+        if parent == 0 || parent == cur {
+            break;
+        }
+        if parent == ancestor_pid {
+            return true;
+        }
+        cur = parent;
+    }
+    false
+}
+
+/// Walks cross-stem helper children up to their owning app process (and handles detached
+/// known helpers like `soloist.exe` -> `spotifast.exe`), while leaving same-stem subprocesses
+/// untouched so Chrome-style rank selection stays intact.
+fn resolve_owning_app_process<'a>(
+    processes: &'a [ProcessEntry],
+    by_pid: &HashMap<u32, &'a ProcessEntry>,
+    stems: &HashMap<u32, String>,
+    entry: &'a ProcessEntry,
+    own_pid: u32,
+) -> &'a ProcessEntry {
+    let mut owner = entry;
+    let mut visited = HashSet::new();
+    for _ in 0..32 {
+        if !visited.insert(owner.pid) {
+            break;
+        }
+        let cur_stem = stems
+            .get(&owner.pid)
+            .map(String::as_str)
+            .unwrap_or_default();
+        let mut cursor_pid = owner.parent_pid;
+        let mut folded_to: Option<&'a ProcessEntry> = None;
+        let mut hop_visited = HashSet::new();
+        for _ in 0..32 {
+            if cursor_pid <= 4 || cursor_pid == own_pid || !hop_visited.insert(cursor_pid) {
+                break;
+            }
+            let Some(&anc) = by_pid.get(&cursor_pid) else {
+                break;
+            };
+            if is_self_or_ancestor(processes, anc.pid, own_pid) {
+                break;
+            }
+            let anc_stem = stems.get(&anc.pid).map(String::as_str).unwrap_or_default();
+            if anc_stem.is_empty()
+                || SYSTEM_PROCESSES.contains(&anc_stem)
+                || NON_ISOLABLE_CHILD_PROCESSES.contains(&anc_stem)
+            {
+                break;
+            }
+            if anc_stem == cur_stem {
+                // Skip same-stem intermediaries (e.g. soloist(2112) -> soloist(6104) -> spotifast(20388))
+                // so climbing reaches the owning parent stem without collapsing same-stem apps.
+                cursor_pid = anc.parent_pid;
+                continue;
+            }
+            if known_helper_parent_stem(cur_stem) == Some(anc_stem) {
+                folded_to = Some(anc);
+                break;
+            }
+            if !is_spawner_parent_stem(anc_stem)
+                && (is_embedded_audio_helper_stem(cur_stem, anc_stem)
+                    || !is_known_standalone_app_stem(cur_stem))
+            {
+                folded_to = Some(anc);
+                break;
+            }
+            break;
+        }
+        match folded_to {
+            Some(anc) => owner = anc,
+            None => break,
+        }
+    }
+
+    let owner_stem = stems
+        .get(&owner.pid)
+        .map(String::as_str)
+        .unwrap_or_default();
+    if let Some(parent_stem) = known_helper_parent_stem(owner_stem) {
+        let mut candidates: Vec<&'a ProcessEntry> = processes
+            .iter()
+            .filter(|p| {
+                p.pid > 4
+                    && p.pid != own_pid
+                    && !is_self_or_ancestor(processes, p.pid, own_pid)
+                    && stems.get(&p.pid).map(String::as_str) == Some(parent_stem)
+            })
+            .collect();
+        candidates.sort_by_key(|p| {
+            let is_root = stems.get(&p.parent_pid).map(String::as_str) != Some(parent_stem);
+            (!is_root, p.pid)
+        });
+        if let Some(parent) = candidates.first() {
+            return parent;
+        }
+    }
+    owner
+}
+
+/// Deduplicates processes by name (folding cross-stem helper children onto their owning app,
+/// preferring a PID with an audio session, then the root of a same-named process tree) and
+/// sorts active sessions first, then by name.
 pub fn build_app_list(
     processes: &[ProcessEntry],
     session_pids: &HashSet<u32>,
     own_pid: u32,
 ) -> Vec<AudioAppInfo> {
+    let by_pid: HashMap<u32, &ProcessEntry> = processes.iter().map(|p| (p.pid, p)).collect();
     let stems: HashMap<u32, String> = processes
         .iter()
         .map(|p| (p.pid, process_stem(&p.exe_name)))
         .collect();
-    let mut best: HashMap<String, (bool, bool, &ProcessEntry)> = HashMap::new();
+    // (has_active_session, direct_same_stem_session, is_same_stem_root, entry)
+    let mut best: HashMap<String, (bool, bool, bool, &ProcessEntry)> = HashMap::new();
     for p in processes {
         let stem = &stems[&p.pid];
         if p.pid <= 4
@@ -222,24 +448,34 @@ pub fn build_app_list(
             || is_self_or_ancestor(processes, p.pid, own_pid)
             || stem.is_empty()
             || SYSTEM_PROCESSES.contains(&&**stem)
+            || NON_ISOLABLE_CHILD_PROCESSES.contains(&&**stem)
         {
             continue;
         }
-        let rank = (
-            session_pids.contains(&p.pid),
-            stems.get(&p.parent_pid) != Some(stem),
-        );
-        best.entry(stem.clone())
+        let owner = resolve_owning_app_process(processes, &by_pid, &stems, p, own_pid);
+        let owner_stem = &stems[&owner.pid];
+        if owner_stem.is_empty() || SYSTEM_PROCESSES.contains(&&**owner_stem) {
+            continue;
+        }
+        let folded = owner.pid != p.pid;
+        let has_session = session_pids.contains(&p.pid) || session_pids.contains(&owner.pid);
+        let direct_owner_session = !folded && session_pids.contains(&p.pid);
+        let is_root = stems.get(&owner.parent_pid) != Some(owner_stem);
+        let candidate_rank = (direct_owner_session, is_root);
+        best.entry(owner_stem.clone())
             .and_modify(|cur| {
-                if rank > (cur.0, cur.1) {
-                    *cur = (rank.0, rank.1, p);
+                cur.0 |= has_session;
+                if !folded && candidate_rank > (cur.1, cur.2) {
+                    cur.1 = direct_owner_session;
+                    cur.2 = is_root;
+                    cur.3 = owner;
                 }
             })
-            .or_insert((rank.0, rank.1, p));
+            .or_insert((has_session, direct_owner_session, is_root, owner));
     }
     let mut apps: Vec<AudioAppInfo> = best
         .into_values()
-        .map(|(has_session, _, p)| AudioAppInfo {
+        .map(|(has_session, _, _, p)| AudioAppInfo {
             pid: p.pid,
             process_name: p.exe_name.clone(),
             display_name: display_name(&p.exe_name),
@@ -258,7 +494,7 @@ pub fn build_app_list(
     apps
 }
 
-/// Resolves, deduplicates (per `(endpoint_id, process_stem)`), and deterministically sorts
+/// Resolves, deduplicates (per `(endpoint_id, owner_process_stem)`), and deterministically sorts
 /// raw Windows endpoint audio sessions for inline per-app sub-mixers.
 pub fn build_endpoint_app_sessions(
     raw: &[RawEndpointSession],
@@ -266,6 +502,10 @@ pub fn build_endpoint_app_sessions(
     own_pid: u32,
 ) -> Vec<EndpointAppSession> {
     let by_pid: HashMap<u32, &ProcessEntry> = processes.iter().map(|p| (p.pid, p)).collect();
+    let stems: HashMap<u32, String> = processes
+        .iter()
+        .map(|p| (p.pid, process_stem(&p.exe_name)))
+        .collect();
     let mut best: HashMap<(String, String), EndpointAppSession> = HashMap::new();
 
     for s in raw {
@@ -280,8 +520,16 @@ pub fn build_endpoint_app_sessions(
         let Some(proc_entry) = by_pid.get(&s.pid) else {
             continue;
         };
-        let stem = process_stem(&proc_entry.exe_name);
-        if stem.is_empty() || SYSTEM_PROCESSES.contains(&stem.as_str()) {
+        let stem = &stems[&s.pid];
+        if stem.is_empty()
+            || SYSTEM_PROCESSES.contains(&stem.as_str())
+            || NON_ISOLABLE_CHILD_PROCESSES.contains(&stem.as_str())
+        {
+            continue;
+        }
+        let owner = resolve_owning_app_process(processes, &by_pid, &stems, proc_entry, own_pid);
+        let owner_stem = &stems[&owner.pid];
+        if owner_stem.is_empty() || SYSTEM_PROCESSES.contains(&owner_stem.as_str()) {
             continue;
         }
         let volume = if s.volume.is_finite() {
@@ -291,14 +539,18 @@ pub fn build_endpoint_app_sessions(
         };
         let candidate = EndpointAppSession {
             endpoint_id: endpoint_id.to_owned(),
-            pid: s.pid,
-            process_name: proc_entry.exe_name.clone(),
-            display_name: display_name(&proc_entry.exe_name),
+            pid: if owner.pid != proc_entry.pid {
+                owner.pid
+            } else {
+                s.pid
+            },
+            process_name: owner.exe_name.clone(),
+            display_name: display_name(&owner.exe_name),
             volume,
             muted: s.muted,
             active: s.active,
         };
-        best.entry((endpoint_id.to_owned(), stem))
+        best.entry((endpoint_id.to_owned(), owner_stem.clone()))
             .and_modify(|cur| {
                 if (candidate.active, candidate.pid) > (cur.active, cur.pid) {
                     *cur = candidate.clone();
@@ -722,12 +974,15 @@ fn mutate_app_sessions(
             "must not be empty",
         ));
     }
-    let pid_stems: HashMap<u32, String> = snapshot_processes()
-        .into_iter()
+    let procs = snapshot_processes();
+    let own_pid = std::process::id();
+    let pid_stems: HashMap<u32, String> = procs
+        .iter()
         .map(|p| (p.pid, process_stem(&p.exe_name)))
         .collect();
 
     super::wasapi_backend::run_in_mta_thread(move || -> crate::Result<()> {
+        let by_pid: HashMap<u32, &ProcessEntry> = procs.iter().map(|p| (p.pid, p)).collect();
         let enumerator = wasapi::DeviceEnumerator::new().map_err(|e| {
             crate::error::AudTatoError::AudioBackend(format!("WASAPI DeviceEnumerator failed: {e}"))
         })?;
@@ -743,14 +998,16 @@ fn mutate_app_sessions(
             if session_pid <= 4 {
                 return;
             }
+            let direct_stem = pid_stems.get(&session_pid);
+            let owner_stem = by_pid.get(&session_pid).map(|entry| {
+                let owner = resolve_owning_app_process(&procs, &by_pid, &pid_stems, entry, own_pid);
+                &pid_stems[&owner.pid]
+            });
             let matches_stem = !target_stem.is_empty()
-                && pid_stems
-                    .get(&session_pid)
-                    .is_some_and(|s| s == &target_stem);
+                && (direct_stem.is_some_and(|s| s == &target_stem)
+                    || owner_stem.is_some_and(|s| s == &target_stem));
             let matches_pid = pid.is_some_and(|p| p == session_pid)
-                && pid_stems
-                    .get(&session_pid)
-                    .is_none_or(|s| target_stem.is_empty() || s == &target_stem);
+                && direct_stem.is_none_or(|s| target_stem.is_empty() || s == &target_stem);
             if !(matches_stem || matches_pid) {
                 return;
             }
@@ -1107,5 +1364,97 @@ mod tests {
         assert_eq!(display_name("Chryypt-OS.exe"), "Chryypt-OS");
         assert_eq!(display_name("MyApp_Desktop_x64.exe"), "MyApp");
         assert_eq!(display_name("SomeGame-Win64-Shipping.exe"), "SomeGame");
+    }
+
+    #[test]
+    fn spotifast_folds_soloist_and_embedded_webview_into_single_app_entry() {
+        let procs = [
+            p(10, 4, "explorer.exe"),
+            p(30, 10, "audtato.exe"),
+            p(20388, 10, "spotifast.exe"),
+            p(6104, 20388, "soloist.exe"),
+            p(2112, 6104, "soloist.exe"),
+            p(7000, 20388, "msedgewebview2.exe"),
+            p(8000, 20388, "chrome.exe"),
+            p(100, 10, "steam.exe"),
+            p(101, 100, "cs2.exe"),
+            p(102, 100, "steamwebhelper.exe"),
+        ];
+
+        // (a) Active sessions on both spotifast and soloist -> one Spotifast entry.
+        let both: HashSet<u32> = [20388, 6104].into_iter().collect();
+        let apps_both = build_app_list(&procs, &both, 30);
+        let spotifast_both: Vec<_> = apps_both
+            .iter()
+            .filter(|a| {
+                a.display_name == "Spotifast" || a.process_name.eq_ignore_ascii_case("soloist.exe")
+            })
+            .collect();
+        assert_eq!(spotifast_both.len(), 1);
+        assert_eq!(spotifast_both[0].pid, 20388);
+        assert!(spotifast_both[0].has_active_audio_session);
+        assert!(!apps_both
+            .iter()
+            .any(|a| a.process_name.eq_ignore_ascii_case("msedgewebview2.exe")));
+        // Independent apps spawned by spotifast or steam stay separate.
+        assert!(apps_both.iter().any(|a| a.display_name == "Chrome"));
+        assert!(apps_both.iter().any(|a| a.display_name == "Steam"));
+        assert!(apps_both.iter().any(|a| a.display_name == "Cs2"));
+        assert!(!apps_both
+            .iter()
+            .any(|a| a.process_name.eq_ignore_ascii_case("steamwebhelper.exe")));
+
+        // (b) Session only on deeply nested soloist child -> still marks Spotifast active.
+        let nested_only: HashSet<u32> = [2112].into_iter().collect();
+        let apps_nested = build_app_list(&procs, &nested_only, 30);
+        let sp = apps_nested
+            .iter()
+            .find(|a| a.display_name == "Spotifast")
+            .unwrap();
+        assert_eq!(sp.pid, 20388);
+        assert!(sp.has_active_audio_session);
+        assert!(!apps_nested
+            .iter()
+            .any(|a| a.process_name.eq_ignore_ascii_case("soloist.exe")));
+
+        // Endpoint session list folds soloist into Spotifast too.
+        let raw = [
+            RawEndpointSession {
+                endpoint_id: "ep-1".into(),
+                pid: 20388,
+                volume: 0.8,
+                muted: false,
+                active: false,
+            },
+            RawEndpointSession {
+                endpoint_id: "ep-1".into(),
+                pid: 2112,
+                volume: 0.6,
+                muted: false,
+                active: true,
+            },
+        ];
+        let sessions = build_endpoint_app_sessions(&raw, &procs, 30);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].display_name, "Spotifast");
+        assert_eq!(sessions[0].pid, 20388);
+        assert!(sessions[0].active);
+    }
+
+    #[test]
+    fn is_process_descendant_handles_chain_self_unrelated_and_cycles() {
+        let procs = [
+            p(20388, 10, "spotifast.exe"),
+            p(6104, 20388, "soloist.exe"),
+            p(2112, 6104, "soloist.exe"),
+            p(9000, 10, "Discord.exe"),
+            p(50, 51, "cyc-a.exe"),
+            p(51, 50, "cyc-b.exe"),
+        ];
+        assert!(is_process_descendant(&procs, 6104, 20388));
+        assert!(is_process_descendant(&procs, 2112, 20388));
+        assert!(!is_process_descendant(&procs, 20388, 20388));
+        assert!(!is_process_descendant(&procs, 9000, 20388));
+        assert!(!is_process_descendant(&procs, 50, 20388));
     }
 }

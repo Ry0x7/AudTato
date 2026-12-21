@@ -396,6 +396,38 @@ impl CaptureClaimSet {
     }
 }
 
+/// Suppresses any allowed app slot whose resolved process tree is equal to or nested inside
+/// another allowed app slot's `INCLUDE_TARGET_PROCESS_TREE` capture root.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn suppress_overlapping_app_trees(
+    resolved_app_pids: &[Option<u32>],
+    procs: &[app_discovery::ProcessEntry],
+    decisions: &mut [CaptureDecision],
+) {
+    let len = resolved_app_pids.len().min(decisions.len());
+    for i in 0..len {
+        if decisions[i] != CaptureDecision::Allow {
+            continue;
+        }
+        let Some(pid_i) = resolved_app_pids[i] else {
+            continue;
+        };
+        for j in 0..len {
+            if i == j || decisions[j] != CaptureDecision::Allow {
+                continue;
+            }
+            let Some(pid_j) = resolved_app_pids[j] else {
+                continue;
+            };
+            if (pid_i == pid_j && j > i)
+                || app_discovery::is_process_descendant(procs, pid_j, pid_i)
+            {
+                decisions[j] = CaptureDecision::SuppressedDuplicate;
+            }
+        }
+    }
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn resolve_capture_plan_into<'a, I>(
     sources: I,
@@ -969,5 +1001,44 @@ mod tests {
             OutputSource::Bus(BananaBus::A1),
             &state
         ));
+    }
+
+    #[test]
+    fn suppress_overlapping_app_trees_suppresses_helper_in_either_slot_order() {
+        use app_discovery::ProcessEntry;
+        use CaptureDecision::*;
+
+        let procs = [
+            ProcessEntry {
+                pid: 20388,
+                parent_pid: 10,
+                exe_name: "spotifast.exe".into(),
+            },
+            ProcessEntry {
+                pid: 6104,
+                parent_pid: 20388,
+                exe_name: "soloist.exe".into(),
+            },
+            ProcessEntry {
+                pid: 9000,
+                parent_pid: 10,
+                exe_name: "Discord.exe".into(),
+            },
+        ];
+
+        // [Spotifast, Soloist, Discord] -> Soloist suppressed
+        let mut d1 = [Allow, Allow, Allow];
+        suppress_overlapping_app_trees(&[Some(20388), Some(6104), Some(9000)], &procs, &mut d1);
+        assert_eq!(d1, [Allow, SuppressedDuplicate, Allow]);
+
+        // [Soloist, Spotifast, Discord] -> Soloist still suppressed regardless of order
+        let mut d2 = [Allow, Allow, Allow];
+        suppress_overlapping_app_trees(&[Some(6104), Some(20388), Some(9000)], &procs, &mut d2);
+        assert_eq!(d2, [SuppressedDuplicate, Allow, Allow]);
+
+        // Same PID keeps earliest slot.
+        let mut d3 = [Allow, Allow];
+        suppress_overlapping_app_trees(&[Some(20388), Some(20388)], &procs, &mut d3);
+        assert_eq!(d3, [Allow, SuppressedDuplicate]);
     }
 }

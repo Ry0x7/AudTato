@@ -1914,12 +1914,21 @@ fn rebind_captures(
         }
     }
     let check_bound = tick && slots.iter().take(slot_count).any(|s| s.pid.is_some());
+    let allowed_app_count = slots
+        .iter()
+        .take(slot_count)
+        .zip(decisions.iter())
+        .filter(|(s, d)| {
+            **d == CaptureDecision::Allow && matches!(s.source, AudioSource::Application { .. })
+        })
+        .count();
     let want_app = slots
         .iter()
         .take(slot_count)
         .zip(open_now)
-        .any(|(s, o)| o && matches!(s.source, AudioSource::Application { .. }));
-    if !check_bound && !open_now.iter().any(|&o| o) {
+        .any(|(s, o)| o && matches!(s.source, AudioSource::Application { .. }))
+        || allowed_app_count >= 2;
+    if !check_bound && !open_now.iter().any(|&o| o) && allowed_app_count < 2 {
         return changed;
     }
     let owned_procs;
@@ -1931,6 +1940,45 @@ fn rebind_captures(
     } else {
         &[]
     };
+    if allowed_app_count >= 2 {
+        let own_pid = std::process::id();
+        let mut resolved_app_pids = [None; MAX_CHANNELS];
+        for (i, slot) in slots.iter().take(slot_count).enumerate() {
+            if decisions[i] != CaptureDecision::Allow {
+                continue;
+            }
+            if let AudioSource::Application {
+                process_name, pid, ..
+            } = &slot.source
+            {
+                resolved_app_pids[i] = slot.pid.or_else(|| {
+                    super::app_discovery::resolve_app_tree_pid(procs, process_name, *pid, own_pid)
+                });
+            }
+        }
+        super::routing_plan::suppress_overlapping_app_trees(
+            &resolved_app_pids[..slot_count],
+            procs,
+            &mut decisions[..slot_count],
+        );
+        for (i, slot) in slots.iter_mut().take(slot_count).enumerate() {
+            if decisions[i] == CaptureDecision::SuppressedDuplicate {
+                if slot.stream.is_some()
+                    || slot.pid.is_some()
+                    || slot.bound_default_render_id.is_some()
+                    || !slot.suppressed_duplicate
+                {
+                    slot.stream = None;
+                    slot.pid = None;
+                    slot.bound_default_render_id = None;
+                    slot.suppressed_duplicate = true;
+                    changed = true;
+                }
+                slot.queue.release();
+                open_now[i] = false;
+            }
+        }
+    }
     for (i, slot) in slots.iter_mut().take(slot_count).enumerate() {
         if let (true, Some(pid), AudioSource::Application { process_name, .. }) =
             (check_bound, slot.pid, &slot.source)

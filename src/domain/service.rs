@@ -26,10 +26,10 @@ use crate::domain::ports::{AudioBackend, ProfileRepository};
 use crate::domain::presets::{apply_simple_comp_gate, apply_voice_preset};
 use crate::domain::routing_guard::{
     analyze_routing_diagnostics, analyze_routing_diagnostics_with_status,
-    apply_app_source_echo_safe_routes, detach_isolated_apps_from_device,
+    apply_app_source_echo_safe_routes, canonical_app_family_stem, detach_isolated_apps_from_device,
     detach_loopback_channels_from_device, guard_unisolated_system_overlap, is_known_audio_app,
-    is_mic_or_stream_mix_name, is_voice_chat_channel, is_voice_chat_process, process_stem_key,
-    validate_source_conflicts,
+    is_known_helper_child, is_mic_or_stream_mix_name, is_voice_chat_channel, is_voice_chat_process,
+    process_stem_key, validate_source_conflicts,
 };
 use crate::domain::validation::{
     validate_anti_feedback, validate_audio_source, validate_bus_patch, validate_channel_config,
@@ -1940,13 +1940,26 @@ impl MixerService {
     /// guarding `System` against doubling apps on `Stream Mix`).
     pub fn auto_separate_apps(&self) -> Result<AutoSeparateSummary> {
         let raw_apps = self.audio.list_audio_apps()?;
-        let mut seen_stems = HashSet::new();
-        let mut apps = Vec::new();
+        let mut by_family: HashMap<String, usize> = HashMap::new();
+        let mut apps: Vec<AudioAppInfo> = Vec::new();
         for app in raw_apps {
             if app.pid == 0 || app.process_name.trim().is_empty() {
                 continue;
             }
-            if seen_stems.insert(process_stem_key(&app.process_name)) {
+            let family = canonical_app_family_stem(&app.process_name);
+            let is_helper = is_known_helper_child(&app.process_name);
+            if let Some(&idx) = by_family.get(&family) {
+                let existing_is_helper = is_known_helper_child(&apps[idx].process_name);
+                let active = apps[idx].has_active_audio_session || app.has_active_audio_session;
+                if existing_is_helper && !is_helper {
+                    let mut replacement = app;
+                    replacement.has_active_audio_session = active;
+                    apps[idx] = replacement;
+                } else {
+                    apps[idx].has_active_audio_session = active;
+                }
+            } else {
+                by_family.insert(family, apps.len());
                 apps.push(app);
             }
         }
@@ -1972,13 +1985,13 @@ impl MixerService {
         });
         let mut summary = AutoSeparateSummary::default();
         for app in candidates {
-            let app_stem = process_stem_key(&app.process_name);
+            let app_family = canonical_app_family_stem(&app.process_name);
             let snapshot = self.state.read().clone();
             let already_bound = snapshot.channels.iter().any(|c| {
                 matches!(
                     &c.source,
                     AudioSource::Application { process_name, .. }
-                        if process_stem_key(process_name) == app_stem
+                        if canonical_app_family_stem(process_name) == app_family
                 )
             });
             if already_bound {
@@ -4681,6 +4694,71 @@ mod tests {
         assert!(iso_diag.system_isolated);
         assert!(!iso_diag.single_interface_mode);
         assert!(!iso_diag.system_overlap_warning);
+
+        // 4. Parent + helper pair (spotifast.exe + soloist.exe) yields one Spotifast channel
+        // even when the helper appears first, and Fix Overlap clears pre-existing helper duplicates.
+        let (svc4, audio4) = make_service(MixerState::default_studio());
+        *audio4.audio_apps.write() = vec![
+            app(401, "soloist.exe", "Soloist", true),
+            app(402, "spotifast.exe", "Spotifast", false),
+        ];
+        let sp_sum = svc4.auto_separate_apps().unwrap();
+        assert_eq!(sp_sum.assigned_apps, vec!["Spotifast"]);
+        assert_eq!(
+            svc4.state_snapshot()
+                .channels
+                .iter()
+                .filter(|c| matches!(c.source, AudioSource::Application { .. }))
+                .count(),
+            1
+        );
+
+        let mut legacy = MixerState::empty();
+        legacy.channels.push(ChannelState::from_config(
+            ChannelConfig {
+                name: "Spotifast".into(),
+                kind: ChannelKind::Music,
+                input_device_id: None,
+                color_accent: None,
+                source: Some(AudioSource::Application {
+                    process_name: "spotifast.exe".into(),
+                    pid: Some(402),
+                    isolated_device_id: None,
+                    isolated_device_name: None,
+                }),
+            },
+            0,
+        ));
+        legacy.channels.push(ChannelState::from_config(
+            ChannelConfig {
+                name: "Soloist".into(),
+                kind: ChannelKind::Custom,
+                input_device_id: None,
+                color_accent: None,
+                source: Some(AudioSource::Application {
+                    process_name: "soloist.exe".into(),
+                    pid: Some(401),
+                    isolated_device_id: None,
+                    isolated_device_name: None,
+                }),
+            },
+            1,
+        ));
+        let (svc5, _) = make_service(legacy);
+        assert_eq!(
+            svc5.routing_diagnostics()
+                .unwrap()
+                .duplicate_loopback_channels
+                .len(),
+            1
+        );
+        assert_eq!(svc5.fix_routing_conflicts().unwrap(), 1);
+        let fixed = svc5.state_snapshot();
+        assert!(matches!(
+            fixed.channels[0].source,
+            AudioSource::Application { .. }
+        ));
+        assert_eq!(fixed.channels[1].source, AudioSource::None);
     }
 
     #[test]
