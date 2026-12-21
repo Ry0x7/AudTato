@@ -43,7 +43,10 @@ use crate::system::backup::{
     read_backup_file, read_backup_from_data_dir, write_backup_file, AppBackup, BackupImportSummary,
     ImportSourceKind, LegacyAppInstallation,
 };
-use crate::system::hotkeys::{format_hotkey_label, gpui_key_to_vk, GlobalHotkeyManager};
+use crate::system::hotkeys::{
+    format_hotkey_label, gpui_key_to_vk_with_shift, poll_foreground_extra_key, pressed_extra_vks,
+    GlobalHotkeyManager,
+};
 use crate::system::settings::{
     current_unix_secs, default_keybinds, default_settings_path, save_settings, AccentColor,
     HotkeyAction, KeybindEntry, MixerLayout, PotatoAppsDisplay, SpectrumSource, SpectrumStyle,
@@ -273,6 +276,7 @@ pub struct MixerView {
     close_to_tray_flag: Rc<Cell<bool>>,
     hotkeys: Option<Arc<GlobalHotkeyManager>>,
     pub(crate) recording_hotkey: Option<HotkeyAction>,
+    pub(crate) hotkey_failures: HashMap<HotkeyAction, String>,
     window_hwnd: Rc<Cell<isize>>,
     ui_shows_meters: Rc<Cell<bool>>,
     eco_mode: Rc<Cell<bool>>,
@@ -377,6 +381,7 @@ pub struct MixerView {
     _event_task: Task<()>,
     _rec_task: Option<Task<()>>,
     _sessions_task: Option<Task<()>>,
+    _hotkey_rec_task: Option<Task<()>>,
     pub(crate) active_drag: Option<ActivePointerDrag>,
 }
 
@@ -618,8 +623,15 @@ impl MixerView {
             settings_path,
             tray_available,
             close_to_tray_flag,
-            hotkeys,
+            hotkeys: {
+                let _ = &hotkeys;
+                hotkeys.clone()
+            },
             recording_hotkey: None,
+            hotkey_failures: hotkeys
+                .as_ref()
+                .map(|h| h.failed_bindings())
+                .unwrap_or_default(),
             window_hwnd,
             ui_shows_meters,
             eco_mode,
@@ -703,6 +715,7 @@ impl MixerView {
             _event_task: event_task,
             _rec_task: None,
             _sessions_task: None,
+            _hotkey_rec_task: None,
             active_drag: None,
         };
         if let Some(err) = startup_error.or(device_err) {
@@ -849,7 +862,7 @@ impl MixerView {
             self.popover = None;
             self.apps_modal_channel = None;
             self.focused_field = None;
-            self.recording_hotkey = None;
+            self.cancel_recording_hotkey();
             self.active_drag = None;
             match page {
                 NavPage::Soundboard => {
@@ -1492,7 +1505,7 @@ impl MixerView {
         self.apps_modal_channel = None;
         self.popover = None;
         self.focused_field = None;
-        self.recording_hotkey = None;
+        self.cancel_recording_hotkey();
         self.page_nonce = self.page_nonce.wrapping_add(1);
         self.save_user_settings();
     }
@@ -1571,7 +1584,7 @@ impl MixerView {
         self.popover = None;
         self.apps_modal_channel = None;
         self.focused_field = None;
-        self.recording_hotkey = None;
+        self.cancel_recording_hotkey();
         self.page_nonce = self.page_nonce.wrapping_add(1);
 
         self.save_user_settings();
@@ -3432,7 +3445,7 @@ impl MixerView {
         self.popover = None;
         self.apps_modal_channel = None;
         self.focused_field = None;
-        self.recording_hotkey = None;
+        self.cancel_recording_hotkey();
         self.mix_list_filter = MixKindFilter::All;
         self.diagnostic_banner_dismissed = false;
         self.page_nonce = self.page_nonce.wrapping_add(1);
@@ -3497,7 +3510,7 @@ impl MixerView {
         self.popover = None;
         self.apps_modal_channel = None;
         self.focused_field = None;
-        self.recording_hotkey = None;
+        self.cancel_recording_hotkey();
         self.mix_list_filter = MixKindFilter::All;
         self.diagnostic_banner_dismissed = false;
         self.page_nonce = self.page_nonce.wrapping_add(1);
@@ -4249,19 +4262,63 @@ impl MixerView {
         );
     }
 
-    pub(crate) fn sync_global_hotkeys(&self) {
-        if let Some(hk) = &self.hotkeys {
-            hk.update_bindings(&self.settings.keybinds);
+    pub(crate) fn sync_global_hotkeys(&mut self) {
+        self.hotkey_failures = self
+            .hotkeys
+            .as_ref()
+            .map(|hk| hk.update_bindings(&self.settings.keybinds))
+            .unwrap_or_default();
+    }
+
+    pub(crate) fn cancel_recording_hotkey(&mut self) {
+        self._hotkey_rec_task = None;
+        if self.recording_hotkey.take().is_some() {
+            self.sync_global_hotkeys();
         }
     }
 
-    pub(crate) fn start_recording_hotkey(&mut self, action: HotkeyAction, cx: &mut Context<Self>) {
+    pub(crate) fn start_recording_hotkey(
+        &mut self,
+        action: HotkeyAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.focused_field = None;
+        window.focus(&self.focus_handle, cx);
         if self.recording_hotkey == Some(action) {
-            self.recording_hotkey = None;
-        } else {
-            self.recording_hotkey = Some(action);
+            self.cancel_recording_hotkey();
+            cx.notify();
+            return;
         }
+        self.recording_hotkey = Some(action);
+        // Pause active OS global hotkeys so pressing an already-bound chord records cleanly
+        // instead of firing the old action.
+        if let Some(hk) = &self.hotkeys {
+            let _ = hk.update_bindings(&[]);
+        }
+        let hwnd = self.window_hwnd.get();
+        let initially_down = pressed_extra_vks(hwnd);
+        self._hotkey_rec_task = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(25))
+                .await;
+            let detected = poll_foreground_extra_key(hwnd, &initially_down);
+            let keep_going = this
+                .update(cx, |view, cx| {
+                    if view.recording_hotkey != Some(action) {
+                        return false;
+                    }
+                    if let Some((mods, vk)) = detected {
+                        view.set_hotkey_binding(action, mods, vk, cx);
+                        return false;
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !keep_going {
+                break;
+            }
+        }));
         cx.notify();
     }
 
@@ -4272,32 +4329,49 @@ impl MixerView {
         vk: u32,
         cx: &mut Context<Self>,
     ) {
-        let label = format_hotkey_label(modifiers, vk);
-        let entry = KeybindEntry {
-            action,
-            modifiers,
-            vk,
-            label: label.clone(),
-        };
-        if let Some(slot) = self
-            .settings
-            .keybinds
-            .iter_mut()
-            .find(|e| e.action == action)
-        {
-            *slot = entry;
-        } else {
-            self.settings.keybinds.push(entry);
-        }
+        self._hotkey_rec_task = None;
         self.recording_hotkey = None;
+        let norm_mods = if vk == 0 { 0 } else { modifiers & 0x0F };
+        let label = format_hotkey_label(norm_mods, vk);
+        let reassigned = apply_hotkey_binding(&mut self.settings.keybinds, action, norm_mods, vk);
         self.save_user_settings();
         self.sync_global_hotkeys();
-        let msg = if vk == 0 {
-            "Keybind cleared".to_owned()
+        let (msg, kind) = if vk == 0 {
+            ("Keybind cleared".to_owned(), ToastKind::Info)
+        } else if let Some(reason) = self.hotkey_failures.get(&action) {
+            (
+                format!("Could not register {label}: {reason}. Pick another shortcut."),
+                ToastKind::Error,
+            )
+        } else if let Some(prev) = reassigned {
+            (
+                format!(
+                    "Bound {label} (unassigned from {})",
+                    hotkey_action_label(prev)
+                ),
+                ToastKind::Success,
+            )
         } else {
-            format!("Bound shortcut: {label}")
+            (format!("Bound shortcut: {label}"), ToastKind::Success)
         };
-        self.push_toast(msg, ToastKind::Success, cx);
+        self.push_toast(msg, kind, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn retry_hotkey_registration(&mut self, cx: &mut Context<Self>) {
+        self.sync_global_hotkeys();
+        if self.hotkey_failures.is_empty() {
+            self.push_toast("All global keybinds are active", ToastKind::Success, cx);
+        } else {
+            self.push_toast(
+                format!(
+                    "{} keybind(s) still in use by another app",
+                    self.hotkey_failures.len()
+                ),
+                ToastKind::Error,
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -4306,11 +4380,23 @@ impl MixerView {
     }
 
     pub(crate) fn reset_hotkeys_to_defaults(&mut self, cx: &mut Context<Self>) {
+        self._hotkey_rec_task = None;
         self.recording_hotkey = None;
         self.settings.keybinds = default_keybinds();
         self.save_user_settings();
         self.sync_global_hotkeys();
-        self.push_toast("Global keybinds reset to defaults", ToastKind::Success, cx);
+        if self.hotkey_failures.is_empty() {
+            self.push_toast("Global keybinds reset to defaults", ToastKind::Success, cx);
+        } else {
+            self.push_toast(
+                format!(
+                    "Defaults reset, but {} keybind(s) are already in use by another app",
+                    self.hotkey_failures.len()
+                ),
+                ToastKind::Error,
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -4320,16 +4406,40 @@ impl MixerView {
             HotkeyAction::ToggleMicMute => {
                 if let Some(id) = self.mic_or_first_channel_id() {
                     self.toggle_channel_mute_all(id, cx);
+                    if let Some(ch) = self.channel(id) {
+                        let any_a = ch.route_to_monitor || ch.bus_routes.a2 || ch.bus_routes.a3;
+                        let any_b = ch.route_to_stream || ch.bus_routes.b2;
+                        let muted = (any_a && ch.monitor_muted)
+                            || (any_b && ch.stream_muted)
+                            || ch.custom_sends.iter().any(|s| s.routed && s.muted);
+                        self.push_toast(
+                            if muted { "Mic muted" } else { "Mic unmuted" },
+                            ToastKind::Info,
+                            cx,
+                        );
+                    }
                 }
             }
             HotkeyAction::CycleAudition => {
                 let next = next_audition_mode(self.state.master.effective_audition_mode());
                 self.set_audition_mode(next, cx);
+                let label = match next {
+                    AuditionMode::Monitor => "Hearing: My Mix",
+                    AuditionMode::Stream => "Hearing: Stream Mix",
+                    AuditionMode::Both => "Hearing: Both",
+                };
+                self.push_toast(label, ToastKind::Info, cx);
             }
             HotkeyAction::CycleDualOutput => {
                 if self.has_secondary_speakers() {
                     let next = next_dual_output_mode(self.state.master.dual_output_mode);
                     self.set_dual_output_mode(next, cx);
+                    let label = match next {
+                        DualOutputMode::Primary => "Output: IEM",
+                        DualOutputMode::Secondary => "Output: Speakers",
+                        DualOutputMode::Both => "Output: Both",
+                    };
+                    self.push_toast(label, ToastKind::Info, cx);
                 } else {
                     self.push_toast(
                         "Pick a distinct Secondary Speakers device in Settings -> Audio to switch outputs",
@@ -4344,6 +4454,12 @@ impl MixerView {
             HotkeyAction::TriggerSoundPad(idx) => {
                 if let Some(pad_id) = self.sound_pads.get(usize::from(idx)).map(|p| p.id.clone()) {
                     self.trigger_sound_pad(&pad_id, cx);
+                } else {
+                    self.push_toast(
+                        format!("Soundboard Pad {} has no clip assigned", idx + 1),
+                        ToastKind::Info,
+                        cx,
+                    );
                 }
             }
             HotkeyAction::ToggleMiniMode | HotkeyAction::ShowHideWindow => {}
@@ -4688,12 +4804,15 @@ impl MixerView {
         if let Some(action) = self.recording_hotkey {
             let key = event.keystroke.key.as_str();
             if key.eq_ignore_ascii_case("escape") {
-                self.recording_hotkey = None;
+                self.cancel_recording_hotkey();
                 cx.notify();
                 return;
             }
-            if let Some(vk) = gpui_key_to_vk(key) {
-                let mod_mask = gpui_modifiers_to_hotkey_mask(&event.keystroke.modifiers);
+            if let Some((vk, implied_shift)) = gpui_key_to_vk_with_shift(key) {
+                let mut mod_mask = gpui_modifiers_to_hotkey_mask(&event.keystroke.modifiers);
+                if implied_shift {
+                    mod_mask |= HOTKEY_MOD_SHIFT;
+                }
                 self.set_hotkey_binding(action, mod_mask, vk, cx);
             }
             return;
@@ -5074,6 +5193,53 @@ fn default_backup_export_dir() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
+/// Human-readable label for a global hotkey action used in reassignment/conflict toasts.
+pub(crate) fn hotkey_action_label(action: HotkeyAction) -> String {
+    match action {
+        HotkeyAction::ToggleMicMute => "Toggle Mic Mute".to_owned(),
+        HotkeyAction::CycleAudition => "Cycle Audition Mix".to_owned(),
+        HotkeyAction::CycleDualOutput => "Cycle Dual Output".to_owned(),
+        HotkeyAction::ToggleRecording => "Start / Stop Recording".to_owned(),
+        HotkeyAction::ToggleMiniMode => "Toggle Mini Mode".to_owned(),
+        HotkeyAction::ShowHideWindow => "Show / Hide AudTato".to_owned(),
+        HotkeyAction::TriggerSoundPad(idx) => format!("Soundboard Pad {}", idx + 1),
+    }
+}
+
+/// Applies a hotkey binding, unbinding any other action that previously owned the same
+/// `(modifiers, vk)` chord and returning the unassigned action (if any).
+pub(crate) fn apply_hotkey_binding(
+    entries: &mut Vec<KeybindEntry>,
+    action: HotkeyAction,
+    modifiers: u32,
+    vk: u32,
+) -> Option<HotkeyAction> {
+    let norm_mods = if vk == 0 { 0 } else { modifiers & 0x0F };
+    let mut reassigned = None;
+    if vk != 0 {
+        for other in entries.iter_mut() {
+            if other.action != action && other.vk == vk && (other.modifiers & 0x0F) == norm_mods {
+                reassigned = Some(other.action);
+                other.modifiers = 0;
+                other.vk = 0;
+                other.label = "Unbound".to_owned();
+            }
+        }
+    }
+    let entry = KeybindEntry {
+        action,
+        modifiers: norm_mods,
+        vk,
+        label: format_hotkey_label(norm_mods, vk),
+    };
+    if let Some(slot) = entries.iter_mut().find(|e| e.action == action) {
+        *slot = entry;
+    } else {
+        entries.push(entry);
+    }
+    reassigned
+}
+
 fn folder_source_label(dir: &Path) -> String {
     let name = dir
         .file_name()
@@ -5123,6 +5289,61 @@ mod tests {
             gpui_modifiers_to_hotkey_mask(&mods),
             HOTKEY_MOD_ALT | HOTKEY_MOD_CTRL | HOTKEY_MOD_SHIFT | HOTKEY_MOD_WIN
         );
+    }
+
+    #[test]
+    fn apply_hotkey_binding_assigns_reassigns_duplicates_and_clears() {
+        let mut entries = default_keybinds();
+        // Assign new chord with no conflict.
+        assert_eq!(
+            apply_hotkey_binding(
+                &mut entries,
+                HotkeyAction::ToggleRecording,
+                HOTKEY_MOD_CTRL | HOTKEY_MOD_ALT,
+                0x78, // F9
+            ),
+            None
+        );
+        let rec = entries
+            .iter()
+            .find(|e| e.action == HotkeyAction::ToggleRecording)
+            .unwrap();
+        assert_eq!(rec.label, "Ctrl+Alt+F9");
+
+        // Reassign the same chord to Soundboard Pad 1 -> Recording gets unbound.
+        assert_eq!(
+            apply_hotkey_binding(
+                &mut entries,
+                HotkeyAction::TriggerSoundPad(0),
+                HOTKEY_MOD_CTRL | HOTKEY_MOD_ALT,
+                0x78,
+            ),
+            Some(HotkeyAction::ToggleRecording)
+        );
+        let rec_after = entries
+            .iter()
+            .find(|e| e.action == HotkeyAction::ToggleRecording)
+            .unwrap();
+        assert_eq!(rec_after.vk, 0);
+        assert_eq!(rec_after.label, "Unbound");
+        let pad = entries
+            .iter()
+            .find(|e| e.action == HotkeyAction::TriggerSoundPad(0))
+            .unwrap();
+        assert_eq!(pad.vk, 0x78);
+
+        // Clearing sets vk=0 and modifiers=0.
+        assert_eq!(
+            apply_hotkey_binding(&mut entries, HotkeyAction::TriggerSoundPad(0), 0x07, 0),
+            None
+        );
+        let pad_clr = entries
+            .iter()
+            .find(|e| e.action == HotkeyAction::TriggerSoundPad(0))
+            .unwrap();
+        assert_eq!(pad_clr.vk, 0);
+        assert_eq!(pad_clr.modifiers, 0);
+        assert_eq!(pad_clr.label, "Unbound");
     }
 
     #[test]

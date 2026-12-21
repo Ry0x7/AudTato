@@ -22,8 +22,8 @@ use crate::ui::components::controls::{
     TextFieldId, ViewAction,
 };
 use crate::ui::design::icons::{
-    icon, CHECK, CHEVRON_DOWN, COFFEE, DOWNLOAD, FOLDER, GEAR, HELP_CIRCLE, LINK, PLUS, REFRESH,
-    SHIELD_CHECK, SLIDERS, SPEAKERS_DUAL, TRASH, UPLOAD, WAVE,
+    icon, ALERT_TRIANGLE, CHECK, CHEVRON_DOWN, COFFEE, DOWNLOAD, FOLDER, GEAR, HELP_CIRCLE, LINK,
+    PLUS, REFRESH, SHIELD_CHECK, SLIDERS, SPEAKERS_DUAL, TRASH, UPLOAD, WAVE,
 };
 use crate::ui::design::theme::{alpha, ink_on, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
@@ -760,7 +760,7 @@ impl MixerView {
             (
                 HotkeyAction::ToggleMicMute,
                 "Toggle Mic Mute",
-                "Mutes or unmutes your Microphone on Stream Mix",
+                "Mutes or unmutes your Microphone across all routed mixes",
             ),
             (
                 HotkeyAction::CycleAudition,
@@ -797,8 +797,9 @@ impl MixerView {
             let entry = s.keybinds.iter().find(|k| k.action == action);
             let bound = entry.is_some_and(|e| e.vk != 0);
             let recording = self.recording_hotkey == Some(action);
+            let failure = self.hotkey_failures.get(&action).cloned();
             let pill_text = if recording {
-                "Press shortcut… (Esc to cancel)".to_owned()
+                "Press shortcut... (Esc to cancel)".to_owned()
             } else if let Some(e) = entry.filter(|e| e.vk != 0) {
                 if e.label.trim().is_empty() {
                     format_hotkey_label(e.modifiers, e.vk)
@@ -819,11 +820,16 @@ impl MixerView {
                 .rounded(px(RADIUS_CONTROL))
                 .bg(if recording {
                     alpha(p.accent, 0.08)
+                } else if failure.is_some() {
+                    alpha(p.warn, 0.06)
                 } else {
                     p.bg_inset
                 })
                 .when(recording, |d| {
                     d.border_1().border_color(alpha(p.accent, 0.45))
+                })
+                .when(!recording && failure.is_some(), |d| {
+                    d.border_1().border_color(alpha(p.warn, 0.35))
                 })
                 .child(
                     div()
@@ -846,7 +852,16 @@ impl MixerView {
                                 .text_size(px(TEXT_CAPTION))
                                 .text_color(p.text_muted)
                                 .child(subtitle),
-                        ),
+                        )
+                        .when_some(failure.clone(), |d, reason| {
+                            d.child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(TEXT_CAPTION))
+                                    .text_color(p.warn)
+                                    .child(reason),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -879,6 +894,12 @@ impl MixerView {
                                             .border_1()
                                             .border_color(p.accent)
                                             .text_color(p.text_accent)
+                                    } else if failure.is_some() {
+                                        d.bg(p.bg_elevated)
+                                            .border_1()
+                                            .border_color(alpha(p.warn, 0.7))
+                                            .text_color(p.warn)
+                                            .hover(|st| st.bg(p.bg_hover))
                                     } else if bound {
                                         d.bg(p.bg_elevated)
                                             .text_color(p.text_primary)
@@ -890,8 +911,8 @@ impl MixerView {
                                     }
                                 })
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.start_recording_hotkey(action, cx);
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.start_recording_hotkey(action, window, cx);
                                 }))
                                 .child(pill_text),
                         )
@@ -933,7 +954,7 @@ impl MixerView {
                 .text_size(px(TEXT_CAPTION))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text_muted)
-                .child("Soundboard Pads (1–6)"),
+                .child("Soundboard Pads (1-6)"),
         );
         for pad_idx in 0u8..6 {
             let pad_sub = self
@@ -981,7 +1002,7 @@ impl MixerView {
                                 div()
                                     .text_size(px(TEXT_CAPTION))
                                     .text_color(p.text_muted)
-                                    .child("Click any pill to record a system-wide Windows shortcut (active even while gaming)"),
+                                    .child("Click any pill to record a system-wide Windows shortcut (supports combos, F1-F24, Numpad, and media keys)."),
                             ),
                     )
                     .child(
@@ -991,6 +1012,38 @@ impl MixerView {
                             })),
                     ),
             )
+            .when(!self.hotkey_failures.is_empty(), |d| {
+                d.child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(RADIUS_CONTROL))
+                        .bg(alpha(p.warn, 0.10))
+                        .border_1()
+                        .border_color(alpha(p.warn, 0.45))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(icon(ALERT_TRIANGLE, 15.0, p.warn))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(TEXT_CAPTION))
+                                .text_color(p.text_secondary)
+                                .child(format!(
+                                    "{} shortcut(s) could not be registered because another app (e.g. Discord, NVIDIA, or Wave Link) is already using them. Click a highlighted pill to pick a different key, or close that app and click Retry.",
+                                    self.hotkey_failures.len()
+                                )),
+                        )
+                        .child(
+                            button("set-hk-retry", Some(REFRESH), "Retry", &p).on_click(
+                                cx.listener(|view, _, _, cx| {
+                                    view.retry_hotkey_registration(cx);
+                                }),
+                            ),
+                        ),
+                )
+            })
             .child(keybinds_list);
 
         // 6. Appearance (17-theme grouped swatch gallery + accent pills) & Workspace

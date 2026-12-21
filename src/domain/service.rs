@@ -686,25 +686,19 @@ impl MixerService {
         Ok(updated)
     }
 
-    /// Atomically mutes or unmutes ALL currently routed mixes of `id` (Monitor, Stream, and every
-    /// routed Custom Mix like `MicFX`), and clears any stale mute flag on unrouted mixes.
+    /// Atomically mutes or unmutes ALL currently routed mixes of `id` (`A1`-`A3`, `B1`-`B2`, and
+    /// every routed Custom Mix like `MicFX`), and clears any stale mute flag on unrouted mixes.
     pub fn toggle_channel_mute_all_routed(&self, id: ChannelId) -> Result<ChannelState> {
         let (updated, revision) = self.mutate_state(|state| {
-            let mut all_cols = Vec::with_capacity(state.custom_mixes.len() + 2);
-            all_cols.push(MixColumnId::Monitor);
-            all_cols.push(MixColumnId::Stream);
-            all_cols.extend(
-                state
-                    .custom_mixes
-                    .iter()
-                    .map(|m| MixColumnId::Custom { id: m.id }),
-            );
             let ch = state
                 .channels
                 .iter_mut()
                 .find(|c| c.id == id)
                 .ok_or_else(|| AudTatoError::not_found("channel", id.to_string()))?;
-            if !ch.has_any_routed_mix(&all_cols) {
+            let any_a = ch.route_to_monitor || ch.bus_routes.a2 || ch.bus_routes.a3;
+            let any_b = ch.route_to_stream || ch.bus_routes.b2;
+            let any_custom = ch.custom_sends.iter().any(|s| s.routed);
+            if !(any_a || any_b || any_custom) {
                 ch.monitor_muted = false;
                 ch.stream_muted = false;
                 for send in &mut ch.custom_sends {
@@ -712,9 +706,12 @@ impl MixerService {
                 }
                 return Ok(ch.clone());
             }
-            let target_muted = !ch.all_routed_muted(&all_cols);
-            ch.monitor_muted = ch.route_to_monitor && target_muted;
-            ch.stream_muted = ch.route_to_stream && target_muted;
+            let all_muted = (!any_a || ch.monitor_muted)
+                && (!any_b || ch.stream_muted)
+                && ch.custom_sends.iter().filter(|s| s.routed).all(|s| s.muted);
+            let target_muted = !all_muted;
+            ch.monitor_muted = any_a && target_muted;
+            ch.stream_muted = any_b && target_muted;
             for send in &mut ch.custom_sends {
                 send.muted = send.routed && target_muted;
             }
@@ -4247,6 +4244,50 @@ mod tests {
         let ch = svc.toggle_channel_mute_all_routed(mic.id).unwrap();
         assert!(!ch.is_muted_in_mix(micfx_col));
         assert!(!ch.all_routed_muted(&visible));
+
+        // Channels routed ONLY to aux buses (B2 / A2) must toggle their backing mute flag cleanly.
+        let mut b2_only = ChannelState::from_config(
+            ChannelConfig {
+                name: "B2 Mic".into(),
+                kind: ChannelKind::Mic,
+                input_device_id: None,
+                color_accent: None,
+                source: Some(AudioSource::DefaultInput),
+            },
+            0,
+        );
+        b2_only.set_route(BananaBus::A1, false);
+        b2_only.set_route(BananaBus::B1, false);
+        b2_only.set_route(BananaBus::B2, true);
+        let mut a2_only = ChannelState::from_config(
+            ChannelConfig {
+                name: "A2 Monitor".into(),
+                kind: ChannelKind::Aux,
+                input_device_id: None,
+                color_accent: None,
+                source: Some(AudioSource::DefaultInput),
+            },
+            1,
+        );
+        a2_only.set_route(BananaBus::A1, false);
+        a2_only.set_route(BananaBus::B1, false);
+        a2_only.set_route(BananaBus::A2, true);
+        let b2_id = b2_only.id;
+        let a2_id = a2_only.id;
+        let mut aux_state = MixerState::empty();
+        aux_state.channels.push(b2_only);
+        aux_state.channels.push(a2_only);
+        let (aux_svc, _) = make_service(aux_state);
+
+        let b2_muted = aux_svc.toggle_channel_mute_all_routed(b2_id).unwrap();
+        assert!(b2_muted.stream_muted && !b2_muted.monitor_muted);
+        let b2_unmuted = aux_svc.toggle_channel_mute_all_routed(b2_id).unwrap();
+        assert!(!b2_unmuted.stream_muted && !b2_unmuted.monitor_muted);
+
+        let a2_muted = aux_svc.toggle_channel_mute_all_routed(a2_id).unwrap();
+        assert!(a2_muted.monitor_muted && !a2_muted.stream_muted);
+        let a2_unmuted = aux_svc.toggle_channel_mute_all_routed(a2_id).unwrap();
+        assert!(!a2_unmuted.monitor_muted && !a2_unmuted.stream_muted);
 
         // Re-routing Monitor after muting MicFX starts Monitor active (not ghost-muted).
         svc.toggle_channel_mix_mute(mic.id, micfx_col).unwrap();
