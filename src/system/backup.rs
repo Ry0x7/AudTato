@@ -74,6 +74,7 @@ const KNOWN_SETTINGS_KEYS: &[&str] = &[
     "secondary_speakers_device_id",
     "dual_output_mode",
     "onboarding_completed",
+    "quickstart_tips_dismissed",
     "recordings_dir",
     "vst_scan_paths",
     "sample_rate",

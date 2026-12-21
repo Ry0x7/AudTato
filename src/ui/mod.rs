@@ -68,6 +68,17 @@ mod win32_window {
         unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }
     }
 
+    pub fn is_foreground_and_visible(hwnd: isize) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        let h = HWND(hwnd as *mut core::ffi::c_void);
+        // SAFETY: `h` is a live top-level Win32 window handle owned by this process.
+        unsafe {
+            IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() && GetForegroundWindow() == h
+        }
+    }
+
     pub fn window_render_tier(hwnd: isize) -> super::WindowRenderTier {
         if hwnd == 0 {
             return super::WindowRenderTier::Foreground;
@@ -540,7 +551,7 @@ pub fn run_with_application(
                 &crate::system::state_store::default_state_path(),
             );
             if let Some(hk) = &hotkeys_on_quit {
-                hk.update_bindings(&[]);
+                let _ = hk.update_bindings(&[]);
             }
             #[cfg(windows)]
             {
@@ -672,7 +683,7 @@ pub fn run_with_application(
             cx: &mut gpui::AsyncApp,
         ) {
             let hwnd = win_hwnd.get();
-            if win32_window::is_visible_unminimized(hwnd) {
+            if win32_window::is_foreground_and_visible(hwnd) {
                 win32_window::hide_hwnd(hwnd);
             } else {
                 show_and_focus_window(win_hwnd, win_handle, view_entity, cx);
@@ -737,6 +748,9 @@ pub fn run_with_application(
                                 let _ = handle.update(cx, |_, window, cx| {
                                     ent.update(cx, |view, cx| view.toggle_mini_mode(window, cx));
                                 });
+                            }
+                            if !win32_window::is_visible_unminimized(win_hwnd.get()) {
+                                show_and_focus_window(&win_hwnd, &win_handle, &view_entity, cx);
                             }
                         }
                         other => {

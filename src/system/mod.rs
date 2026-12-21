@@ -11,3 +11,4 @@ pub mod state_store;
 pub mod tray;
 pub mod updater;
 pub mod voicemeeter;
+pub mod vst_chains;

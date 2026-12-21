@@ -22,8 +22,8 @@ use crate::ui::components::controls::{
     TextFieldId, ViewAction,
 };
 use crate::ui::design::icons::{
-    icon, CHECK, CHEVRON_DOWN, COFFEE, DOWNLOAD, FOLDER, GEAR, LINK, PLUS, REFRESH, SHIELD_CHECK,
-    SLIDERS, SPARKLES, SPEAKERS_DUAL, TRASH, UPLOAD,
+    icon, ALERT_TRIANGLE, CHECK, CHEVRON_DOWN, COFFEE, DOWNLOAD, FOLDER, GEAR, HELP_CIRCLE, LINK,
+    PLUS, REFRESH, SHIELD_CHECK, SLIDERS, SPEAKERS_DUAL, TRASH, UPLOAD, WAVE,
 };
 use crate::ui::design::theme::{alpha, ink_on, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
@@ -760,7 +760,7 @@ impl MixerView {
             (
                 HotkeyAction::ToggleMicMute,
                 "Toggle Mic Mute",
-                "Mutes or unmutes your Microphone on Stream Mix",
+                "Mutes or unmutes your Microphone across all routed mixes",
             ),
             (
                 HotkeyAction::CycleAudition,
@@ -797,8 +797,9 @@ impl MixerView {
             let entry = s.keybinds.iter().find(|k| k.action == action);
             let bound = entry.is_some_and(|e| e.vk != 0);
             let recording = self.recording_hotkey == Some(action);
+            let failure = self.hotkey_failures.get(&action).cloned();
             let pill_text = if recording {
-                "Press shortcut… (Esc to cancel)".to_owned()
+                "Press shortcut... (Esc to cancel)".to_owned()
             } else if let Some(e) = entry.filter(|e| e.vk != 0) {
                 if e.label.trim().is_empty() {
                     format_hotkey_label(e.modifiers, e.vk)
@@ -819,11 +820,16 @@ impl MixerView {
                 .rounded(px(RADIUS_CONTROL))
                 .bg(if recording {
                     alpha(p.accent, 0.08)
+                } else if failure.is_some() {
+                    alpha(p.warn, 0.06)
                 } else {
                     p.bg_inset
                 })
                 .when(recording, |d| {
                     d.border_1().border_color(alpha(p.accent, 0.45))
+                })
+                .when(!recording && failure.is_some(), |d| {
+                    d.border_1().border_color(alpha(p.warn, 0.35))
                 })
                 .child(
                     div()
@@ -846,7 +852,16 @@ impl MixerView {
                                 .text_size(px(TEXT_CAPTION))
                                 .text_color(p.text_muted)
                                 .child(subtitle),
-                        ),
+                        )
+                        .when_some(failure.clone(), |d, reason| {
+                            d.child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(TEXT_CAPTION))
+                                    .text_color(p.warn)
+                                    .child(reason),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -879,6 +894,12 @@ impl MixerView {
                                             .border_1()
                                             .border_color(p.accent)
                                             .text_color(p.text_accent)
+                                    } else if failure.is_some() {
+                                        d.bg(p.bg_elevated)
+                                            .border_1()
+                                            .border_color(alpha(p.warn, 0.7))
+                                            .text_color(p.warn)
+                                            .hover(|st| st.bg(p.bg_hover))
                                     } else if bound {
                                         d.bg(p.bg_elevated)
                                             .text_color(p.text_primary)
@@ -890,8 +911,8 @@ impl MixerView {
                                     }
                                 })
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.start_recording_hotkey(action, cx);
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.start_recording_hotkey(action, window, cx);
                                 }))
                                 .child(pill_text),
                         )
@@ -933,7 +954,7 @@ impl MixerView {
                 .text_size(px(TEXT_CAPTION))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text_muted)
-                .child("Soundboard Pads (1–6)"),
+                .child("Soundboard Pads (1-6)"),
         );
         for pad_idx in 0u8..6 {
             let pad_sub = self
@@ -981,7 +1002,7 @@ impl MixerView {
                                 div()
                                     .text_size(px(TEXT_CAPTION))
                                     .text_color(p.text_muted)
-                                    .child("Click any pill to record a system-wide Windows shortcut (active even while gaming)"),
+                                    .child("Click any pill to record a system-wide Windows shortcut (supports combos, F1-F24, Numpad, and media keys)."),
                             ),
                     )
                     .child(
@@ -991,6 +1012,38 @@ impl MixerView {
                             })),
                     ),
             )
+            .when(!self.hotkey_failures.is_empty(), |d| {
+                d.child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(RADIUS_CONTROL))
+                        .bg(alpha(p.warn, 0.10))
+                        .border_1()
+                        .border_color(alpha(p.warn, 0.45))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(icon(ALERT_TRIANGLE, 15.0, p.warn))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(TEXT_CAPTION))
+                                .text_color(p.text_secondary)
+                                .child(format!(
+                                    "{} shortcut(s) could not be registered because another app (e.g. Discord, NVIDIA, or Wave Link) is already using them. Click a highlighted pill to pick a different key, or close that app and click Retry.",
+                                    self.hotkey_failures.len()
+                                )),
+                        )
+                        .child(
+                            button("set-hk-retry", Some(REFRESH), "Retry", &p).on_click(
+                                cx.listener(|view, _, _, cx| {
+                                    view.retry_hotkey_registration(cx);
+                                }),
+                            ),
+                        ),
+                )
+            })
             .child(keybinds_list);
 
         // 6. Appearance (17-theme grouped swatch gallery + accent pills) & Workspace
@@ -1260,7 +1313,7 @@ impl MixerView {
             .child(setting_row(
                 "Setup Wizard",
                 "Re-configure headphones/speakers, microphone setup, and Discord stream protection",
-                button("set-rerun-wiz", Some(SPARKLES), "Re-run Setup Wizard", &p)
+                button("set-rerun-wiz", Some(WAVE), "Re-run Setup Wizard", &p)
                     .on_click(cx.listener(|view, _, _, cx| view.open_onboarding(cx))),
                 &p,
             ));
@@ -1438,17 +1491,108 @@ impl MixerView {
                 p,
             ))
             .child(setting_row(
-                "Import Mic VST Chain",
-                "Cantabile, Wave Link, Light Host or JSON list · adds matched plugins to your Mic",
-                button("set-vst-chain-import", Some(FOLDER), "Import VST Chain…", p).on_click(
-                    cx.listener(|view, _, _, cx| {
-                        if let Some(id) = view.mic_or_first_channel_id() {
-                            view.pick_and_import_vst_chain(id, cx);
-                        }
-                    }),
-                ),
+                "Import Mic VST Chain (Optional)",
+                "Optional: copy your mic plugins from Wave Link, Cantabile, or Light Host.",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        button(
+                            "set-vst-guide-toggle",
+                            Some(if self.settings_vst_guide_open {
+                                CHEVRON_DOWN
+                            } else {
+                                HELP_CIRCLE
+                            }),
+                            "Where to find file",
+                            p,
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.toggle_settings_vst_guide(cx);
+                        })),
+                    )
+                    .child(
+                        button("set-vst-chain-import", Some(FOLDER), "Import VST Chain...", p)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                if let Some(id) = view.mic_or_first_channel_id() {
+                                    view.pick_and_import_vst_chain(id, cx);
+                                }
+                            })),
+                    ),
                 p,
-            ));
+            ))
+            .when(self.settings_vst_guide_open, |d| {
+                d.child(crate::ui::overlays::onboarding::vst_host_guide_box(p))
+            });
+
+        if !self.detected_vst_chains.is_empty() {
+            let mut vst_rows = div().flex().flex_col().gap(px(6.0));
+            for (idx, found) in self.detected_vst_chains.iter().enumerate() {
+                let title = format!("{} · {}", found.host, found.file_name);
+                let full_path = found.path.display().to_string();
+                let import_path = found.path.clone();
+                vst_rows = vst_rows.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(RADIUS_CONTROL))
+                        .bg(p.bg_inset)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(TEXT_CONTROL))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(TEXT_CAPTION))
+                                        .text_color(p.text_muted)
+                                        .child(full_path),
+                                ),
+                        )
+                        .child(
+                            button(
+                                ElementId::Name(format!("set-vst-import-auto-{idx}").into()),
+                                Some(DOWNLOAD),
+                                "Import Now",
+                                p,
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, _, cx| {
+                                    if let Some(id) = view.mic_or_first_channel_id() {
+                                        view.import_vst_chain_file(id, import_path.clone(), cx);
+                                    }
+                                },
+                            )),
+                        ),
+                );
+            }
+            card = card
+                .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
+                .child(
+                    div()
+                        .text_size(px(TEXT_CAPTION))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_muted)
+                        .child("Detected Mic VST Chains"),
+                )
+                .child(vst_rows);
+        }
 
         if !self.detected_voicemeeter_xmls.is_empty() {
             let mut rows = div().flex().flex_col().gap(px(6.0));
@@ -1496,7 +1640,7 @@ impl MixerView {
                         .child(
                             button(
                                 ElementId::Name(format!("set-vm-import-auto-{idx}").into()),
-                                Some(SPARKLES),
+                                Some(DOWNLOAD),
                                 "Import Now",
                                 p,
                             )

@@ -5,6 +5,19 @@ use crate::system::settings::{
     HotkeyAction, KeybindEntry, HOTKEY_MOD_ALT, HOTKEY_MOD_CTRL, HOTKEY_MOD_SHIFT, HOTKEY_MOD_WIN,
 };
 
+/// Extra Win32 virtual keys that `gpui-pre-windows` does not forward to `on_key_down`
+/// (numpad, Pause, PrintScreen, ScrollLock, volume/media keys), polled strictly while
+/// the user is actively recording a keybind in Settings.
+pub const EXTRA_RECORDABLE_VKS: &[u32] = &[
+    0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, // Num0..=Num9
+    0x6A, 0x6B, 0x6D, 0x6E, 0x6F, // Num*, Num+, Num-, Num., Num/
+    0x13, // Pause
+    0x2C, // PrintScreen
+    0x91, // ScrollLock
+    0xAD, 0xAE, 0xAF, // VolumeMute, VolumeDown, VolumeUp
+    0xB0, 0xB1, 0xB2, 0xB3, // MediaNext, MediaPrev, MediaStop, MediaPlayPause
+];
+
 /// Formats a modifier bitmask (`1=Alt, 2=Ctrl, 4=Shift, 8=Win`) + Win32 virtual key into a
 /// human-readable label such as `"Ctrl+Shift+M"` or `"Alt+F12"`.
 pub fn format_hotkey_label(modifiers: u32, vk: u32) -> String {
@@ -57,6 +70,10 @@ fn vk_to_label(vk: u32) -> String {
         0x2C => "PrintScreen".to_owned(),
         0x2D => "Insert".to_owned(),
         0x2E => "Delete".to_owned(),
+        0x5D => "Menu".to_owned(),
+        0x91 => "ScrollLock".to_owned(),
+        0xA6 => "BrowserBack".to_owned(),
+        0xA7 => "BrowserForward".to_owned(),
         0xAD => "VolumeMute".to_owned(),
         0xAE => "VolumeDown".to_owned(),
         0xAF => "VolumeUp".to_owned(),
@@ -79,9 +96,11 @@ fn vk_to_label(vk: u32) -> String {
     }
 }
 
-/// Maps a GPUI keystroke key name (e.g. `"m"`, `"f9"`, `"space"`, `"numpad1"`) to its Win32
-/// virtual-key code (`VK_*`). Returns `None` for bare modifiers or unmapped keys.
-pub fn gpui_key_to_vk(key: &str) -> Option<u32> {
+/// Maps a GPUI keystroke key name (e.g. `"m"`, `"f9"`, `"!"`, `"space"`, `"numpad1"`) to its
+/// `(VK_*, implied_shift)` pair. `gpui-pre-windows` converts shifted US digits/punctuation
+/// to `"!"`, `"_"`, `"?"`, etc. while clearing `modifiers.shift`, so `implied_shift` lets
+/// the recorder restore `HOTKEY_MOD_SHIFT`.
+pub fn gpui_key_to_vk_with_shift(key: &str) -> Option<(u32, bool)> {
     let k = key.trim().to_ascii_lowercase();
     if k.is_empty() {
         return None;
@@ -89,124 +108,236 @@ pub fn gpui_key_to_vk(key: &str) -> Option<u32> {
     if k.len() == 1 {
         let b = k.as_bytes()[0];
         return match b {
-            b'a'..=b'z' => Some(u32::from(b.to_ascii_uppercase())),
-            b'0'..=b'9' => Some(u32::from(b)),
-            b';' => Some(0xBA),
-            b'=' => Some(0xBB),
-            b',' => Some(0xBC),
-            b'-' => Some(0xBD),
-            b'.' => Some(0xBE),
-            b'/' => Some(0xBF),
-            b'`' => Some(0xC0),
-            b'[' => Some(0xDB),
-            b'\\' => Some(0xDC),
-            b']' => Some(0xDD),
-            b'\'' => Some(0xDE),
-            b' ' => Some(0x20),
+            b'a'..=b'z' => Some((u32::from(b.to_ascii_uppercase()), false)),
+            b'0'..=b'9' => Some((u32::from(b), false)),
+            b'!' => Some((0x31, true)),
+            b'@' => Some((0x32, true)),
+            b'#' => Some((0x33, true)),
+            b'$' => Some((0x34, true)),
+            b'%' => Some((0x35, true)),
+            b'^' => Some((0x36, true)),
+            b'&' => Some((0x37, true)),
+            b'*' => Some((0x38, true)),
+            b'(' => Some((0x39, true)),
+            b')' => Some((0x30, true)),
+            b'~' => Some((0xC0, true)),
+            b'_' => Some((0xBD, true)),
+            b'+' => Some((0xBB, true)),
+            b'{' => Some((0xDB, true)),
+            b'}' => Some((0xDD, true)),
+            b'|' => Some((0xDC, true)),
+            b':' => Some((0xBA, true)),
+            b'"' => Some((0xDE, true)),
+            b'<' => Some((0xBC, true)),
+            b'>' => Some((0xBE, true)),
+            b'?' => Some((0xBF, true)),
+            b';' => Some((0xBA, false)),
+            b'=' => Some((0xBB, false)),
+            b',' => Some((0xBC, false)),
+            b'-' => Some((0xBD, false)),
+            b'.' => Some((0xBE, false)),
+            b'/' => Some((0xBF, false)),
+            b'`' => Some((0xC0, false)),
+            b'[' => Some((0xDB, false)),
+            b'\\' => Some((0xDC, false)),
+            b']' => Some((0xDD, false)),
+            b'\'' => Some((0xDE, false)),
+            b' ' => Some((0x20, false)),
             _ => None,
         };
     }
     if let Some(num) = k.strip_prefix('f') {
         if let Ok(n) = num.parse::<u32>() {
             if (1..=24).contains(&n) {
-                return Some(0x6F + n);
+                return Some((0x6F + n, false));
             }
         }
     }
-    if let Some(rest) = k.strip_prefix("numpad").or_else(|| k.strip_prefix("num")) {
-        return match rest {
-            "0" => Some(0x60),
-            "1" => Some(0x61),
-            "2" => Some(0x62),
-            "3" => Some(0x63),
-            "4" => Some(0x64),
-            "5" => Some(0x65),
-            "6" => Some(0x66),
-            "7" => Some(0x67),
-            "8" => Some(0x68),
-            "9" => Some(0x69),
-            "*" | "multiply" => Some(0x6A),
-            "+" | "add" => Some(0x6B),
-            "-" | "subtract" => Some(0x6D),
-            "." | "decimal" => Some(0x6E),
-            "/" | "divide" => Some(0x6F),
-            _ => None,
+    if let Some(rest) = k
+        .strip_prefix("numpad_")
+        .or_else(|| k.strip_prefix("numpad"))
+        .or_else(|| k.strip_prefix("num_"))
+        .or_else(|| k.strip_prefix("num"))
+    {
+        let vk = match rest {
+            "0" => 0x60,
+            "1" => 0x61,
+            "2" => 0x62,
+            "3" => 0x63,
+            "4" => 0x64,
+            "5" => 0x65,
+            "6" => 0x66,
+            "7" => 0x67,
+            "8" => 0x68,
+            "9" => 0x69,
+            "*" | "multiply" => 0x6A,
+            "+" | "add" => 0x6B,
+            "-" | "subtract" => 0x6D,
+            "." | "decimal" => 0x6E,
+            "/" | "divide" => 0x6F,
+            _ => return None,
         };
+        return Some((vk, false));
     }
-    match k.as_str() {
-        "backspace" => Some(0x08),
-        "tab" => Some(0x09),
-        "enter" | "return" => Some(0x0D),
-        "pause" => Some(0x13),
-        "escape" | "esc" => Some(0x1B),
-        "space" => Some(0x20),
-        "pageup" | "page_up" => Some(0x21),
-        "pagedown" | "page_down" => Some(0x22),
-        "end" => Some(0x23),
-        "home" => Some(0x24),
-        "left" | "arrowleft" => Some(0x25),
-        "up" | "arrowup" => Some(0x26),
-        "right" | "arrowright" => Some(0x27),
-        "down" | "arrowdown" => Some(0x28),
-        "printscreen" | "print_screen" => Some(0x2C),
-        "insert" => Some(0x2D),
-        "delete" | "del" => Some(0x2E),
-        "volumemute" | "audiovolumemute" => Some(0xAD),
-        "volumedown" | "audiovolumedown" => Some(0xAE),
-        "volumeup" | "audiovolumeup" => Some(0xAF),
-        "medianext" | "mediatracknext" => Some(0xB0),
-        "mediaprev" | "mediatrackprevious" => Some(0xB1),
-        "mediastop" => Some(0xB2),
-        "mediaplaypause" => Some(0xB3),
-        "minus" => Some(0xBD),
-        "equal" | "equals" => Some(0xBB),
-        "bracketleft" => Some(0xDB),
-        "bracketright" => Some(0xDD),
-        "backslash" => Some(0xDC),
-        "semicolon" => Some(0xBA),
-        "quote" => Some(0xDE),
-        "comma" => Some(0xBC),
-        "period" => Some(0xBE),
-        "slash" => Some(0xBF),
-        "backquote" | "grave" => Some(0xC0),
-        _ => None,
-    }
+    let vk = match k.as_str() {
+        "backspace" => 0x08,
+        "tab" => 0x09,
+        "enter" | "return" => 0x0D,
+        "pause" => 0x13,
+        "escape" | "esc" => 0x1B,
+        "space" => 0x20,
+        "pageup" | "page_up" => 0x21,
+        "pagedown" | "page_down" => 0x22,
+        "end" => 0x23,
+        "home" => 0x24,
+        "left" | "arrowleft" => 0x25,
+        "up" | "arrowup" => 0x26,
+        "right" | "arrowright" => 0x27,
+        "down" | "arrowdown" => 0x28,
+        "printscreen" | "print_screen" => 0x2C,
+        "insert" => 0x2D,
+        "delete" | "del" => 0x2E,
+        "menu" => 0x5D,
+        "scrolllock" | "scroll_lock" => 0x91,
+        "back" => 0xA6,
+        "forward" => 0xA7,
+        "volumemute" | "audiovolumemute" => 0xAD,
+        "volumedown" | "audiovolumedown" => 0xAE,
+        "volumeup" | "audiovolumeup" => 0xAF,
+        "medianext" | "mediatracknext" => 0xB0,
+        "mediaprev" | "mediatrackprevious" => 0xB1,
+        "mediastop" => 0xB2,
+        "mediaplaypause" => 0xB3,
+        "minus" => 0xBD,
+        "equal" | "equals" => 0xBB,
+        "bracketleft" => 0xDB,
+        "bracketright" => 0xDD,
+        "backslash" => 0xDC,
+        "semicolon" => 0xBA,
+        "quote" => 0xDE,
+        "comma" => 0xBC,
+        "period" => 0xBE,
+        "slash" => 0xBF,
+        "backquote" | "grave" => 0xC0,
+        _ => return None,
+    };
+    Some((vk, false))
 }
 
-pub use platform::GlobalHotkeyManager;
+/// Maps a GPUI keystroke key name (e.g. `"m"`, `"f9"`, `"space"`, `"numpad1"`) to its Win32
+/// virtual-key code (`VK_*`). Returns `None` for bare modifiers or unmapped keys.
+pub fn gpui_key_to_vk(key: &str) -> Option<u32> {
+    gpui_key_to_vk_with_shift(key).map(|(vk, _)| vk)
+}
+
+pub use platform::{poll_foreground_extra_key, pressed_extra_vks, GlobalHotkeyManager};
 
 #[cfg(windows)]
 mod platform {
+    use std::collections::HashMap;
     use std::sync::{mpsc, Arc};
     use std::thread::JoinHandle;
+    use std::time::Duration;
 
     use parking_lot::Mutex;
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
+        GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
+        VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetMessageW, PeekMessageW, PostThreadMessageW, MSG, PM_NOREMOVE, WM_APP, WM_HOTKEY, WM_QUIT,
+        GetForegroundWindow, GetMessageW, PeekMessageW, PostThreadMessageW, MSG, PM_NOREMOVE,
+        WM_APP, WM_HOTKEY, WM_QUIT,
     };
 
-    use super::{HotkeyAction, KeybindEntry};
+    use super::{
+        HotkeyAction, KeybindEntry, EXTRA_RECORDABLE_VKS, HOTKEY_MOD_ALT, HOTKEY_MOD_CTRL,
+        HOTKEY_MOD_SHIFT, HOTKEY_MOD_WIN,
+    };
     use crate::error::{AudTatoError, Result};
 
     const WM_APP_REBIND: u32 = WM_APP + 1;
     const MOD_MASK: u32 = 0x0F;
+    const HRESULT_HOTKEY_ALREADY_REGISTERED: u32 = 0x8007_0581;
+
+    struct PendingRebind {
+        entries: Vec<KeybindEntry>,
+        ack: Option<mpsc::SyncSender<()>>,
+    }
 
     /// Zero-polling Win32 global hotkey manager backed by a dedicated `GetMessageW` worker thread.
     ///
     /// Dropping the manager posts `WM_QUIT`, unregisters every OS hotkey, and joins the worker.
     pub struct GlobalHotkeyManager {
         thread_id: u32,
-        desired: Arc<Mutex<Vec<KeybindEntry>>>,
+        desired: Arc<Mutex<PendingRebind>>,
+        failed: Arc<Mutex<HashMap<HotkeyAction, String>>>,
         thread: Option<JoinHandle<()>>,
     }
 
-    fn apply_bindings(entries: &[KeybindEntry], registered: &mut Vec<(i32, HotkeyAction)>) {
+    fn key_is_down(vk: u32) -> bool {
+        // SAFETY: `GetAsyncKeyState` accepts any Win32 virtual-key code and is read-only.
+        unsafe { GetAsyncKeyState(vk as i32) < 0 }
+    }
+
+    /// Snapshots extra keys currently held while `expected_hwnd` is the foreground window.
+    pub fn pressed_extra_vks(expected_hwnd: isize) -> Vec<u32> {
+        if expected_hwnd == 0 {
+            return Vec::new();
+        }
+        let target = HWND(expected_hwnd as *mut core::ffi::c_void);
+        // SAFETY: read-only foreground window query.
+        if unsafe { GetForegroundWindow() } != target {
+            return Vec::new();
+        }
+        EXTRA_RECORDABLE_VKS
+            .iter()
+            .copied()
+            .filter(|&vk| key_is_down(vk))
+            .collect()
+    }
+
+    /// Checks whether a newly pressed extra key (numpad, Pause, PrintScreen, ScrollLock, media)
+    /// is down while `expected_hwnd` is focused, returning `(modifier_mask, vk)`.
+    pub fn poll_foreground_extra_key(
+        expected_hwnd: isize,
+        initially_down: &[u32],
+    ) -> Option<(u32, u32)> {
+        if expected_hwnd == 0 {
+            return None;
+        }
+        let target = HWND(expected_hwnd as *mut core::ffi::c_void);
+        // SAFETY: read-only foreground window query.
+        if unsafe { GetForegroundWindow() } != target {
+            return None;
+        }
+        let vk = EXTRA_RECORDABLE_VKS
+            .iter()
+            .copied()
+            .find(|&vk| !initially_down.contains(&vk) && key_is_down(vk))?;
+        let mut mods = 0u32;
+        if key_is_down(u32::from(VK_CONTROL.0)) {
+            mods |= HOTKEY_MOD_CTRL;
+        }
+        if key_is_down(u32::from(VK_MENU.0)) {
+            mods |= HOTKEY_MOD_ALT;
+        }
+        if key_is_down(u32::from(VK_SHIFT.0)) {
+            mods |= HOTKEY_MOD_SHIFT;
+        }
+        if key_is_down(u32::from(VK_LWIN.0)) || key_is_down(u32::from(VK_RWIN.0)) {
+            mods |= HOTKEY_MOD_WIN;
+        }
+        Some((mods, vk))
+    }
+
+    fn apply_bindings(
+        entries: &[KeybindEntry],
+        registered: &mut Vec<(i32, HotkeyAction)>,
+    ) -> HashMap<HotkeyAction, String> {
         unregister_all(registered);
+        let mut failures = HashMap::new();
         for (idx, entry) in entries.iter().enumerate() {
             if entry.vk == 0 {
                 continue;
@@ -218,14 +349,21 @@ mod platform {
             match res {
                 Ok(()) => registered.push((id, entry.action)),
                 Err(err) => {
+                    let reason = if err.code().0 as u32 == HRESULT_HOTKEY_ALREADY_REGISTERED {
+                        "Already in use by another app".to_owned()
+                    } else {
+                        format!("Could not register ({err})")
+                    };
                     tracing::warn!(
                         hotkey = %entry.label,
                         action = ?entry.action,
-                        "global hotkey registration skipped (likely in use): {err}"
+                        "global hotkey registration skipped: {reason}"
                     );
+                    failures.insert(entry.action, reason);
                 }
             }
         }
+        failures
     }
 
     fn unregister_all(registered: &mut Vec<(i32, HotkeyAction)>) {
@@ -243,8 +381,13 @@ mod platform {
             initial: &[KeybindEntry],
             on_action: impl Fn(HotkeyAction) + Send + Sync + 'static,
         ) -> Result<Self> {
-            let desired = Arc::new(Mutex::new(initial.to_vec()));
+            let desired = Arc::new(Mutex::new(PendingRebind {
+                entries: initial.to_vec(),
+                ack: None,
+            }));
+            let failed = Arc::new(Mutex::new(HashMap::new()));
             let worker_desired = Arc::clone(&desired);
+            let worker_failed = Arc::clone(&failed);
             let (ready_tx, ready_rx) = mpsc::sync_channel::<u32>(1);
 
             let handle = std::thread::Builder::new()
@@ -258,8 +401,9 @@ mod platform {
                     }
                     let mut registered: Vec<(i32, HotkeyAction)> = Vec::new();
                     {
-                        let snapshot = worker_desired.lock().clone();
-                        apply_bindings(&snapshot, &mut registered);
+                        let snapshot = worker_desired.lock().entries.clone();
+                        let failures = apply_bindings(&snapshot, &mut registered);
+                        *worker_failed.lock() = failures;
                     }
                     // SAFETY: always valid to query the current Win32 thread id.
                     let tid = unsafe { GetCurrentThreadId() };
@@ -282,8 +426,15 @@ mod platform {
                                 }
                             }
                             WM_APP_REBIND => {
-                                let snapshot = worker_desired.lock().clone();
-                                apply_bindings(&snapshot, &mut registered);
+                                let (snapshot, ack) = {
+                                    let mut guard = worker_desired.lock();
+                                    (guard.entries.clone(), guard.ack.take())
+                                };
+                                let failures = apply_bindings(&snapshot, &mut registered);
+                                *worker_failed.lock() = failures;
+                                if let Some(tx) = ack {
+                                    let _ = tx.send(());
+                                }
                             }
                             _ => {}
                         }
@@ -299,17 +450,33 @@ mod platform {
             Ok(Self {
                 thread_id,
                 desired,
+                failed,
                 thread: Some(handle),
             })
         }
 
-        /// Replaces active global hotkeys live without restarting the worker thread.
-        pub fn update_bindings(&self, entries: &[KeybindEntry]) {
-            *self.desired.lock() = entries.to_vec();
-            // SAFETY: `self.thread_id` is a live thread with an initialized message queue.
-            unsafe {
-                let _ = PostThreadMessageW(self.thread_id, WM_APP_REBIND, WPARAM(0), LPARAM(0));
+        /// Returns a snapshot of actions whose last `RegisterHotKey` call failed.
+        pub fn failed_bindings(&self) -> HashMap<HotkeyAction, String> {
+            self.failed.lock().clone()
+        }
+
+        /// Replaces active global hotkeys live, waits briefly for worker ACK, and returns any
+        /// per-action registration failures (e.g. shortcut already in use by another app).
+        pub fn update_bindings(&self, entries: &[KeybindEntry]) -> HashMap<HotkeyAction, String> {
+            let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+            {
+                let mut guard = self.desired.lock();
+                guard.entries = entries.to_vec();
+                guard.ack = Some(ack_tx);
             }
+            // SAFETY: `self.thread_id` is a live thread with an initialized message queue.
+            let posted = unsafe {
+                PostThreadMessageW(self.thread_id, WM_APP_REBIND, WPARAM(0), LPARAM(0)).is_ok()
+            };
+            if posted {
+                let _ = ack_rx.recv_timeout(Duration::from_millis(500));
+            }
+            self.failed_bindings()
         }
     }
 
@@ -328,8 +495,21 @@ mod platform {
 
 #[cfg(not(windows))]
 mod platform {
+    use std::collections::HashMap;
+
     use super::{HotkeyAction, KeybindEntry};
     use crate::error::Result;
+
+    pub fn pressed_extra_vks(_expected_hwnd: isize) -> Vec<u32> {
+        Vec::new()
+    }
+
+    pub fn poll_foreground_extra_key(
+        _expected_hwnd: isize,
+        _initially_down: &[u32],
+    ) -> Option<(u32, u32)> {
+        None
+    }
 
     /// Cross-platform no-op stub for non-Windows builds.
     pub struct GlobalHotkeyManager;
@@ -342,7 +522,13 @@ mod platform {
             Ok(Self)
         }
 
-        pub fn update_bindings(&self, _entries: &[KeybindEntry]) {}
+        pub fn failed_bindings(&self) -> HashMap<HotkeyAction, String> {
+            HashMap::new()
+        }
+
+        pub fn update_bindings(&self, _entries: &[KeybindEntry]) -> HashMap<HotkeyAction, String> {
+            HashMap::new()
+        }
     }
 }
 
@@ -380,18 +566,63 @@ mod tests {
         assert_eq!(gpui_key_to_vk("control"), None);
         assert_eq!(gpui_key_to_vk("shift"), None);
         assert_eq!(gpui_key_to_vk(""), None);
+        assert_eq!(gpui_key_to_vk_with_shift("numpad_7"), Some((0x67, false)));
+        assert_eq!(gpui_key_to_vk_with_shift("scrolllock"), Some((0x91, false)));
+        assert_eq!(gpui_key_to_vk_with_shift("menu"), Some((0x5D, false)));
+        assert_eq!(gpui_key_to_vk_with_shift("back"), Some((0xA6, false)));
+        assert_eq!(gpui_key_to_vk_with_shift("forward"), Some((0xA7, false)));
+
+        for (sym, expected_vk) in [
+            ("!", 0x31),
+            ("@", 0x32),
+            ("#", 0x33),
+            ("$", 0x34),
+            ("%", 0x35),
+            ("^", 0x36),
+            ("&", 0x37),
+            ("*", 0x38),
+            ("(", 0x39),
+            (")", 0x30),
+            ("~", 0xC0),
+            ("_", 0xBD),
+            ("+", 0xBB),
+            ("{", 0xDB),
+            ("}", 0xDD),
+            ("|", 0xDC),
+            (":", 0xBA),
+            ("\"", 0xDE),
+            ("<", 0xBC),
+            (">", 0xBE),
+            ("?", 0xBF),
+        ] {
+            assert_eq!(
+                gpui_key_to_vk_with_shift(sym),
+                Some((expected_vk, true)),
+                "symbol {sym}"
+            );
+        }
+        assert_eq!(format_hotkey_label(0, 0x91), "ScrollLock");
+        assert_eq!(format_hotkey_label(0, 0x5D), "Menu");
+        assert_eq!(format_hotkey_label(0, 0xA6), "BrowserBack");
+        assert_eq!(format_hotkey_label(0, 0xA7), "BrowserForward");
     }
 
     #[test]
-    fn global_hotkey_manager_starts_rebinds_and_shuts_down_cleanly() {
+    fn global_hotkey_manager_starts_rebinds_reports_conflicts_and_shuts_down() {
         let mgr = GlobalHotkeyManager::new(&[], |_| {}).expect("start hotkey manager");
-        // Live rebind with an unbound entry + a high F20 chord, then clear and drop cleanly.
-        mgr.update_bindings(&[
+        let mods = HOTKEY_MOD_CTRL | HOTKEY_MOD_ALT | HOTKEY_MOD_SHIFT;
+        let fails = mgr.update_bindings(&[
             KeybindEntry {
                 action: HotkeyAction::ToggleMicMute,
-                modifiers: HOTKEY_MOD_CTRL | HOTKEY_MOD_ALT | HOTKEY_MOD_SHIFT,
-                vk: 0x83, // F20
-                label: "Ctrl+Alt+Shift+F20".to_owned(),
+                modifiers: mods,
+                vk: 0x84, // F21
+                label: "Ctrl+Alt+Shift+F21".to_owned(),
+            },
+            KeybindEntry {
+                action: HotkeyAction::CycleAudition,
+                modifiers: mods,
+                vk: 0x84, // Duplicate F21 -> fails on Windows RegisterHotKey
+                label: "Ctrl+Alt+Shift+F21".to_owned(),
             },
             KeybindEntry {
                 action: HotkeyAction::ToggleMiniMode,
@@ -400,7 +631,22 @@ mod tests {
                 label: "Unbound".to_owned(),
             },
         ]);
-        mgr.update_bindings(&[]);
+        #[cfg(windows)]
+        {
+            assert!(
+                fails.contains_key(&HotkeyAction::CycleAudition),
+                "expected conflict failure for duplicate binding, got {fails:?}"
+            );
+            assert!(mgr
+                .failed_bindings()
+                .contains_key(&HotkeyAction::CycleAudition));
+        }
+        #[cfg(not(windows))]
+        assert!(fails.is_empty());
+
+        let cleared = mgr.update_bindings(&[]);
+        assert!(cleared.is_empty());
+        assert!(mgr.failed_bindings().is_empty());
         drop(mgr);
     }
 }

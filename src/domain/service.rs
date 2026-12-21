@@ -26,10 +26,10 @@ use crate::domain::ports::{AudioBackend, ProfileRepository};
 use crate::domain::presets::{apply_simple_comp_gate, apply_voice_preset};
 use crate::domain::routing_guard::{
     analyze_routing_diagnostics, analyze_routing_diagnostics_with_status,
-    apply_app_source_echo_safe_routes, detach_isolated_apps_from_device,
+    apply_app_source_echo_safe_routes, canonical_app_family_stem, detach_isolated_apps_from_device,
     detach_loopback_channels_from_device, guard_unisolated_system_overlap, is_known_audio_app,
-    is_mic_or_stream_mix_name, is_voice_chat_channel, is_voice_chat_process, process_stem_key,
-    validate_source_conflicts,
+    is_known_helper_child, is_mic_or_stream_mix_name, is_voice_chat_channel, is_voice_chat_process,
+    process_stem_key, validate_source_conflicts,
 };
 use crate::domain::validation::{
     validate_anti_feedback, validate_audio_source, validate_bus_patch, validate_channel_config,
@@ -686,25 +686,19 @@ impl MixerService {
         Ok(updated)
     }
 
-    /// Atomically mutes or unmutes ALL currently routed mixes of `id` (Monitor, Stream, and every
-    /// routed Custom Mix like `MicFX`), and clears any stale mute flag on unrouted mixes.
+    /// Atomically mutes or unmutes ALL currently routed mixes of `id` (`A1`-`A3`, `B1`-`B2`, and
+    /// every routed Custom Mix like `MicFX`), and clears any stale mute flag on unrouted mixes.
     pub fn toggle_channel_mute_all_routed(&self, id: ChannelId) -> Result<ChannelState> {
         let (updated, revision) = self.mutate_state(|state| {
-            let mut all_cols = Vec::with_capacity(state.custom_mixes.len() + 2);
-            all_cols.push(MixColumnId::Monitor);
-            all_cols.push(MixColumnId::Stream);
-            all_cols.extend(
-                state
-                    .custom_mixes
-                    .iter()
-                    .map(|m| MixColumnId::Custom { id: m.id }),
-            );
             let ch = state
                 .channels
                 .iter_mut()
                 .find(|c| c.id == id)
                 .ok_or_else(|| AudTatoError::not_found("channel", id.to_string()))?;
-            if !ch.has_any_routed_mix(&all_cols) {
+            let any_a = ch.route_to_monitor || ch.bus_routes.a2 || ch.bus_routes.a3;
+            let any_b = ch.route_to_stream || ch.bus_routes.b2;
+            let any_custom = ch.custom_sends.iter().any(|s| s.routed);
+            if !(any_a || any_b || any_custom) {
                 ch.monitor_muted = false;
                 ch.stream_muted = false;
                 for send in &mut ch.custom_sends {
@@ -712,9 +706,12 @@ impl MixerService {
                 }
                 return Ok(ch.clone());
             }
-            let target_muted = !ch.all_routed_muted(&all_cols);
-            ch.monitor_muted = ch.route_to_monitor && target_muted;
-            ch.stream_muted = ch.route_to_stream && target_muted;
+            let all_muted = (!any_a || ch.monitor_muted)
+                && (!any_b || ch.stream_muted)
+                && ch.custom_sends.iter().filter(|s| s.routed).all(|s| s.muted);
+            let target_muted = !all_muted;
+            ch.monitor_muted = any_a && target_muted;
+            ch.stream_muted = any_b && target_muted;
             for send in &mut ch.custom_sends {
                 send.muted = send.routed && target_muted;
             }
@@ -1940,13 +1937,26 @@ impl MixerService {
     /// guarding `System` against doubling apps on `Stream Mix`).
     pub fn auto_separate_apps(&self) -> Result<AutoSeparateSummary> {
         let raw_apps = self.audio.list_audio_apps()?;
-        let mut seen_stems = HashSet::new();
-        let mut apps = Vec::new();
+        let mut by_family: HashMap<String, usize> = HashMap::new();
+        let mut apps: Vec<AudioAppInfo> = Vec::new();
         for app in raw_apps {
             if app.pid == 0 || app.process_name.trim().is_empty() {
                 continue;
             }
-            if seen_stems.insert(process_stem_key(&app.process_name)) {
+            let family = canonical_app_family_stem(&app.process_name);
+            let is_helper = is_known_helper_child(&app.process_name);
+            if let Some(&idx) = by_family.get(&family) {
+                let existing_is_helper = is_known_helper_child(&apps[idx].process_name);
+                let active = apps[idx].has_active_audio_session || app.has_active_audio_session;
+                if existing_is_helper && !is_helper {
+                    let mut replacement = app;
+                    replacement.has_active_audio_session = active;
+                    apps[idx] = replacement;
+                } else {
+                    apps[idx].has_active_audio_session = active;
+                }
+            } else {
+                by_family.insert(family, apps.len());
                 apps.push(app);
             }
         }
@@ -1972,13 +1982,13 @@ impl MixerService {
         });
         let mut summary = AutoSeparateSummary::default();
         for app in candidates {
-            let app_stem = process_stem_key(&app.process_name);
+            let app_family = canonical_app_family_stem(&app.process_name);
             let snapshot = self.state.read().clone();
             let already_bound = snapshot.channels.iter().any(|c| {
                 matches!(
                     &c.source,
                     AudioSource::Application { process_name, .. }
-                        if process_stem_key(process_name) == app_stem
+                        if canonical_app_family_stem(process_name) == app_family
                 )
             });
             if already_bound {
@@ -4235,6 +4245,50 @@ mod tests {
         assert!(!ch.is_muted_in_mix(micfx_col));
         assert!(!ch.all_routed_muted(&visible));
 
+        // Channels routed ONLY to aux buses (B2 / A2) must toggle their backing mute flag cleanly.
+        let mut b2_only = ChannelState::from_config(
+            ChannelConfig {
+                name: "B2 Mic".into(),
+                kind: ChannelKind::Mic,
+                input_device_id: None,
+                color_accent: None,
+                source: Some(AudioSource::DefaultInput),
+            },
+            0,
+        );
+        b2_only.set_route(BananaBus::A1, false);
+        b2_only.set_route(BananaBus::B1, false);
+        b2_only.set_route(BananaBus::B2, true);
+        let mut a2_only = ChannelState::from_config(
+            ChannelConfig {
+                name: "A2 Monitor".into(),
+                kind: ChannelKind::Aux,
+                input_device_id: None,
+                color_accent: None,
+                source: Some(AudioSource::DefaultInput),
+            },
+            1,
+        );
+        a2_only.set_route(BananaBus::A1, false);
+        a2_only.set_route(BananaBus::B1, false);
+        a2_only.set_route(BananaBus::A2, true);
+        let b2_id = b2_only.id;
+        let a2_id = a2_only.id;
+        let mut aux_state = MixerState::empty();
+        aux_state.channels.push(b2_only);
+        aux_state.channels.push(a2_only);
+        let (aux_svc, _) = make_service(aux_state);
+
+        let b2_muted = aux_svc.toggle_channel_mute_all_routed(b2_id).unwrap();
+        assert!(b2_muted.stream_muted && !b2_muted.monitor_muted);
+        let b2_unmuted = aux_svc.toggle_channel_mute_all_routed(b2_id).unwrap();
+        assert!(!b2_unmuted.stream_muted && !b2_unmuted.monitor_muted);
+
+        let a2_muted = aux_svc.toggle_channel_mute_all_routed(a2_id).unwrap();
+        assert!(a2_muted.monitor_muted && !a2_muted.stream_muted);
+        let a2_unmuted = aux_svc.toggle_channel_mute_all_routed(a2_id).unwrap();
+        assert!(!a2_unmuted.monitor_muted && !a2_unmuted.stream_muted);
+
         // Re-routing Monitor after muting MicFX starts Monitor active (not ghost-muted).
         svc.toggle_channel_mix_mute(mic.id, micfx_col).unwrap();
         let ch = svc
@@ -4681,6 +4735,71 @@ mod tests {
         assert!(iso_diag.system_isolated);
         assert!(!iso_diag.single_interface_mode);
         assert!(!iso_diag.system_overlap_warning);
+
+        // 4. Parent + helper pair (spotifast.exe + soloist.exe) yields one Spotifast channel
+        // even when the helper appears first, and Fix Overlap clears pre-existing helper duplicates.
+        let (svc4, audio4) = make_service(MixerState::default_studio());
+        *audio4.audio_apps.write() = vec![
+            app(401, "soloist.exe", "Soloist", true),
+            app(402, "spotifast.exe", "Spotifast", false),
+        ];
+        let sp_sum = svc4.auto_separate_apps().unwrap();
+        assert_eq!(sp_sum.assigned_apps, vec!["Spotifast"]);
+        assert_eq!(
+            svc4.state_snapshot()
+                .channels
+                .iter()
+                .filter(|c| matches!(c.source, AudioSource::Application { .. }))
+                .count(),
+            1
+        );
+
+        let mut legacy = MixerState::empty();
+        legacy.channels.push(ChannelState::from_config(
+            ChannelConfig {
+                name: "Spotifast".into(),
+                kind: ChannelKind::Music,
+                input_device_id: None,
+                color_accent: None,
+                source: Some(AudioSource::Application {
+                    process_name: "spotifast.exe".into(),
+                    pid: Some(402),
+                    isolated_device_id: None,
+                    isolated_device_name: None,
+                }),
+            },
+            0,
+        ));
+        legacy.channels.push(ChannelState::from_config(
+            ChannelConfig {
+                name: "Soloist".into(),
+                kind: ChannelKind::Custom,
+                input_device_id: None,
+                color_accent: None,
+                source: Some(AudioSource::Application {
+                    process_name: "soloist.exe".into(),
+                    pid: Some(401),
+                    isolated_device_id: None,
+                    isolated_device_name: None,
+                }),
+            },
+            1,
+        ));
+        let (svc5, _) = make_service(legacy);
+        assert_eq!(
+            svc5.routing_diagnostics()
+                .unwrap()
+                .duplicate_loopback_channels
+                .len(),
+            1
+        );
+        assert_eq!(svc5.fix_routing_conflicts().unwrap(), 1);
+        let fixed = svc5.state_snapshot();
+        assert!(matches!(
+            fixed.channels[0].source,
+            AudioSource::Application { .. }
+        ));
+        assert_eq!(fixed.channels[1].source, AudioSource::None);
     }
 
     #[test]

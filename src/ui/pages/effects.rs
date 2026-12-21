@@ -3652,7 +3652,7 @@ impl MixerView {
                 .bg(p.bg_inset)
                 .text_size(px(TEXT_CONTROL))
                 .text_color(p.text_muted)
-                .child("No audio plugins loaded on this channel. Click + Add Plugin to insert VST3, VST2, or CLAP effects.")
+                .child("No audio plugins loaded on this channel. Click + Add Plugin to insert VST3, VST2, or CLAP effects. Import VST Chain... accepts Wave Link (.json), Cantabile (.cantabileRack / .cantabileSong), and Light Host (.settings / .xml).")
                 .into_any_element()
         } else {
             let mut rows = div().flex().flex_col().gap(px(6.0));

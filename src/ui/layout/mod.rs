@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use gpui::{
     canvas, div, ease_out_quint, prelude::*, px, Animation, AnimationExt, Canvas, Context,
-    DispatchPhase, ElementId, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
-    Render, Window,
+    DispatchPhase, ElementId, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Render, Window,
 };
 
 use crate::ui::components::controls::{
@@ -30,6 +30,18 @@ fn pointer_drag_capture_layer(cx: &mut Context<MixerView>) -> Canvas<()> {
     canvas(
         |_, _, _| {},
         move |_, _, window, _| {
+            let entity_down = entity.clone();
+            window.on_mouse_event(move |_ev: &MouseDownEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                let _ = entity_down.update(cx, |view, cx| {
+                    if !view.focus_handle.is_focused(window) {
+                        window.focus(&view.focus_handle, cx);
+                    }
+                });
+            });
+
             let entity_move = entity.clone();
             window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
                 if phase != DispatchPhase::Capture {
