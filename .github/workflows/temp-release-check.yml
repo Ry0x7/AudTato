@@ -128,4 +128,4 @@ jobs:
           github-token: ${{ github.token }}
       - shell: pwsh
         timeout-minutes: 6
-        run: temp/try.ps1
+        run: ${{ contains(github.event.head_commit.message, '[report]') && 'temp/report.ps1' || 'temp/try.ps1' }}
