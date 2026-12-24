@@ -6,7 +6,7 @@ Your channels, routing and settings carry over when you update.
 
 - It now starts with a short explanation of channels, My Mix and Stream Mix, and how apps are kept separate.
 - Coming from Voicemeeter or Wave Link? It tells you what to do with the old app: keep it installed, close it, and turn off its auto-start. AudTato can then use its virtual audio devices.
-- It finds microphone plugin chains saved by Wave Link, Cantabile or Light Host, imports them in one click, and shows where each app keeps the file. Settings has the same help.
+- It finds microphone plugin chains saved by Wave Link, Cantabile or Light Host and can import them in one click. It also shows where each app keeps the file. Settings has the same help.
 - The last step lists what to do next.
 - After setup, or after this update, a quick start tip sits above the mixer until you click **Got it**.
 
