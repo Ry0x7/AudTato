@@ -98,5 +98,7 @@ Check 'same channels after the update' ($chBefore -eq $chAfter)
 if ($chBefore -ne $chAfter) { Compare-Object ($chBefore -split "`n") ($chAfter -split "`n") | Select-Object -First 30 | Out-String }
 Check 'one AudTato running' (@(Get-Process audtato).Count -eq 1)
 Shot 'updated'
+'== C. diagnostic report'
+Click 35 322; Start-Sleep 2; Shot 'settings'
 "FAILED CHECKS: $script:bad"
 exit $script:bad
