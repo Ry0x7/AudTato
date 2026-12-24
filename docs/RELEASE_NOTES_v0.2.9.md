@@ -1,4 +1,4 @@
-Clearer first-time setup, working keyboard shortcuts, and no more apps playing twice.
+Clearer first-time setup, keyboard shortcut fixes, and no more double audio from Spotifast.
 
 Your channels, routing and settings carry over when you update.
 
@@ -14,7 +14,7 @@ Already using AudTato? Open **Settings** and click **Re-run Setup Wizard** to se
 
 ### Fixed
 
-- Spotifast no longer gets two channels or plays twice. Helper programs of Steam, Discord and other apps now stay with their app too. If you already have a double channel, click **Fix Overlap**.
+- Spotifast no longer gets two channels, which made it play twice. Helper programs of Steam, Discord and other apps now stay with their app too. If you already have a double channel, click **Fix Overlap**.
 - Settings now tells you when another app is already using one of your shortcuts, and has a **Retry** button.
 - You can record shortcuts with Shift and a number or symbol, the number pad, Pause, Print Screen, Scroll Lock and media keys.
 - Recording a shortcut no longer sets off the one it already had. If two actions get the same keys, the newer one keeps them.
