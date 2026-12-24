@@ -2274,7 +2274,7 @@ impl Default for AudioEngineConfig {
 }
 
 /// Runtime telemetry for the active audio backend.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioEngineStatus {
     pub running: bool,
     pub backend_name: String,
@@ -2289,6 +2289,12 @@ pub struct AudioEngineStatus {
     /// Windows `PROCESS_LOOPBACK` (Discord Entire-Screen Share) cannot tap its audio.
     #[serde(default)]
     pub virtual_mic_isolated: bool,
+    /// Times each channel's capture ran dry, by channel order. `xrun_count` never sees these.
+    #[serde(default)]
+    pub capture_gaps: Vec<u64>,
+    /// Times the output stream was lost and reopened.
+    #[serde(default)]
+    pub reconnect_count: u64,
 }
 
 /// Per-channel or per-bus real-time metering sample.
@@ -2372,6 +2378,9 @@ pub struct MeterSnapshot {
     pub master_spectrum: SpectrumData,
     #[serde(default)]
     pub selected_spectrum: SpectrumData,
+    /// System Audio is paused because Voicemeeter would play AudTato's own mix back into it.
+    #[serde(default)]
+    pub system_paused: bool,
 }
 
 /// Serializable mixer configuration snapshot stored inside profiles.

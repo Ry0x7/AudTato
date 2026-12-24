@@ -109,6 +109,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          body_path: docs/RELEASE_NOTES_v${{ env.AUDTATO_VERSION }}.md
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |

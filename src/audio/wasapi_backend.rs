@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::domain::models::{
     AudioAppInfo, AudioDeviceInfo, AudioEngineConfig, AudioEngineStatus, BananaBus, ChannelId,
     ChannelKind, EndpointAppSession, MeterReading, MeterSnapshot, MixerState, OutputBus,
-    RecorderStatus, RecordingSource, SoundPad, SpectrumData, WavBitDepth,
+    RecorderStatus, RecordingSource, SoundPad, SpectrumData, WavBitDepth, MAX_CHANNELS,
 };
 use crate::domain::ports::AudioBackend;
 use crate::error::{AudTatoError, Result};
@@ -57,6 +57,7 @@ fn inactive_snapshot() -> MeterSnapshot {
         custom_mix_meters: Vec::new(),
         master_spectrum: SpectrumData::default(),
         selected_spectrum: SpectrumData::default(),
+        system_paused: false,
     }
 }
 
@@ -106,6 +107,7 @@ fn spectrum_changed(a: &SpectrumData, b: &SpectrumData) -> bool {
 #[cfg(any(windows, test))]
 fn meters_changed(prev: &MeterSnapshot, next: &MeterSnapshot) -> bool {
     prev.active != next.active
+        || prev.system_paused != next.system_paused
         || prev.channels.len() != next.channels.len()
         || prev.custom_mix_meters.len() != next.custom_mix_meters.len()
         || reading_changed(&prev.monitor_master, &next.monitor_master)
@@ -130,6 +132,7 @@ struct EngineTelemetry {
     exclusive_active: AtomicBool,
     virtual_mic_isolated: AtomicBool,
     output_format: Mutex<String>,
+    capture_gaps: [AtomicU64; MAX_CHANNELS],
 }
 
 impl EngineTelemetry {
@@ -500,6 +503,13 @@ impl AudioBackend for WasapiAudioBackend {
             exclusive_active: self.telemetry.exclusive_active.load(Ordering::Relaxed),
             output_format,
             virtual_mic_isolated: self.telemetry.virtual_mic_isolated.load(Ordering::Relaxed),
+            capture_gaps: self
+                .telemetry
+                .capture_gaps
+                .iter()
+                .map(|n| n.load(Ordering::Relaxed))
+                .collect(),
+            reconnect_count: self.reconnect_count.load(Ordering::Relaxed),
         }
     }
 
@@ -1211,6 +1221,8 @@ struct WatchSlotSummary {
 struct WatchSpec {
     slots: Vec<WatchSlotSummary>,
     output_ids: std::collections::HashSet<String>,
+    feeds_voicemeeter: bool,
+    outputs_replayed: bool,
     has_unresolved_outputs: bool,
     preferred_primary_id: Option<String>,
     active_primary_id: String,
@@ -1223,6 +1235,7 @@ struct MonitorProbeResult {
     rebind_captures: bool,
     rebind_outputs: bool,
     rebind_primary: bool,
+    outputs_replayed: bool,
 }
 
 /// Low-priority background watcher that owns ALL periodic OS probing (`CreateToolhelp32Snapshot`,
@@ -1412,7 +1425,14 @@ impl BackgroundMonitor {
                         continue;
                     }
 
+                    let watch_voicemeeter = spec.feeds_voicemeeter
+                        && spec
+                            .slots
+                            .iter()
+                            .any(|s| s.source == AudioSource::DefaultSystemLoopback);
+
                     if !(has_bound_system
+                        || watch_voicemeeter
                         || has_isolated_app
                         || has_bound_app
                         || has_unresolved_app
@@ -1464,7 +1484,10 @@ impl BackgroundMonitor {
                                         .is_some()
                             )
                     });
+                    let outputs_replayed =
+                        watch_voicemeeter && app_discovery::voicemeeter_is_audible();
                     let rebind_captures = system_moved
+                        || outputs_replayed != spec.outputs_replayed
                         || app_exited
                         || unresolved_app_ready
                         || has_unresolved_non_app;
@@ -1486,6 +1509,7 @@ impl BackgroundMonitor {
                             rebind_captures,
                             rebind_outputs,
                             rebind_primary,
+                            outputs_replayed,
                         });
                     }
                 }
@@ -1497,10 +1521,9 @@ impl BackgroundMonitor {
     fn update_spec(
         &self,
         slots: &[CaptureSlot],
-        output_ids: &std::collections::HashSet<String>,
+        ctx: &RenderCtx,
         outputs: &[OutputSlot],
         preferred_primary_id: Option<&str>,
-        active_primary_id: &str,
     ) {
         let spec = WatchSpec {
             slots: slots
@@ -1514,12 +1537,14 @@ impl BackgroundMonitor {
                     unresolved: s.unresolved(),
                 })
                 .collect(),
-            output_ids: output_ids.clone(),
+            output_ids: ctx.output_ids.clone(),
+            feeds_voicemeeter: ctx.feeds_voicemeeter,
+            outputs_replayed: ctx.outputs_replayed,
             has_unresolved_outputs: outputs.iter().any(|o| o.stream.is_none()),
             preferred_primary_id: preferred_primary_id
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned),
-            active_primary_id: active_primary_id.to_owned(),
+            active_primary_id: ctx.primary_id.clone(),
         };
         let _ = self.spec_tx.try_send(spec);
     }
@@ -1567,6 +1592,27 @@ struct RenderCtx {
     /// All render endpoint ids AudTato currently outputs to (A1–B2 + custom mixes).
     /// Loopback of any of these is refused so AudTato never captures its own mic or mix.
     output_ids: std::collections::HashSet<String>,
+    /// Some output is a Voicemeeter input.
+    feeds_voicemeeter: bool,
+    /// ... and the Voicemeeter app is playing it back where exclude-self loopback hears it.
+    outputs_replayed: bool,
+}
+
+#[cfg(windows)]
+impl RenderCtx {
+    fn set_outputs(&mut self, output_ids: std::collections::HashSet<String>) {
+        self.feeds_voicemeeter = output_ids.iter().any(|id| {
+            self.enumerator
+                .get_device(id)
+                .and_then(|d| d.get_friendlyname())
+                .is_ok_and(|name| {
+                    app_routing::classify_virtual_sink_name(&name)
+                        == Some(app_routing::VirtualSinkProvider::Voicemeeter)
+                })
+        });
+        self.outputs_replayed = self.feeds_voicemeeter && app_discovery::voicemeeter_is_audible();
+        self.output_ids = output_ids;
+    }
 }
 
 #[cfg(windows)]
@@ -1820,7 +1866,7 @@ fn rebind_captures(
     queue_cap: usize,
 ) -> bool {
     use super::app_discovery::{is_running, snapshot_processes};
-    use crate::domain::models::{AudioSource, MAX_CHANNELS};
+    use crate::domain::models::AudioSource;
 
     let mut open_now = [false; MAX_CHANNELS];
     let mut changed = false;
@@ -1864,6 +1910,7 @@ fn rebind_captures(
         slots.iter().take(slot_count).map(|s| &s.source),
         default_now.as_deref(),
         &ctx.output_ids,
+        ctx.outputs_replayed,
         &mut decisions[..slot_count],
     );
     for (i, slot) in slots.iter_mut().take(slot_count).enumerate() {
@@ -2094,7 +2141,7 @@ fn run_stream(
     tap: &mut Option<super::recorder::RecorderTap>,
     extras: &BackendExtras,
 ) -> std::result::Result<(), String> {
-    use crate::domain::models::{AudioSource, MAX_CHANNELS, MAX_CUSTOM_MIXES};
+    use crate::domain::models::{AudioSource, MAX_CUSTOM_MIXES};
     use wasapi::{DeviceEnumerator, SampleType, WaveFormat};
 
     let sr = config.sample_rate.max(1);
@@ -2127,8 +2174,11 @@ fn run_stream(
         buffer_hns,
         format,
         primary_id,
-        output_ids,
+        output_ids: Default::default(),
+        feeds_voicemeeter: false,
+        outputs_replayed: false,
     };
+    ctx.set_outputs(output_ids);
     let queue_cap = sr as usize / 4;
     let mut slots: Vec<CaptureSlot> = (0..MAX_CHANNELS)
         .map(|_| CaptureSlot {
@@ -2145,13 +2195,7 @@ fn run_stream(
     let _ = rebind_captures(&mut slots, state, &ctx, false, None, queue_cap);
     rebind_outputs(&mut outputs, state, &ctx, telemetry, false);
     if let Some(mon) = bg_monitor.as_ref() {
-        mon.update_spec(
-            &slots,
-            &ctx.output_ids,
-            &outputs,
-            primary_req.as_deref(),
-            &ctx.primary_id,
-        );
+        mon.update_spec(&slots, &ctx, &outputs, primary_req.as_deref());
     }
     if let Some(tx) = init_tx.take() {
         let _ = tx.send(Ok(()));
@@ -2184,6 +2228,7 @@ fn run_stream(
         custom_mix_meters: Vec::with_capacity(MAX_CUSTOM_MIXES),
         master_spectrum: SpectrumData::default(),
         selected_spectrum: SpectrumData::default(),
+        system_paused: false,
     };
     // Publish at ~65 Hz normally or ~15 Hz in Eco Mode while audio is moving,
     // staying strictly zero-wakeup when silent via `send_if_modified`.
@@ -2191,6 +2236,7 @@ fn run_stream(
     let eco_publish_interval = (sr as usize / 15).max(frames);
     let mut publish_samples = 0usize;
     let mut consecutive_timeouts: u32 = 0;
+    let mut started = false;
     let mut primary_crossfader = PrimaryCrossfader::new();
 
     let install_primary = |p: RenderStream,
@@ -2288,7 +2334,7 @@ fn run_stream(
             }
             let next_output_ids = collect_all_output_device_ids(state, &ctx.primary_id);
             if next_output_ids != ctx.output_ids {
-                ctx.output_ids = next_output_ids;
+                ctx.set_outputs(next_output_ids);
                 outputs_changed = true;
             }
             if outputs_changed {
@@ -2319,6 +2365,10 @@ fn run_stream(
         }
         // Lock-free poll for off-thread probe alerts (only arrives when something actually changed).
         if let Some(probe) = bg_monitor.as_mut().and_then(BackgroundMonitor::pop_latest) {
+            if ctx.outputs_replayed != probe.outputs_replayed {
+                ctx.outputs_replayed = probe.outputs_replayed;
+                monitor_spec_dirty = true;
+            }
             let mut force_rebind_captures = probe.rebind_captures;
             let mut force_rebind_outputs = probe.rebind_outputs;
             if probe.rebind_primary {
@@ -2343,7 +2393,7 @@ fn run_stream(
                             &mut consecutive_timeouts,
                             &mut primary_crossfader,
                         );
-                        ctx.output_ids = collect_all_output_device_ids(state, &ctx.primary_id);
+                        ctx.set_outputs(collect_all_output_device_ids(state, &ctx.primary_id));
                         release_affected_captures(&mut slots, &ctx.output_ids);
                         force_rebind_captures = true;
                         force_rebind_outputs = true;
@@ -2393,13 +2443,7 @@ fn run_stream(
         drain_captures(&mut slots, &mut monitor_spec_dirty);
         if monitor_spec_dirty {
             if let Some(mon) = bg_monitor.as_ref() {
-                mon.update_spec(
-                    &slots,
-                    &ctx.output_ids,
-                    &outputs,
-                    primary_req.as_deref(),
-                    &ctx.primary_id,
-                );
+                mon.update_spec(&slots, &ctx, &outputs, primary_req.as_deref());
             }
             monitor_spec_dirty = false;
         }
@@ -2428,6 +2472,11 @@ fn run_stream(
             .client
             .get_available_space_in_frames()
             .map_err(|e| e.to_string())? as usize;
+        // An empty shared buffer at a wake-up means the device already played silence.
+        if !primary.exclusive && started && available == primary.buffer_size_frames {
+            xrun.fetch_add(1, Ordering::Relaxed);
+        }
+        started = true;
         primary_byte_buf.clear();
         let mut written = 0usize;
         let receiver_count = meter_tx.receiver_count();
@@ -2471,12 +2520,16 @@ fn run_stream(
                     low_lat,
                     safe_laptop_mode,
                 );
+                let gaps_before = slot.queue.underrun_count;
                 slot.queue.pop_into_with_limit(
                     &mut input_l[i][..n],
                     &mut input_r[i][..n],
                     target,
                     limit,
                 );
+                if slot.queue.underrun_count != gaps_before {
+                    telemetry.capture_gaps[i].fetch_add(1, Ordering::Relaxed);
+                }
             }
             let inputs: [(&[f32], &[f32]); MAX_CHANNELS] =
                 std::array::from_fn(|i| (&input_l[i][..n], &input_r[i][..n]));
@@ -2484,6 +2537,11 @@ fn run_stream(
             let publish_now = has_meter_subs && publish_samples >= active_publish_interval;
             if publish_now {
                 publish_samples = 0;
+                meter_scratch.system_paused = slots.iter().any(|s| {
+                    s.suppressed_duplicate
+                        && ctx.outputs_replayed
+                        && s.source == AudioSource::DefaultSystemLoopback
+                });
             }
             engine.process_block_into(
                 &inputs[..channel_count],
@@ -2606,13 +2664,7 @@ fn run_stream(
         }
         if monitor_spec_dirty {
             if let Some(mon) = bg_monitor.as_ref() {
-                mon.update_spec(
-                    &slots,
-                    &ctx.output_ids,
-                    &outputs,
-                    primary_req.as_deref(),
-                    &ctx.primary_id,
-                );
+                mon.update_spec(&slots, &ctx, &outputs, primary_req.as_deref());
             }
         }
     }
@@ -2716,6 +2768,7 @@ mod tests {
             custom_mix_meters: Vec::new(),
             master_spectrum: SpectrumData::default(),
             selected_spectrum: SpectrumData::default(),
+            system_paused: false,
         };
 
         let silent = make(10, -96.0, false, 0.0);

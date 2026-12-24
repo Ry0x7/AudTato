@@ -3071,6 +3071,7 @@ mod tests {
                     "32-bit Float Shared".into()
                 },
                 virtual_mic_isolated: false,
+                ..Default::default()
             }
         }
 
