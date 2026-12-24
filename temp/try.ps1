@@ -43,6 +43,12 @@ function Click($x, $y) {
   [W]::mouse_event(2, 0, 0, 0, [IntPtr]::Zero); Start-Sleep -Milliseconds 80; [W]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero)
   Start-Sleep -Milliseconds 1200
 }
+function Next {
+  $h = Win; [void][W]::SetForegroundWindow($h); $r = New-Object W+R; [void][W]::GetWindowRect($h, [ref]$r)
+  $b = New-Object Drawing.Bitmap 1, 420; [Drawing.Graphics]::FromImage($b).CopyFromScreen($r.L + 868, $r.T + 340, 0, 0, $b.Size)
+  for ($y = 419; $y -ge 0; $y--) { $c = $b.GetPixel(0, $y); if ($c.R -lt 40 -and $c.G -gt 80 -and $c.B -gt 200) { Click 904 (340 + $y - 14); return } }
+  'no blue button found'
+}
 function Stop-App { Get-Process audtato -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
 function Install($exe, $more = '/SILENT') { $p = Start-Process $exe -ArgumentList $more, '/SILENT', '/CLOSEAPPLICATIONS', '/RESTARTAPPLICATIONS' -PassThru; $null = $p.Handle; if (-not $p.WaitForExit(60000)) { Screen 'hang'; throw 'setup hangs' }; "exit $($p.ExitCode)" }
 function Settings { Get-Content "$data\settings.json" -Raw | ConvertFrom-Json -AsHashtable }
@@ -51,10 +57,17 @@ function Settings { Get-Content "$data\settings.json" -Raw | ConvertFrom-Json -A
 Install $new '/CURRENTUSER'; $null = Win; Start-Sleep 6
 Check 'new version installed' ((Get-Item $app).VersionInfo.FileVersion -like '0.2.9*')
 Check 'answers on its local port' ((Invoke-RestMethod "$api/state") -ne $null)
-Shot 'fresh-1'; Click 896 682; Shot 'fresh-2'; Click 896 682; Shot 'fresh-3'; Click 896 682; Shot 'fresh-4'; Click 896 682; Start-Sleep 3; Shot 'fresh-done'
+Shot 'fresh-1'; Next; Shot 'fresh-2'; Next; Shot 'fresh-3'; Next; Shot 'fresh-4'; Next; Start-Sleep 3; Shot 'fresh-done'
 Check 'wizard finished and remembered' ((Settings).onboarding_completed -eq $true)
 Stop-App; Start-Process $app; $null = Win; Start-Sleep 5; Shot 'fresh-reopened'
 Check 'wizard stays closed after reopening' ((Settings).onboarding_completed -eq $true)
+Stop-App; Remove-Item $data -Recurse -Force
+
+'== A2. wizard, coming from Voicemeeter'
+New-Item -ItemType Directory -Force "$env:APPDATA\Elgato\WaveLink" | Out-Null
+'{"inputs":[{"name":"Mic","effects":[{"name":"ReaEQ","pluginPath":"C:\\VST3\\ReaEQ.vst3"}]}]}' | Set-Content "$env:APPDATA\Elgato\WaveLink\MixerConfiguration.json"
+Start-Process $app; $null = Win; Start-Sleep 5; Click 640 470; Shot 'vm-1'; Next; Next; Shot 'vm-3'; Next; Next; Start-Sleep 3; Shot 'vm-done'
+Check 'Voicemeeter path finished and remembered' ((Settings).onboarding_completed -eq $true -and (Settings).voicemeeter_mode -eq $true)
 Stop-App; Remove-Item $data -Recurse -Force
 
 '== B. update from the released 0.2.8'
@@ -64,7 +77,7 @@ $un = Get-Item "$env:LOCALAPPDATA\Programs\AudTato\unins000.exe"; Start-Process 
 Install $old '/CURRENTUSER'; $null = Win; Start-Sleep 6
 Check '0.2.8 installed' ((Get-Item $app).VersionInfo.FileVersion -like '0.2.8*')
 Shot 'old-1'
-$ch = @(Invoke-RestMethod "$api/channels")[0]
+$all = Invoke-RestMethod "$api/channels"; $ch = $all[0]
 $null = Invoke-RestMethod "$api/channels/$($ch.id)" -Method Patch -ContentType application/json -Body '{"name":"Kept name"}'
 $null = Invoke-RestMethod "$api/channels" -Method Post -ContentType application/json -Body '{"name":"Kept channel","kind":"custom"}'
 Start-Sleep 6; Stop-App
