@@ -22,7 +22,12 @@ function Win {
     if ($p) { return $p.MainWindowHandle }
     Start-Sleep 1
   }
-  throw 'no AudTato window'
+  Screen 'nowindow'; throw 'no AudTato window'
+}
+function Screen($name) {
+  $b = New-Object Drawing.Bitmap 1920, 1080; [Drawing.Graphics]::FromImage($b).CopyFromScreen(0, 0, 0, 0, $b.Size)
+  $m = New-Object IO.MemoryStream; $b.Save($m, [Drawing.Imaging.ImageFormat]::Jpeg); $s = [Convert]::ToBase64String($m.ToArray())
+  $(for ($i = 0; $i -lt $s.Length; $i += 4000) { "IMG $name " + $s.Substring($i, [Math]::Min(4000, $s.Length - $i)) }) | Out-Host
 }
 function Shot($name) {
   $h = Win; [void][W]::SetForegroundWindow($h); $r = New-Object W+R; [void][W]::GetWindowRect($h, [ref]$r)
@@ -39,11 +44,11 @@ function Click($x, $y) {
   Start-Sleep -Milliseconds 1200
 }
 function Stop-App { Get-Process audtato -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
-function Install($exe) { $p = Start-Process $exe -ArgumentList '/SILENT', '/CLOSEAPPLICATIONS', '/RESTARTAPPLICATIONS' -PassThru; $null = $p.Handle; if (-not $p.WaitForExit(120000)) { throw 'setup hangs' }; "exit $($p.ExitCode)" }
+function Install($exe, $more = '/SILENT') { $p = Start-Process $exe -ArgumentList $more, '/SILENT', '/CLOSEAPPLICATIONS', '/RESTARTAPPLICATIONS' -PassThru; $null = $p.Handle; if (-not $p.WaitForExit(60000)) { Screen 'hang'; throw 'setup hangs' }; "exit $($p.ExitCode)" }
 function Settings { Get-Content "$data\settings.json" -Raw | ConvertFrom-Json -AsHashtable }
 
 '== A. first install of the new version'
-Install $new; $null = Win; Start-Sleep 6
+Install $new '/CURRENTUSER'; $null = Win; Start-Sleep 6
 Check 'new version installed' ((Get-Item $app).VersionInfo.FileVersion -like '0.2.9*')
 Check 'answers on its local port' ((Invoke-RestMethod "$api/state") -ne $null)
 Shot 'fresh-1'; Click 896 682; Shot 'fresh-2'; Click 896 682; Shot 'fresh-3'; Click 896 682; Shot 'fresh-4'; Click 896 682; Start-Sleep 3; Shot 'fresh-done'
@@ -56,7 +61,7 @@ Stop-App; Remove-Item $data -Recurse -Force
 $old = "$env:RUNNER_TEMP\AudTato-Setup-0.2.8-x64.exe"
 Invoke-WebRequest 'https://github.com/Ry0x7/AudTato/releases/download/v0.2.8/AudTato-Setup-0.2.8-x64.exe' -OutFile $old
 $un = Get-Item "$env:LOCALAPPDATA\Programs\AudTato\unins000.exe"; Start-Process $un -ArgumentList '/VERYSILENT'; Start-Sleep 8
-Install $old; $null = Win; Start-Sleep 6
+Install $old '/CURRENTUSER'; $null = Win; Start-Sleep 6
 Check '0.2.8 installed' ((Get-Item $app).VersionInfo.FileVersion -like '0.2.8*')
 Shot 'old-1'
 $ch = @(Invoke-RestMethod "$api/channels")[0]
