@@ -815,6 +815,19 @@ fn session_pids_in_mta() -> HashSet<u32> {
     pids
 }
 
+/// True while the Voicemeeter app plays through a Windows output, where a capture of "every
+/// other app" hears it. Its ASIO and KS outputs hold no session and can't be captured.
+/// Must run on a COM MTA thread.
+#[cfg(windows)]
+pub(crate) fn voicemeeter_is_audible() -> bool {
+    let pids: HashSet<u32> = snapshot_processes()
+        .into_iter()
+        .filter(|p| process_stem(&p.exe_name).starts_with("voicemeeter"))
+        .map(|p| p.pid)
+        .collect();
+    !pids.is_empty() && !session_pids_in_mta().is_disjoint(&pids)
+}
+
 /// Lists candidate apps (active audio sessions first). Session enumeration runs on
 /// an isolated MTA thread so the caller's COM apartment is never touched.
 pub fn list_audio_apps() -> Vec<AudioAppInfo> {

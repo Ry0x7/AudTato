@@ -126,6 +126,7 @@ impl MockAudioBackend {
             custom_mix_meters: Vec::new(),
             master_spectrum: Default::default(),
             selected_spectrum: Default::default(),
+            system_paused: false,
         });
         let recorder = RecorderController::new();
         let mut inner = MockInner::new();
@@ -291,6 +292,7 @@ impl MockAudioBackend {
                 custom_mix_meters: Vec::new(),
                 master_spectrum: Default::default(),
                 selected_spectrum: Default::default(),
+                system_paused: false,
             }
         };
         let _ = self.meter_tx.send(snap);
@@ -584,6 +586,7 @@ impl AudioBackend for MockAudioBackend {
                     custom_mix_meters: Vec::new(),
                     master_spectrum: Default::default(),
                     selected_spectrum: Default::default(),
+                    system_paused: false,
                 }
             };
             let _ = self.meter_tx.send(snap);
@@ -653,6 +656,7 @@ impl AudioBackend for MockAudioBackend {
                 "32-bit Float Shared".to_owned()
             },
             virtual_mic_isolated: false,
+            ..Default::default()
         }
     }
 
@@ -723,6 +727,7 @@ impl MockAudioBackend {
                 custom_mix_meters: Vec::new(),
                 master_spectrum: Default::default(),
                 selected_spectrum: Default::default(),
+                system_paused: false,
             };
             return (vec![0.0; frames], vec![0.0; frames], snapshot);
         }

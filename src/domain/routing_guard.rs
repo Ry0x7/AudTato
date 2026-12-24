@@ -641,6 +641,7 @@ mod tests {
             exclusive_active: false,
             output_format: "32-bit Float Shared".into(),
             virtual_mic_isolated: false,
+            ..Default::default()
         };
         let excl_status = AudioEngineStatus {
             exclusive_active: true,

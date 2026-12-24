@@ -11,6 +11,9 @@ pub mod soundboard;
 
 use gpui::{div, prelude::*, px, Div, Stateful};
 
+/// Shown on the Mixer and Routing pages while `MeterSnapshot::system_paused` is set.
+pub(crate) const SYSTEM_PAUSED_MESSAGE: &str = "System Audio is off while Voicemeeter is open, because Voicemeeter plays AudTato's sound back and it builds up into a loud buzz. Close Voicemeeter (also in the tray) to hear it again.";
+
 /// Shared "studio air" page scaffold: a scrolling canvas (28px sides, 24px top/bottom) around
 /// a centered 1020px column whose sections sit 22px apart.
 pub(crate) fn page_scaffold(id: &'static str, column: Div) -> Stateful<Div> {
