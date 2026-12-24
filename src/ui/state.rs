@@ -365,6 +365,9 @@ pub struct MixerView {
     pub(crate) draft_safe_buffer_mode: bool,
     pub(crate) vst_path_draft: String,
     pub(crate) detected_voicemeeter_xmls: Vec<PathBuf>,
+    pub(crate) diagnostic_report: Option<String>,
+    /// Mirrors `MeterSnapshot::system_paused`.
+    pub(crate) system_paused: bool,
     pub(crate) detected_vst_chains: Vec<DetectedVstChain>,
     pub(crate) settings_vst_guide_open: bool,
     pub(crate) detected_legacy_installs: Vec<LegacyAppInstallation>,
@@ -488,6 +491,7 @@ impl MixerView {
             let mut events_open = true;
             let mut meters_open = true;
             let mut settings_open = api_settings_rx.is_some();
+            let mut system_paused = false;
             let mut last_meter_notify = std::time::Instant::now()
                 .checked_sub(Duration::from_secs(1))
                 .unwrap_or_else(std::time::Instant::now);
@@ -534,6 +538,15 @@ impl MixerView {
                         if changed.is_err() {
                             meters_open = false;
                             continue;
+                        }
+                        let paused = meter_rx.borrow().system_paused;
+                        if paused != system_paused {
+                            system_paused = paused;
+                            let _ = this.update(cx, |view, cx| {
+                                view.system_paused = paused;
+                                view.diagnostic_banner_dismissed = false;
+                                cx.notify();
+                            });
                         }
                         let tier = crate::ui::window_render_tier(hwnd_for_meters.get());
                         let eco = eco_mode_for_events.get();
@@ -702,6 +715,8 @@ impl MixerView {
             draft_safe_buffer_mode,
             vst_path_draft: String::new(),
             detected_voicemeeter_xmls,
+            diagnostic_report: None,
+            system_paused: false,
             detected_vst_chains,
             settings_vst_guide_open: false,
             detected_legacy_installs,
@@ -5179,7 +5194,7 @@ async fn recv_optional_settings(
     }
 }
 
-fn default_backup_export_dir() -> PathBuf {
+pub(crate) fn default_backup_export_dir() -> PathBuf {
     if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
         let profile_dir = PathBuf::from(profile);
         let docs = profile_dir.join("Documents");

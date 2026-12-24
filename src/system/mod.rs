@@ -2,6 +2,7 @@
 
 pub mod app_icons;
 pub mod backup;
+pub mod diagnostics;
 pub mod hotkeys;
 pub mod realtime;
 pub mod settings;

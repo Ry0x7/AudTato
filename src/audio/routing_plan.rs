@@ -337,6 +337,8 @@ pub(crate) enum CaptureDecision {
 pub(crate) struct CaptureClaimSet {
     loopback_devices: HashSet<String>,
     system_loopback_claimed: bool,
+    /// Another app plays one of AudTato's outputs back (see `voicemeeter_is_audible`).
+    outputs_replayed: bool,
     app_stems: HashSet<String>,
 }
 
@@ -378,6 +380,10 @@ impl CaptureClaimSet {
                             return CaptureDecision::SuppressedDuplicate;
                         }
                     }
+                } else if self.outputs_replayed {
+                    // Exclude-self can't leave out the other app, so our own mix would come
+                    // back in, go out again and build up into a loud buzz.
+                    return CaptureDecision::RefusedOutputLoopback;
                 }
                 self.system_loopback_claimed = true;
                 CaptureDecision::Allow
@@ -433,12 +439,16 @@ pub(crate) fn resolve_capture_plan_into<'a, I>(
     sources: I,
     default_render_id: Option<&str>,
     output_ids: &HashSet<String>,
+    outputs_replayed: bool,
     out: &mut [CaptureDecision],
 ) -> CaptureClaimSet
 where
     I: IntoIterator<Item = &'a AudioSource>,
 {
-    let mut claims = CaptureClaimSet::default();
+    let mut claims = CaptureClaimSet {
+        outputs_replayed,
+        ..Default::default()
+    };
     for (src, dst) in sources.into_iter().zip(out.iter_mut()) {
         *dst = claims.claim(src, default_render_id, output_ids);
     }
@@ -456,6 +466,7 @@ pub(crate) fn resolve_capture_plan(
         sources.iter(),
         default_render_id,
         output_ids,
+        false,
         &mut decisions,
     );
     decisions
@@ -511,6 +522,22 @@ mod tests {
                 (OutputSource::Mix(speakers), "speakers".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn system_audio_is_refused_only_when_another_app_can_play_our_mix_back_into_it() {
+        use CaptureDecision::{Allow, RefusedOutputLoopback};
+        let decide = |default: &str, replayed: bool| {
+            let outputs = HashSet::from(["vm-input".to_owned()]);
+            let mut out = [CaptureDecision::Inactive];
+            let source = AudioSource::DefaultSystemLoopback;
+            resolve_capture_plan_into([&source], Some(default), &outputs, replayed, &mut out);
+            out[0]
+        };
+        assert_eq!(decide("vm-input", true), RefusedOutputLoopback);
+        assert_eq!(decide("vm-input", false), Allow);
+        // Capturing one other device never hears our own outputs.
+        assert_eq!(decide("vm-aux", true), Allow);
     }
 
     #[test]

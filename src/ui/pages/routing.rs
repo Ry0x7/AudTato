@@ -33,7 +33,7 @@ use crate::ui::model::{
     device_display_name, format_db, format_percent, gain_db_to_ratio, ratio_to_gain_db,
 };
 use crate::ui::overlays::popovers::PopoverKind;
-use crate::ui::pages::{page_column, page_scaffold};
+use crate::ui::pages::{page_column, page_scaffold, SYSTEM_PAUSED_MESSAGE};
 use crate::ui::state::{MixKindFilter, MixerView};
 
 pub(crate) fn builtin_mix_is_virtual(bus: BananaBus, device_is_virtual: bool) -> bool {
@@ -170,7 +170,8 @@ impl MixerView {
         let out_count = diag.output_loopback_conflicts.len();
         let has_conflicts = dup_count > 0 || out_count > 0;
         let discord_risk = diag.discord_feedback_risk || diag.discord_screenshare_voice_leak_risk;
-        if !single_iface_with_apps
+        if !self.system_paused
+            && !single_iface_with_apps
             && !diag.system_overlap_warning
             && !has_conflicts
             && !discord_risk
@@ -178,12 +179,15 @@ impl MixerView {
             return None;
         }
 
-        let tone = if has_conflicts || diag.system_overlap_warning || discord_risk {
-            p.warn
-        } else {
-            p.accent
-        };
-        let (title, detail): (&'static str, String) = if has_conflicts {
+        let tone =
+            if self.system_paused || has_conflicts || diag.system_overlap_warning || discord_risk {
+                p.warn
+            } else {
+                p.accent
+            };
+        let (title, detail): (&'static str, String) = if self.system_paused {
+            ("System Audio Is Paused", SYSTEM_PAUSED_MESSAGE.to_owned())
+        } else if has_conflicts {
             (
                 "Routing Overlap Detected",
                 format!(

@@ -524,6 +524,8 @@ fn init_tracing(filter: &str) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(env_filter)
         .with_target(false)
+        .with_ansi(false)
+        .with_writer(|| audtato::system::diagnostics::LogWriter)
         .try_init();
 }
 
