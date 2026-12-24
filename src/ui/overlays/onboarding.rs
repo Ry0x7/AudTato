@@ -1378,10 +1378,15 @@ impl MixerView {
         let preset_act = |preset: VoicePreset| -> ViewAction {
             Rc::new(move |v, cx| v.update_wizard(cx, |w| w.voice_preset = preset))
         };
-        let preset_row = labeled_row(
-            "Voice Preset",
-            None,
-            segmented(
+        // Stacked: six presets leave no room for a label beside them.
+        let preset_row = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(6.0))
+            .child(section_label("Voice Preset", p))
+            .child(segmented(
                 "wiz-voice-preset",
                 VOICE_PRESETS
                     .into_iter()
@@ -1391,9 +1396,7 @@ impl MixerView {
                     .collect(),
                 p,
                 cx,
-            ),
-            p,
-        );
+            ));
 
         div()
             .flex()
