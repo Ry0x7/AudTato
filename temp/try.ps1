@@ -39,7 +39,7 @@ function Click($x, $y) {
   Start-Sleep -Milliseconds 1200
 }
 function Stop-App { Get-Process audtato -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
-function Install($exe) { $p = Start-Process $exe -ArgumentList '/SILENT', '/CLOSEAPPLICATIONS', '/RESTARTAPPLICATIONS' -PassThru -Wait; "exit $($p.ExitCode)" }
+function Install($exe) { $p = Start-Process $exe -ArgumentList '/SILENT', '/CLOSEAPPLICATIONS', '/RESTARTAPPLICATIONS' -PassThru; $null = $p.Handle; if (-not $p.WaitForExit(120000)) { throw 'setup hangs' }; "exit $($p.ExitCode)" }
 function Settings { Get-Content "$data\settings.json" -Raw | ConvertFrom-Json -AsHashtable }
 
 '== A. first install of the new version'
@@ -55,7 +55,7 @@ Stop-App; Remove-Item $data -Recurse -Force
 '== B. update from the released 0.2.8'
 $old = "$env:RUNNER_TEMP\AudTato-Setup-0.2.8-x64.exe"
 Invoke-WebRequest 'https://github.com/Ry0x7/AudTato/releases/download/v0.2.8/AudTato-Setup-0.2.8-x64.exe' -OutFile $old
-$un = Get-Item "$env:LOCALAPPDATA\Programs\AudTato\unins000.exe"; Start-Process $un -ArgumentList '/VERYSILENT' -Wait; Start-Sleep 3
+$un = Get-Item "$env:LOCALAPPDATA\Programs\AudTato\unins000.exe"; Start-Process $un -ArgumentList '/VERYSILENT'; Start-Sleep 8
 Install $old; $null = Win; Start-Sleep 6
 Check '0.2.8 installed' ((Get-Item $app).VersionInfo.FileVersion -like '0.2.8*')
 Shot 'old-1'

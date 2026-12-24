@@ -127,4 +127,5 @@ jobs:
           run-id: ${{ steps.src.outputs.run }}
           github-token: ${{ github.token }}
       - shell: pwsh
+        timeout-minutes: 6
         run: temp/try.ps1
