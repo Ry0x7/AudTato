@@ -7,6 +7,7 @@
 
 ## Done
 
+- **v0.2.9:** clearer setup wizard with mic plugin chain detection, shortcut conflict warnings and more recordable keys, no more double channels for apps with helper programs.
 - **v0.2.8:** smooth window-wide slider and pad dragging, Mini Mode stays compact when dragged, softer light themes with stronger text and icon contrast.
 - **v0.2.7:** Discord Stream Safe no longer leaves audio delayed and looping after you turn it off.
 - **v0.2.6:** full app backup export and import, automatic and 1-click AudLink migration, setup wizard footer fix.
