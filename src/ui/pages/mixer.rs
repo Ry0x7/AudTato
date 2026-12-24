@@ -28,6 +28,7 @@ use crate::ui::layout::studio_dock::{
 };
 use crate::ui::overlays::popovers::PopoverKind;
 use crate::ui::pages::effects::is_hardware_input_channel;
+use crate::ui::pages::SYSTEM_PAUSED_MESSAGE;
 use crate::ui::state::{shift_scroll_x, MixerView};
 
 const DECK_GAP_PX: f32 = 8.0;
@@ -312,7 +313,9 @@ impl MixerView {
             return None;
         }
         let diag = self.routing_diagnostics();
-        let (is_warn, message, action_btn) = if !diag.output_loopback_conflicts.is_empty()
+        let (is_warn, message, action_btn) = if self.system_paused {
+            (true, SYSTEM_PAUSED_MESSAGE, None)
+        } else if !diag.output_loopback_conflicts.is_empty()
             || !diag.duplicate_loopback_channels.is_empty()
         {
             let msg = if !diag.output_loopback_conflicts.is_empty() {

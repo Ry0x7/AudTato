@@ -4,11 +4,13 @@ use std::path::Path;
 use std::rc::Rc;
 
 use gpui::{
-    div, prelude::*, px, Context, Div, ElementId, FontWeight, IntoElement, MouseButton, Stateful,
+    div, prelude::*, px, ClipboardItem, Context, Div, ElementId, FontWeight, IntoElement,
+    MouseButton, Stateful,
 };
 
 use crate::domain::models::{AudioDirection, DualOutputMode};
 use crate::plugins::default_scan_dirs;
+use crate::system::diagnostics::build_report;
 use crate::system::hotkeys::format_hotkey_label;
 use crate::system::settings::{
     AccentColor, HotkeyAction, PotatoAppsDisplay, ThemeId, THEME_GROUPS,
@@ -22,8 +24,8 @@ use crate::ui::components::controls::{
     TextFieldId, ViewAction,
 };
 use crate::ui::design::icons::{
-    icon, ALERT_TRIANGLE, CHECK, CHEVRON_DOWN, COFFEE, DOWNLOAD, FOLDER, GEAR, HELP_CIRCLE, LINK,
-    PLUS, REFRESH, SHIELD_CHECK, SLIDERS, SPEAKERS_DUAL, TRASH, UPLOAD, WAVE,
+    icon, ALERT_TRIANGLE, CHECK, CHEVRON_DOWN, COFFEE, DOWNLOAD, EXTERNAL_LINK, FOLDER, GEAR,
+    HELP_CIRCLE, LINK, PLUS, REFRESH, SHIELD_CHECK, SLIDERS, SPEAKERS_DUAL, TRASH, UPLOAD, WAVE,
 };
 use crate::ui::design::theme::{alpha, ink_on, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
@@ -33,8 +35,9 @@ use crate::ui::design::typography::{
 use crate::ui::model::device_display_name;
 use crate::ui::overlays::popovers::{PopoverKind, ToastKind};
 use crate::ui::pages::{page_column, page_scaffold};
-use crate::ui::state::{MixerView, UpdateStatus};
+use crate::ui::state::{default_backup_export_dir, MixerView, UpdateStatus};
 
+const NEW_ISSUE_URL: &str = "https://github.com/Ry0x7/AudTato/issues/new?template=bug_report.md";
 const SAMPLE_RATE_CHOICES: [(u32, &str); 3] =
     [(44_100, "44.1 kHz"), (48_000, "48 kHz"), (96_000, "96 kHz")];
 const BUFFER_FRAME_CHOICES: [u32; 3] = [128, 256, 512];
@@ -412,8 +415,10 @@ impl MixerView {
             .child(setting_row(
                 "Buffer Size",
                 format!(
-                    "Active: {} frames ({active_latency_ms:.1} ms · {} XRuns)",
-                    self.engine_status.buffer_frames, self.engine_status.xrun_count
+                    "Active: {} frames ({active_latency_ms:.1} ms · {} XRuns · {} input gaps)",
+                    self.engine_status.buffer_frames,
+                    self.engine_status.xrun_count,
+                    self.engine_status.capture_gaps.iter().sum::<u64>()
                 ),
                 buf_row,
                 &p,
@@ -1326,7 +1331,10 @@ impl MixerView {
                 .when(tab.shows(SettingsTab::Appearance), |d| {
                     d.child(appearance_card)
                 })
-                .when(tab.shows(SettingsTab::Audio), |d| d.child(audio_card))
+                .when(tab.shows(SettingsTab::Audio), |d| {
+                    d.child(audio_card)
+                        .child(self.render_diagnostics_card(&p, cx))
+                })
                 .when(tab.shows(SettingsTab::PluginsAndImport), |d| {
                     d.child(self.render_backup_and_migration_card(&p, cx))
                         .child(vst_card)
@@ -1340,6 +1348,113 @@ impl MixerView {
                         .child(self.render_support_card(&p, cx))
                 }),
         )
+    }
+
+    fn render_diagnostics_card(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let card = settings_group("Diagnostic Report", p).child(setting_row(
+            "Buzzing, crackling or no sound?",
+            "Lists your audio devices, routing, sound gaps and recent log. Nothing leaves this PC until you send it",
+            primary_button("set-diag-create", "Create Report", p)
+                .on_click(cx.listener(|view, _, _, cx| view.create_diagnostic_report(cx))),
+            p,
+        ));
+        let Some(report) = &self.diagnostic_report else {
+            return card;
+        };
+        card.child(
+            div()
+                .id("diag-report")
+                .max_h(px(260.0))
+                .overflow_y_scroll()
+                .p(px(12.0))
+                .rounded(px(RADIUS_CONTROL))
+                .bg(p.bg_inset)
+                .text_size(px(TEXT_CAPTION))
+                .font_family(MONO_FONT_FAMILY)
+                .text_color(p.text_secondary)
+                .children(
+                    report
+                        .lines()
+                        .map(|line| div().min_h(px(14.0)).child(line.to_owned())),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    primary_button("set-diag-copy", "Copy Report", p)
+                        .on_click(cx.listener(|view, _, _, cx| view.copy_diagnostic_report(cx))),
+                )
+                .child(
+                    button("set-diag-save", Some(DOWNLOAD), "Save as File…", p)
+                        .on_click(cx.listener(|view, _, _, cx| view.save_diagnostic_report(cx))),
+                )
+                .child(
+                    button(
+                        "set-diag-issue",
+                        Some(EXTERNAL_LINK),
+                        "Post on GitHub (public)",
+                        p,
+                    )
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.copy_diagnostic_report(cx);
+                        cx.open_url(NEW_ISSUE_URL);
+                    })),
+                ),
+        )
+    }
+
+    /// Device and process queries block, so the report is built off the UI thread.
+    fn create_diagnostic_report(&mut self, cx: &mut Context<Self>) {
+        let service = self.service.clone();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let report = bg.spawn(async move { build_report(&service) }).await;
+            let _ = this.update(cx, |view, cx| {
+                view.engine_status = view.service.engine_status();
+                view.diagnostic_report = Some(report);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn copy_diagnostic_report(&mut self, cx: &mut Context<Self>) {
+        let Some(report) = self.diagnostic_report.clone() else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(report));
+        self.push_toast(
+            "Report copied. Paste it where you want to send it.",
+            ToastKind::Success,
+            cx,
+        );
+    }
+
+    fn save_diagnostic_report(&mut self, cx: &mut Context<Self>) {
+        let Some(report) = self.diagnostic_report.clone() else {
+            return;
+        };
+        let rx = cx.prompt_for_new_path(&default_backup_export_dir(), Some("audtato-report.txt"));
+        cx.spawn(async move |this, cx| {
+            let saved = match rx.await {
+                Ok(Ok(Some(path))) => std::fs::write(&path, report).map_err(|e| e.to_string()),
+                Ok(Err(err)) => Err(err.to_string()),
+                _ => return,
+            };
+            let _ = this.update(cx, |view, cx| match saved {
+                Ok(()) => view.push_toast("Report saved.", ToastKind::Success, cx),
+                Err(err) => view.push_toast(
+                    format!("Couldn't save the report: {err}"),
+                    ToastKind::Error,
+                    cx,
+                ),
+            });
+        })
+        .detach();
     }
 
     fn render_backup_and_migration_card(&self, p: &Palette, cx: &mut Context<Self>) -> Div {

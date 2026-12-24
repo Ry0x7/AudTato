@@ -673,6 +673,7 @@ impl AudioMixerEngine {
             custom_mix_meters: Vec::with_capacity(self.custom_count),
             master_spectrum: SpectrumData::default(),
             selected_spectrum: SpectrumData::default(),
+            system_paused: false,
         };
         self.process_block_into(
             inputs,
