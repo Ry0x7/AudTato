@@ -15,15 +15,24 @@ use crate::domain::wave_link_import::parse_wave_link_settings;
 use crate::error::AudTatoError;
 
 const MAX_DETECTED_XMLS: usize = 5;
-/// What each edition loads at startup, and the copy newer versions keep in Documents.
-const PREFERRED_DEFAULT_XMLS: [&str; 6] = [
-    "voicemeeterdefault.xml",
-    "voicemeeterbananadefault.xml",
-    "voicemeeterpotatodefault.xml",
-    "voicemeeterstandard_lastsettings.xml",
-    "voicemeeterbanana_lastsettings.xml",
-    "voicemeeterpotato_lastsettings.xml",
-];
+
+/// The edition a file belongs to when Voicemeeter named it: what each edition loads at startup, and
+/// the copies newer versions keep in Documents (`_LastSettings`, `_TodaySettings`).
+fn voicemeeter_edition(file_name: &str) -> Option<&'static str> {
+    let stem = file_name.to_ascii_lowercase();
+    let stem = stem.strip_prefix("voicemeeter")?.strip_suffix(".xml")?;
+    let edition = stem.strip_suffix("default").or_else(|| {
+        stem.split_once('_')
+            .filter(|s| s.1.ends_with("settings"))
+            .map(|s| s.0)
+    })?;
+    match edition {
+        "" | "standard" => Some("Voicemeeter"),
+        "banana" => Some("Voicemeeter Banana"),
+        "potato" => Some("Voicemeeter Potato"),
+        _ => None,
+    }
+}
 
 fn env_dir(key: &str) -> Option<PathBuf> {
     std::env::var_os(key)
@@ -117,18 +126,10 @@ pub fn voicemeeter_has_no_setup(found: &[PathBuf]) -> bool {
 /// Name of a setup file as people know it.
 pub fn setup_file_label(path: &Path) -> String {
     let file = path.file_name().unwrap_or_default().to_string_lossy();
-    let lower = file.to_ascii_lowercase();
-    if lower.ends_with(".json") {
-        "Wave Link 3".into()
-    } else if !PREFERRED_DEFAULT_XMLS.contains(&lower.as_str()) {
-        file.into_owned()
-    } else if lower.contains("banana") {
-        "Voicemeeter Banana".into()
-    } else if lower.contains("potato") {
-        "Voicemeeter Potato".into()
-    } else {
-        "Voicemeeter".into()
+    if file.to_ascii_lowercase().ends_with(".json") {
+        return "Wave Link 3".into();
     }
+    voicemeeter_edition(&file).map_or_else(|| file.to_string(), str::to_owned)
 }
 
 /// Profile name for an imported setup: the user's own file name, or empty for an app's default file.
@@ -224,7 +225,7 @@ pub(crate) fn detect_voicemeeter_xml_paths_in(
             if !seen.insert(dedup_key) {
                 continue;
             }
-            let is_preferred = PREFERRED_DEFAULT_XMLS.contains(&lower.as_str());
+            let is_preferred = voicemeeter_edition(file_name).is_some();
             let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             found.push((path, is_preferred, modified, lower));
         }
@@ -243,7 +244,7 @@ pub(crate) fn detect_voicemeeter_xml_paths_in(
             .then_with(|| b.2.cmp(&a.2))
             .then_with(|| a.3.cmp(&b.3))
     });
-    // Each edition keeps its settings twice; the newer copy is enough.
+    // Each edition keeps its settings two or three times; the newest copy is enough.
     let mut editions = HashSet::new();
     found
         .into_iter()
@@ -347,6 +348,10 @@ mod tests {
             let newer = vm_dir.join(format!("{last}.xml"));
             fs::write(newer, "<VBAudioVoicemeeterSettings/>").unwrap();
         }
+        let today = vm_dir.join("VoicemeeterBanana_TodaySettings.xml");
+        fs::write(&today, "<VBAudioVoicemeeterSettings/>").unwrap();
+        let today = fs::File::options().write(true).open(today).unwrap();
+        today.set_modified(old).unwrap();
         let own = docs.join("Late night.xml");
         fs::write(&own, "<VBAudioVoicemeeterSettings/>").unwrap();
 
