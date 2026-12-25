@@ -69,6 +69,30 @@
           }
         }, 20);
 
+        // The app reads a sliding finger as scrolling. Pass sideways slides on as a mouse, so faders follow.
+        let down, as;
+        const pass = (event) => event.target.dispatchEvent(new PointerEvent(event.type, {
+          bubbles: true, cancelable: true, pointerId: event.pointerId, isPrimary: true, pointerType: as,
+          clientX: event.clientX, clientY: event.clientY, button: event.button, buttons: event.buttons,
+        }));
+        const onTouch = (event) => {
+          if (!event.isTrusted || event.pointerType !== "touch" || event.target.tagName !== "CANVAS") return;
+          event.stopPropagation();
+          if (!event.isPrimary) return;
+          if (event.type === "pointerdown") {
+            [down, as] = [event, undefined];
+            return;
+          }
+          if (!as) {
+            const [x, y] = [Math.abs(event.clientX - down.clientX), Math.abs(event.clientY - down.clientY)];
+            if (event.type === "pointermove" && Math.max(x, y) < 6) return;
+            as = x > y ? "mouse" : "touch";
+            pass(down);
+          }
+          pass(event);
+        };
+        for (const type of ["pointerdown", "pointermove", "pointerup", "pointercancel"]) addEventListener(type, onTouch, true);
+
         button.disabled = false;
         button.onclick = async () => {
           audio.context ??= new AudioContext();
