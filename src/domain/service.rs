@@ -4004,6 +4004,32 @@ mod tests {
     }
 
     #[test]
+    fn applying_a_setup_also_saves_the_layout_it_replaces_and_lists_missing_effects() {
+        let (svc, _) = make_service(MixerState::default_studio());
+        let mut setup = parse_voicemeeter_xml(
+            "<VBAudioVoicemeeterSettings><VoiceMeeterParameters><Strip index='1' /></VoiceMeeterParameters></VBAudioVoicemeeterSettings>",
+            &[],
+        )
+        .unwrap();
+        setup.effects.push((
+            setup.channels[0].id,
+            vec![crate::domain::vst_chain_import::ImportedPluginSpec {
+                name: "Some EQ".into(),
+                path_hint: None,
+                enabled: true,
+            }],
+        ));
+        let console = MixerState::voicemeeter_potato_preset(&[]).to_snapshot();
+        let summary = svc
+            .apply_setup_import(setup, "", &[], Some(console.clone()))
+            .unwrap();
+        let kept = summary.replaced_backup.expect("replaced layout kept");
+        assert_eq!(kept, "Before Voicemeeter Import, console");
+        assert_eq!(svc.find_profile_snapshot(&kept).unwrap(), Some(console));
+        assert_eq!(summary.missing_effects, ["Some EQ on HW Input 1"]);
+    }
+
+    #[test]
     fn import_voicemeeter_potato_xml_persists_custom_mixes_and_sends() {
         let (svc, _) = make_service(MixerState::default_studio());
 
