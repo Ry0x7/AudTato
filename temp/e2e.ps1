@@ -111,14 +111,21 @@ function VmFill($e) {
 }
 $def = @{ standard="$env:APPDATA\VoiceMeeterDefault.xml"; banana="$env:APPDATA\VoiceMeeterBananaDefault.xml"; potato="$env:APPDATA\VoiceMeeterPotatoDefault.xml" }
 function Same($file, $what) { Start-Sleep 3; $o = python tools\temp\compare.py state $file "$data\state.json"; $ok = $LASTEXITCODE -eq 0; $o | Where-Object { $_ -notmatch '^\{' }; Check $what $ok }
+function State { Start-Sleep 3; Get-Content "$data\state.json" -Raw }
+$want = 'Voicemeeter Input','Voicemeeter AUX Input','Voicemeeter VAIO3 Input'
+function Devices($n) {
+  $ends = Get-PnpDevice -Class AudioEndpoint -Status OK | ForEach-Object { [pscustomobject]@{ id = $_.InstanceId.Split('\')[-1].ToLower(); name = $_.FriendlyName } }
+  $virt = (Get-Content "$data\state.json" -Raw | ConvertFrom-Json).mixer.channels | Select-Object -Last $n
+  $i = 0; foreach ($c in $virt) { $id = "$($c.source.device_id)".ToLower(); $name = ($ends | Where-Object { $id -and $_.id -eq $id } | Select-Object -First 1).name; Check "$($c.name) plays $name" ("$name".StartsWith($want[$i] + ' (')); $i++ }
+}
 function UndoSame($what) {
   $u = (State | ConvertFrom-Json -AsHashtable).mixer; $k = (Get-Content "$data\profiles\Before Voicemeeter Import.json" -Raw | ConvertFrom-Json -AsHashtable).snapshot
   $same = $true; foreach ($n in $k.Keys) { if (($k[$n] | ConvertTo-Json -Depth 40) -ne ($u[$n] | ConvertTo-Json -Depth 40)) { $same = $false; "differs: $n" } }; Check $what $same
 }
+"ENDPOINTS"; Get-PnpDevice -Class AudioEndpoint -Status OK | ForEach-Object { "  $($_.FriendlyName)" }
 "READY $(Get-Date -Format HH:mm:ss)"
 if ($edition -eq 'all') {
   foreach ($e in 'standard','banana','potato') { VmStart $e; VmFill $e; VmStop }
-  T 'x' 'y' | Out-Null
   Copy-Item $def.banana "$env:USERPROFILE\Documents\Late night.xml"
   Set-Content "$env:USERPROFILE\Documents\Voicemeeter\MacroButtonConfig.xml" '<MacroButtonMap/>'
   Get-ChildItem $env:APPDATA, "$env:USERPROFILE\Documents" -Recurse -Filter *.xml | ForEach-Object FullName
@@ -135,7 +142,7 @@ VmStart $edition; VmFill $edition; VmShot $edition "$edition-0-real"; VmStop
 Check 'the real app wrote its file' (Test-Path $def[$edition])
 Click 858 254 2000; Shot "$edition-2-found"
 Click 858 254 3000; Shot "$edition-3-review"; Scroll 640 500; Shot "$edition-4-review"
-Click 905 (Blue) 4000; Same $def[$edition] 'everything in the file is in AudTato'; Shot "$edition-5-done"
+Click 905 (Blue) 4000; Same $def[$edition] 'everything in the file is in AudTato'; Devices $kinds[$edition]; Shot "$edition-5-done"
 Click 440 (Blue) 3000; Shot "$edition-6-undone"; UndoSame 'undo gives back exactly the old mixer'
 Click 858 254 3000; Click 905 (Blue) 4000; Click 905 (Blue) 2000
 [void][Q]::MoveWindow((Win), 20, 20, 1880, 980, $true); Start-Sleep 2; Shot "$edition-7-mixer"
