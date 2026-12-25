@@ -4,6 +4,7 @@ pub mod apps_modal;
 pub mod fx_sheet;
 pub mod help_guide;
 pub mod mini_mode;
+pub mod move_in;
 pub mod onboarding;
 pub mod popovers;
 pub mod support_banner;

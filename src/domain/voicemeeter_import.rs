@@ -1,27 +1,30 @@
 //! Pure, zero-dependency Voicemeeter / Voicemeeter Banana / Potato (`.xml`) importer.
 //!
+//! Voicemeeter repeats `<Strip index=N>` and `<Bus index=N>` once per group of settings, keeps names
+//! in `<LabelStrip1>` text and opens `<VoiceMeeterParameters>` twice in newer versions.
+//!
 //! Converts `<VBAudioVoicemeeterSettings>` exports into AudTato [`ChannelState`] strips and
 //! [`MasterBusState`] buses, fuzzy-matching hardware endpoints against enumerated WASAPI devices.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::audio::app_routing::detect_virtual_sink_summary;
+use crate::audio::app_routing::classify_virtual_sink_name;
 use crate::domain::models::{
     AudioDeviceInfo, AudioDirection, AudioSource, BananaBus, BusRoutingMatrix, ChannelConfig,
     ChannelKind, ChannelMixSend, ChannelState, CustomMixState, EqBandKind, HighPassFilterConfig,
-    InputChannelMode, IntellipanMode, MasterBusState, MixColumnId, MixKind, ParametricEqBand,
-    SimpleFxConfig, VoicePreset, MAX_CHANNELS, MAX_COMP_ATTACK_MS, MAX_COMP_MAKEUP_DB,
-    MAX_COMP_RATIO, MAX_COMP_RELEASE_MS, MAX_COMP_THRESHOLD_DB, MAX_EQ_FREQ_HZ, MAX_EQ_GAIN_DB,
-    MAX_EQ_Q, MAX_GAIN_DB, MAX_GATE_ATTACK_MS, MAX_GATE_HOLD_MS, MAX_GATE_RELEASE_MS,
-    MAX_GATE_THRESHOLD_DB, MAX_LIMITER_CEILING_DB, MAX_NAME_LEN, MIN_COMP_ATTACK_MS,
-    MIN_COMP_MAKEUP_DB, MIN_COMP_RATIO, MIN_COMP_RELEASE_MS, MIN_COMP_THRESHOLD_DB, MIN_EQ_FREQ_HZ,
-    MIN_EQ_GAIN_DB, MIN_EQ_Q, MIN_GAIN_DB, MIN_GATE_ATTACK_MS, MIN_GATE_HOLD_MS,
-    MIN_GATE_RELEASE_MS, MIN_GATE_THRESHOLD_DB, MIN_LIMITER_CEILING_DB,
+    InputChannelMode, IntellipanMode, MasterBusState, MixKind, ParametricEqBand, SimpleFxConfig,
+    VoicePreset, MAX_CHANNELS, MAX_COMP_ATTACK_MS, MAX_COMP_MAKEUP_DB, MAX_COMP_RATIO,
+    MAX_COMP_RELEASE_MS, MAX_COMP_THRESHOLD_DB, MAX_EQ_FREQ_HZ, MAX_EQ_GAIN_DB, MAX_EQ_Q,
+    MAX_GAIN_DB, MAX_GATE_ATTACK_MS, MAX_GATE_HOLD_MS, MAX_GATE_RELEASE_MS, MAX_GATE_THRESHOLD_DB,
+    MAX_LIMITER_CEILING_DB, MAX_NAME_LEN, MIN_COMP_ATTACK_MS, MIN_COMP_MAKEUP_DB, MIN_COMP_RATIO,
+    MIN_COMP_RELEASE_MS, MIN_COMP_THRESHOLD_DB, MIN_EQ_FREQ_HZ, MIN_EQ_GAIN_DB, MIN_EQ_Q,
+    MIN_GAIN_DB, MIN_GATE_ATTACK_MS, MIN_GATE_HOLD_MS, MIN_GATE_RELEASE_MS, MIN_GATE_THRESHOLD_DB,
+    MIN_LIMITER_CEILING_DB,
 };
 use crate::domain::presets::apply_simple_comp_gate;
+use crate::domain::setup_import::{hardware_first_mix_order, wire_mic_mix_to_cable, SetupImport};
 use crate::error::{AudTatoError, Result};
 
 /// Guard against accidentally loading huge non-settings files.
@@ -50,42 +53,6 @@ const XLR_INTERFACE_KEYWORDS: [&str; 16] = [
     "line 1 / 2",
 ];
 
-/// High-level report returned after importing a Voicemeeter XML profile.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VoicemeeterImportSummary {
-    pub profile_name: String,
-    pub strips_imported: usize,
-    pub buses_imported: usize,
-    pub matched_devices: usize,
-    pub unmatched_devices: Vec<String>,
-    /// Deduplicated Mic DSP stages carried over (`"RNNoise"`, `"EQ"`, `"Comp"`, `"XLR Mono L"`...).
-    #[serde(default)]
-    pub mic_dsp_imported: Vec<String>,
-    /// Mic `B1`/`B2` bus auto-wired into a detected two-way virtual cable for Discord/OBS.
-    #[serde(default)]
-    pub auto_wired_mic_output: Option<String>,
-    /// Strips that used Voicemeeter Patch Insert (external VSTs to re-add in AudTato).
-    #[serde(default)]
-    pub patch_insert_strips: Vec<String>,
-}
-
-/// Parsed mixer strips, master buses, extra Potato custom mixes, and device-matching stats ready
-/// to apply to [`MixerService`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct VoicemeeterImportResult {
-    pub channels: Vec<ChannelState>,
-    pub master: MasterBusState,
-    pub custom_mixes: Vec<CustomMixState>,
-    pub mix_order: Vec<MixColumnId>,
-    pub strips_imported: usize,
-    pub buses_imported: usize,
-    pub matched_devices: usize,
-    pub unmatched_devices: Vec<String>,
-    pub mic_dsp_imported: Vec<String>,
-    pub auto_wired_mic_output: Option<String>,
-    pub patch_insert_strips: Vec<String>,
-}
-
 /// Matches Voicemeeter virtual playback endpoints (`1` = VAIO, `2` = VAIO Aux, `3` = VAIO 3)
 /// excluding any endpoint id already assigned to an output bus or another strip.
 pub(crate) fn match_voicemeeter_vaio_output<'a>(
@@ -93,28 +60,34 @@ pub(crate) fn match_voicemeeter_vaio_output<'a>(
     devices: &'a [AudioDeviceInfo],
     excluded_ids: &HashSet<String>,
 ) -> Option<&'a AudioDeviceInfo> {
-    devices.iter().find(|d| {
-        if d.direction != AudioDirection::Output || excluded_ids.contains(&d.id) {
-            return false;
-        }
-        let lower = d.name.to_ascii_lowercase();
-        match slot {
-            1 => {
-                (lower.contains("voicemeeter input") || lower.contains("voicemeeter vaio"))
-                    && !lower.contains("aux")
-                    && !lower.contains("vaio3")
-                    && !lower.contains("vaio 3")
+    let find = |slot1_name: &str| {
+        devices.iter().find(|d| {
+            if d.direction != AudioDirection::Output || excluded_ids.contains(&d.id) {
+                return false;
             }
-            2 => {
-                (lower.contains("voicemeeter aux input")
-                    || (lower.contains("voicemeeter") && lower.contains("aux")))
-                    && !lower.contains("vaio3")
-                    && !lower.contains("vaio 3")
+            let lower = d.name.to_ascii_lowercase();
+            match slot {
+                1 => {
+                    lower.contains(slot1_name)
+                        && !lower.contains("aux")
+                        && !lower.contains("vaio3")
+                        && !lower.contains("vaio 3")
+                        && !lower.starts_with("voicemeeter in ")
+                }
+                2 => {
+                    (lower.contains("voicemeeter aux input")
+                        || (lower.contains("voicemeeter") && lower.contains("aux")))
+                        && !lower.contains("vaio3")
+                        && !lower.contains("vaio 3")
+                }
+                3 => lower.contains("vaio3") || lower.contains("vaio 3"),
+                _ => false,
             }
-            3 => lower.contains("vaio3") || lower.contains("vaio 3"),
-            _ => false,
-        }
-    })
+        })
+    };
+    // Every device of the driver ends in "(VB-Audio Voicemeeter VAIO)", also the separate
+    // "Voicemeeter In 1" to "In 5" of newer versions, so the exact name goes first.
+    find("voicemeeter input").or_else(|| find("voicemeeter vaio"))
 }
 
 #[derive(Debug, Clone)]
@@ -124,10 +97,7 @@ struct RawTag {
 }
 
 /// Parses a Voicemeeter / Banana / Potato `.xml` file and matches its devices against `devices`.
-pub fn parse_voicemeeter_xml(
-    xml: &str,
-    devices: &[AudioDeviceInfo],
-) -> Result<VoicemeeterImportResult> {
+pub fn parse_voicemeeter_xml(xml: &str, devices: &[AudioDeviceInfo]) -> Result<SetupImport> {
     if xml.len() > MAX_VOICEMEETER_XML_BYTES {
         return Err(AudTatoError::validation(
             "xml",
@@ -139,17 +109,17 @@ pub fn parse_voicemeeter_xml(
         return Err(AudTatoError::validation("xml", "Voicemeeter XML is empty"));
     }
 
-    let doc = parse_xml_document(trimmed)?;
+    let mut doc = parse_xml_document(trimmed)?;
     if !doc.has_vm_root {
         return Err(AudTatoError::validation(
             "xml",
-            "missing <VBAudioVoicemeeterSettings> root element",
+            "this isn't a Voicemeeter settings file",
         ));
     }
     if doc.strips.is_empty() && doc.buses.is_empty() {
         return Err(AudTatoError::validation(
             "xml",
-            "Voicemeeter XML contains no strips or buses",
+            "this Voicemeeter file has no channels in it",
         ));
     }
 
@@ -160,11 +130,41 @@ pub fn parse_voicemeeter_xml(
             .strips
             .values()
             .any(|a| a.contains_key("busa4") || a.contains_key("busa5") || a.contains_key("busb3"));
+    let is_standard = doc.strips.len() == 3
+        && doc.buses.len() == 2
+        && !doc.strips.values().any(|a| a.contains_key("busa2"));
+    // Hardware strips come first: 2 in Voicemeeter, 3 in Banana, 5 in Potato.
+    let (app, hw_strips) = if is_potato {
+        ("Voicemeeter Potato", 5)
+    } else if is_standard {
+        ("Voicemeeter", 2)
+    } else {
+        ("Voicemeeter Banana", 3)
+    };
+    if is_standard {
+        // Its second hardware output repeats A, and its second bus is B.
+        let a_level = doc.buses.get(&1).cloned();
+        if let Some(b) = doc.buses.remove(&2) {
+            doc.buses.insert(4, b);
+        }
+        if doc.output_devs.contains_key(&2) {
+            doc.buses.extend(a_level.map(|a| (2, a)));
+            for attrs in doc.strips.values_mut() {
+                if let Some(a) = attrs.get("busa").cloned() {
+                    attrs.insert("busa2".to_owned(), a);
+                }
+            }
+        }
+    }
 
     let all_extra_specs: &[ExtraBusSpec] = if is_potato {
         POTATO_EXTRA_BUSES
     } else {
         BANANA_EXTRA_BUSES
+    };
+    let bus_label = |id: &str| {
+        let name = doc.labels.get(&format!("bus{}", id.to_ascii_lowercase()));
+        name.map_or_else(|| id.to_owned(), |name| clip(&format!("{id} {name}"), 40))
     };
     let mut active_extra_specs: Vec<ExtraBusSpec> = Vec::new();
     let mut custom_mixes: Vec<CustomMixState> = Vec::new();
@@ -184,7 +184,7 @@ pub fn parse_voicemeeter_xml(
             active_extra_specs.push(spec);
             custom_mixes.push(CustomMixState {
                 id: Uuid::new_v4(),
-                name: spec.name.to_owned(),
+                name: bus_label(spec.name),
                 kind: spec.kind,
                 output_device_id: None,
                 gain_db: 0.0,
@@ -203,8 +203,8 @@ pub fn parse_voicemeeter_xml(
     let mut master = MasterBusState {
         voicemeeter_mode: true,
         dual_output_mirror_audition: false,
-        monitor_label: Some("A1".to_owned()),
-        stream_label: Some("B1".to_owned()),
+        monitor_label: Some(bus_label("A1")),
+        stream_label: Some(bus_label("B1")),
         ..MasterBusState::default()
     };
 
@@ -237,16 +237,15 @@ pub fn parse_voicemeeter_xml(
     let mut buses_imported = 0usize;
     let b1_bus_idx = if is_potato { 6 } else { 4 };
     let max_bus_idx = if is_potato { 8 } else { 5 };
-    for (bus_idx, attrs) in doc.buses {
+    for (bus_idx, attrs) in &doc.buses {
+        let bus_idx = *bus_idx;
         if !(1..=max_bus_idx).contains(&bus_idx) {
             continue;
         }
         buses_imported += 1;
         let db =
-            parse_f32_attr(&attrs, &["dblevel", "gain"]).map(|v| v.clamp(MIN_GAIN_DB, MAX_GAIN_DB));
-        let muted = parse_bool_attr(&attrs, "mute");
-        // `mono` is recognized and validated without error; bus state tracks gain/mute/device.
-        let _ = parse_bool_attr(&attrs, "mono");
+            parse_f32_attr(attrs, &["dblevel", "gain"]).map(|v| v.clamp(MIN_GAIN_DB, MAX_GAIN_DB));
+        let muted = parse_bool_attr(attrs, "mute");
         let target = if bus_idx == 1 {
             Some(BusTarget::Builtin(BananaBus::A1))
         } else if bus_idx == b1_bus_idx {
@@ -318,12 +317,12 @@ pub fn parse_voicemeeter_xml(
     // Match <Strip> elements (sorted by 1-based index, capped at MAX_CHANNELS).
     let mut channels = Vec::with_capacity(doc.strips.len().min(MAX_CHANNELS));
     let mut mic_dsp_imported: Vec<String> = Vec::new();
-    let mut patch_insert_strips = Vec::new();
+    let mut not_carried = Vec::new();
     let mut claimed_input_ids: HashSet<String> = HashSet::new();
     let mut excluded_loopback_ids = used_output_ids.clone();
     let mut claimed_loopback_ids: HashSet<String> = HashSet::new();
     let mut claimed_default_system = false;
-    for (order, (strip_idx, attrs)) in doc.strips.into_iter().take(MAX_CHANNELS).enumerate() {
+    for (order, (strip_idx, mut attrs)) in doc.strips.into_iter().take(MAX_CHANNELS).enumerate() {
         let raw_input_dev = doc.input_devs.get(&strip_idx).map(String::as_str);
         let matched_in = raw_input_dev.and_then(|name| {
             let found = fuzzy_match_device(name, AudioDirection::Input, devices);
@@ -343,16 +342,23 @@ pub fn parse_voicemeeter_xml(
         let raw_name = attrs
             .get("name")
             .or_else(|| attrs.get("label"))
+            .or_else(|| {
+                doc.labels.get(&if strip_idx > hw_strips {
+                    format!("virtualstrip{}", strip_idx - hw_strips)
+                } else {
+                    format!("strip{strip_idx}")
+                })
+            })
             .map(String::as_str)
             .unwrap_or("");
-        let name = sanitize_strip_name(raw_name, strip_idx, is_potato);
-        let kind = infer_strip_kind(strip_idx, &name, raw_input_dev, is_potato);
+        let name = sanitize_strip_name(raw_name, strip_idx, hw_strips);
+        let kind = infer_strip_kind(strip_idx, &name, raw_input_dev, hw_strips);
 
-        let vaio_slot = if is_potato {
-            (6..=8).contains(&strip_idx).then(|| strip_idx - 5)
-        } else {
-            (4..=5).contains(&strip_idx).then(|| strip_idx - 3)
-        };
+        let vaio_slot = strip_idx.checked_sub(hw_strips).filter(|&slot| slot > 0);
+        if vaio_slot.is_some() {
+            // Virtual strips have no gate or compressor; the file holds unused defaults for them.
+            attrs.retain(|k, _| !k.starts_with("comp") && !k.starts_with("gate"));
+        }
         let mut unisolated_system_fallback = false;
         let source = if let Some(dev) = matched_in {
             AudioSource::InputDevice {
@@ -372,6 +378,9 @@ pub fn parse_voicemeeter_xml(
                 unisolated_system_fallback = !system_isolated;
                 AudioSource::DefaultSystemLoopback
             } else {
+                not_carried.push(format!(
+                    "Sound for {name}: it came in through a Voicemeeter device this PC doesn't have. Pick its apps on the channel."
+                ));
                 AudioSource::None
             }
         } else {
@@ -393,8 +402,13 @@ pub fn parse_voicemeeter_xml(
             .unwrap_or(0.0)
             .clamp(MIN_GAIN_DB, MAX_GAIN_DB);
         let muted = parse_bool_attr(&attrs, "mute").unwrap_or(false);
-        ch.monitor_gain_db = gain_db;
-        ch.stream_gain_db = gain_db;
+        // Potato stores one level per bus (`layer1..5` = A1..A5, `layer6..8` = B1..B3).
+        let layer_db = |bus_idx: usize| {
+            parse_f32_attr(&attrs, &[format!("layer{bus_idx}").as_str()])
+                .map_or(gain_db, |v| v.clamp(MIN_GAIN_DB, MAX_GAIN_DB))
+        };
+        ch.monitor_gain_db = layer_db(1);
+        ch.stream_gain_db = layer_db(b1_bus_idx);
         ch.monitor_muted = muted;
         ch.stream_muted = muted;
         ch.solo = parse_bool_attr(&attrs, "solo").unwrap_or(false);
@@ -402,15 +416,20 @@ pub fn parse_voicemeeter_xml(
 
         let routes = parse_strip_routes(&attrs);
         ch.set_bus_routes(routes);
-        if unisolated_system_fallback {
+        if unisolated_system_fallback && ch.route_to_monitor {
             ch.set_route(BananaBus::A1, false);
+            not_carried.push(format!(
+                "{} in {}. Voicemeeter's audio devices aren't on this PC, so you hear it straight from Windows instead.",
+                ch.name,
+                bus_label("A1")
+            ));
         }
         ch.custom_sends = active_extra_specs
             .iter()
             .zip(&custom_mixes)
             .map(|(spec, mix)| ChannelMixSend {
                 mix_id: mix.id,
-                gain_db,
+                gain_db: layer_db(spec.bus_idx),
                 muted,
                 routed: parse_bool_attr(&attrs, spec.attr).unwrap_or(false),
             })
@@ -486,22 +505,46 @@ pub fn parse_voicemeeter_xml(
             || doc
                 .insert_channels
                 .iter()
-                .any(|&n| insert_channel_strip(n, is_potato) == strip_idx)
+                .any(|&n| insert_channel_strip(n, hw_strips) == strip_idx)
         {
-            patch_insert_strips.push(ch.name.clone());
+            not_carried.push(format!(
+                "Effects inserted on {} from another program. Add those plugins to the channel in AudTato.",
+                ch.name
+            ));
+        }
+        for (label, used) in [
+            (
+                "Reverb and delay",
+                ["sendr", "sendd", "sendfx1", "sendfx2"].as_slice(),
+            ),
+            ("Modulation pad", &["modpanelx", "modpanely"]),
+            ("Karaoke and center mute", &["karaoke", "muc"]),
+        ] {
+            if used
+                .iter()
+                .any(|k| parse_f32_attr(&attrs, &[k]).is_some_and(|v| v != 0.0))
+            {
+                not_carried.push(format!("{label} on {}.", ch.name));
+            }
         }
 
         if ch.kind == ChannelKind::Mic {
             let dsp = &ch.dsp_chain;
             for (on, label) in [
-                (dsp.noise_suppression.enabled, "RNNoise"),
+                (dsp.noise_suppression.enabled, "Noise removal"),
                 (dsp.eq.enabled || dsp.eq.high_pass.enabled, "EQ"),
-                (dsp.compressor.enabled, "Comp"),
+                (dsp.compressor.enabled, "Compressor"),
                 (dsp.noise_gate.enabled, "Gate"),
                 (dsp.limiter.enabled, "Limiter"),
-                (ch.intellipan.enabled, "Intellipan"),
-                (xlr_mode == Some(InputChannelMode::MonoLeft), "XLR Mono L"),
-                (xlr_mode == Some(InputChannelMode::MonoRight), "XLR Mono R"),
+                (ch.intellipan.enabled, "Tone and pan"),
+                (
+                    xlr_mode == Some(InputChannelMode::MonoLeft),
+                    "Left input only",
+                ),
+                (
+                    xlr_mode == Some(InputChannelMode::MonoRight),
+                    "Right input only",
+                ),
             ] {
                 if on && !mic_dsp_imported.iter().any(|l| l == label) {
                     mic_dsp_imported.push(label.to_owned());
@@ -516,69 +559,42 @@ pub fn parse_voicemeeter_xml(
         record_unmatched(&raw_name);
     }
 
-    // Auto-wire the Mic's existing B1 (or B2/B3 Custom Mix) route into a two-way virtual cable
-    // for Discord/OBS. Unrouted mics stay untouched; never reuse A1 or a VAIO loopback endpoint.
-    let mut auto_wired_mic_output = None;
-    let sinks = detect_virtual_sink_summary(devices);
-    if let (Some((sink, _)), Some(mic)) = (
-        &sinks.recommended_discord_output,
-        channels.iter().find(|c| c.kind == ChannelKind::Mic),
-    ) {
-        let collides =
-            used_output_ids.contains(&sink.id) || claimed_loopback_ids.contains(&sink.id);
-        if !collides {
-            if mic.route_to_stream {
-                if master.stream.output_device_id.is_none() {
-                    master.stream.output_device_id = Some(sink.id.clone());
-                    used_output_ids.insert(sink.id.clone());
-                    matched_devices += 1;
-                    let hint = sinks
-                        .discord_capture_hint()
-                        .unwrap_or_else(|| sink.name.clone());
-                    auto_wired_mic_output = Some(format!(
-                        "B1 → {} (select \"{hint}\" in Discord/OBS)",
-                        sink.name
-                    ));
-                }
-            } else if let Some(mix) = custom_mixes.iter_mut().find(|m| {
-                m.kind == MixKind::Virtual
-                    && mic
-                        .custom_sends
-                        .iter()
-                        .any(|s| s.mix_id == m.id && s.routed)
-            }) {
-                if mix.output_device_id.is_none() {
-                    mix.output_device_id = Some(sink.id.clone());
-                    used_output_ids.insert(sink.id.clone());
-                    matched_devices += 1;
-                    let hint = sinks
-                        .discord_capture_hint()
-                        .unwrap_or_else(|| sink.name.clone());
-                    auto_wired_mic_output = Some(format!(
-                        "{} → {} (select \"{hint}\" in Discord/OBS)",
-                        mix.name, sink.name
-                    ));
-                }
-            }
+    for (id, bus_idx) in [("A1", 1), ("B1", b1_bus_idx)]
+        .into_iter()
+        .chain(all_extra_specs.iter().map(|spec| (spec.name, spec.bus_idx)))
+    {
+        if doc.bus_eq.contains(&bus_idx)
+            && doc
+                .buses
+                .get(&bus_idx)
+                .is_some_and(|a| parse_bool_attr(a, "eqon") == Some(true))
+        {
+            not_carried.push(format!("Equalizer on {}.", bus_label(id)));
+        }
+        if doc.buses.get(&bus_idx).is_some_and(|a| {
+            ["mono", "busmode"]
+                .iter()
+                .any(|k| parse_bool_attr(a, k) == Some(true))
+        }) {
+            not_carried.push(format!("Mono or surround mode on {}.", bus_label(id)));
         }
     }
+    not_carried.extend(doc.other_features.iter().map(|f| (*f).to_owned()));
 
-    let mut mix_order = Vec::with_capacity(custom_mixes.len() + 2);
-    mix_order.push(MixColumnId::Monitor);
-    for mix in &custom_mixes {
-        if mix.kind == MixKind::Hardware {
-            mix_order.push(MixColumnId::Custom { id: mix.id });
-        }
-    }
-    mix_order.push(MixColumnId::Stream);
-    for mix in &custom_mixes {
-        if mix.kind == MixKind::Virtual {
-            mix_order.push(MixColumnId::Custom { id: mix.id });
-        }
-    }
+    used_output_ids.extend(claimed_loopback_ids);
+    let auto_wired_mic_output = wire_mic_mix_to_cable(
+        &channels,
+        &mut master,
+        &mut custom_mixes,
+        devices,
+        &used_output_ids,
+    );
+    matched_devices += usize::from(auto_wired_mic_output.is_some());
+    let mix_order = hardware_first_mix_order(&custom_mixes);
 
     let strips_imported = channels.len();
-    Ok(VoicemeeterImportResult {
+    Ok(SetupImport {
+        app,
         channels,
         master,
         custom_mixes,
@@ -589,7 +605,8 @@ pub fn parse_voicemeeter_xml(
         unmatched_devices,
         mic_dsp_imported,
         auto_wired_mic_output,
-        patch_insert_strips,
+        effects: Vec::new(),
+        not_carried,
     })
 }
 
@@ -638,9 +655,11 @@ fn apply_strip_dsp(attrs: &HashMap<String, String>, ch: &mut ChannelState) {
         "comp_autogain",
     ]);
     let comp_on = comp_detailed
-        && (comp_raw > 0.05
-            || comp_ratio.is_some_and(|r| r > 1.05)
-            || comp_thr.is_some_and(|t| t < -0.5));
+        && match comp_ratio {
+            // 1:1 is off, whatever the threshold says.
+            Some(ratio) => ratio > 1.05,
+            None => comp_raw > 0.05 || comp_thr.is_some_and(|t| t < -0.5),
+        };
 
     let gate_raw = f(&["gate"]).unwrap_or(0.0);
     let gate_thr = f(&["gatethreshold", "gate_threshold", "gatedb", "gate_db"]);
@@ -690,10 +709,16 @@ fn apply_strip_dsp(attrs: &HashMap<String, String>, ch: &mut ChannelState) {
             .or_else(|| parse_bool_attr(attrs, "comp_autogain"))
             == Some(true);
         let mild_auto = 0.5 * (-10.0 - c.threshold_db) * (1.0 - 1.0 / c.ratio);
-        c.makeup_gain_db = f(&["compgainout", "comp_gainout"])
-            .or(auto_gain.then_some(mild_auto))
-            .unwrap_or(c.makeup_gain_db)
-            .clamp(MIN_COMP_MAKEUP_DB, MAX_COMP_MAKEUP_DB);
+        // Gain into the compressor equals a lower threshold plus the same gain after it.
+        let gain_in = f(&["compgainin", "comp_gainin"]).unwrap_or(0.0);
+        let gain_out = f(&["compgainout", "comp_gainout"]);
+        c.makeup_gain_db = match (gain_out, auto_gain) {
+            (None, false) => c.makeup_gain_db + gain_in,
+            (out, auto) => out.unwrap_or(0.0) + gain_in + if auto { mild_auto } else { 0.0 },
+        }
+        .clamp(MIN_COMP_MAKEUP_DB, MAX_COMP_MAKEUP_DB);
+        c.threshold_db =
+            (c.threshold_db - gain_in).clamp(MIN_COMP_THRESHOLD_DB, MAX_COMP_THRESHOLD_DB);
         ch.simple_fx.preset = VoicePreset::Custom;
         // Inverse of `apply_simple_comp_gate`'s `threshold = -10 - 20 * amount`.
         ch.simple_fx.comp_amount = if comp_norm > 0.0 {
@@ -806,8 +831,7 @@ fn apply_strip_dsp(attrs: &HashMap<String, String>, ch: &mut ChannelState) {
 
 /// Maps a 1-based Voicemeeter Patch Insert channel to its strip (HW strips are stereo pairs,
 /// virtual strips carry 8 channels).
-fn insert_channel_strip(channel: usize, is_potato: bool) -> usize {
-    let hw_strips = if is_potato { 5 } else { 3 };
+fn insert_channel_strip(channel: usize, hw_strips: usize) -> usize {
     let ch0 = channel.saturating_sub(1);
     if ch0 < hw_strips * 2 {
         ch0 / 2 + 1
@@ -909,39 +933,33 @@ enum BusTarget {
     Custom(usize),
 }
 
-fn default_strip_name(index: usize, is_potato: bool) -> String {
-    if is_potato {
-        match index {
-            1..=5 => format!("HW Input {index}"),
-            6 => "VAIO".to_owned(),
-            7 => "VAIO Aux".to_owned(),
-            8 => "VAIO 3".to_owned(),
-            n => format!("Input {n}"),
-        }
-    } else {
-        match index {
-            1..=3 => format!("HW Input {index}"),
-            4 => "VAIO".to_owned(),
-            5 => "VAIO Aux".to_owned(),
-            n => format!("Input {n}"),
-        }
+fn default_strip_name(index: usize, hw_strips: usize) -> String {
+    match index.saturating_sub(hw_strips) {
+        0 => format!("HW Input {index}"),
+        1 => "VAIO".to_owned(),
+        2 => "VAIO Aux".to_owned(),
+        3 => "VAIO 3".to_owned(),
+        _ => format!("Input {index}"),
     }
 }
 
-fn sanitize_strip_name(raw: &str, index: usize, is_potato: bool) -> String {
-    let clean: String = raw
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect::<String>()
+/// First `max` characters of `text`, without control characters or outer spaces.
+pub(crate) fn clip(text: &str, max: usize) -> String {
+    let clean: String = text
         .trim()
         .chars()
-        .take(MAX_NAME_LEN)
+        .filter(|c| !c.is_control())
+        .take(max)
         .collect();
-    let trimmed = clean.trim();
-    if trimmed.is_empty() {
-        default_strip_name(index, is_potato)
+    clean.trim().to_owned()
+}
+
+fn sanitize_strip_name(raw: &str, index: usize, hw_strips: usize) -> String {
+    let name = clip(raw, MAX_NAME_LEN);
+    if name.is_empty() {
+        default_strip_name(index, hw_strips)
     } else {
-        trimmed.to_owned()
+        name
     }
 }
 
@@ -949,7 +967,7 @@ fn infer_strip_kind(
     index: usize,
     name: &str,
     input_dev: Option<&str>,
-    is_potato: bool,
+    hw_strips: usize,
 ) -> ChannelKind {
     let lower = name.to_ascii_lowercase();
     let dev_lower = input_dev.unwrap_or("").to_ascii_lowercase();
@@ -960,14 +978,29 @@ fn infer_strip_kind(
         .any(|k| combined.contains(k))
     {
         ChannelKind::Mic
-    } else if ["discord", "chat", "comms", "teamspeak", "zoom", "slack"]
-        .iter()
-        .any(|k| lower.contains(k))
+    } else if [
+        "discord",
+        "chat",
+        "comms",
+        "communic",
+        "teamspeak",
+        "zoom",
+        "slack",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
     {
         ChannelKind::VoiceChat
-    } else if ["music", "spotify", "tidal", "apple music", "foobar"]
-        .iter()
-        .any(|k| lower.contains(k))
+    } else if [
+        "music",
+        "media",
+        "spotify",
+        "tidal",
+        "apple music",
+        "foobar",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
     {
         ChannelKind::Music
     } else if ["game", "gaming"].iter().any(|k| lower.contains(k)) {
@@ -980,9 +1013,14 @@ fn infer_strip_kind(
     } else if ["system", "desktop", "vaio"]
         .iter()
         .any(|k| lower.contains(k))
-        || index == if is_potato { 6 } else { 4 }
+        || index == hw_strips + 1
     {
         ChannelKind::System
+    } else if index <= hw_strips
+        && input_dev.is_some_and(|d| classify_virtual_sink_name(d).is_none())
+    {
+        // A real input whose name isn't in English ("Mikrofon", "Headset").
+        ChannelKind::Mic
     } else {
         ChannelKind::Aux
     }
@@ -1148,8 +1186,14 @@ struct ParsedVmDoc {
     output_devs: BTreeMap<usize, String>,
     strips: BTreeMap<usize, HashMap<String, String>>,
     buses: BTreeMap<usize, HashMap<String, String>>,
-    /// Global 1-based Patch Insert channels (`<Patch>`/`<Option>` `patchinsertN`).
+    /// Global 1-based Patch Insert channels (`<PatchInsert cN>`, `<Patch>`/`<Option>` `patchinsertN`).
     insert_channels: Vec<usize>,
+    /// User names by `strip1`, `virtualstrip1`, `busa1`, `busb1`...
+    labels: HashMap<String, String>,
+    /// Buses with at least one equalizer band that changes the sound.
+    bus_eq: HashSet<usize>,
+    /// Program-wide features in use that AudTato has no place for.
+    other_features: BTreeSet<&'static str>,
 }
 
 fn parse_xml_document(input: &str) -> Result<ParsedVmDoc> {
@@ -1160,6 +1204,9 @@ fn parse_xml_document(input: &str) -> Result<ParsedVmDoc> {
         strips: BTreeMap::new(),
         buses: BTreeMap::new(),
         insert_channels: Vec::new(),
+        labels: HashMap::new(),
+        bus_eq: HashSet::new(),
+        other_features: BTreeSet::new(),
     };
     // Nested / indexed `<EQ>`, `<EQCell>` and `<Patch>` data, flattened into strip attributes.
     let mut strip_extra: BTreeMap<usize, HashMap<String, String>> = BTreeMap::new();
@@ -1167,6 +1214,7 @@ fn parse_xml_document(input: &str) -> Result<ParsedVmDoc> {
     let mut next_bus_idx = 1usize;
     let mut cur_strip: Option<usize> = None;
     let mut cur_eq: Option<usize> = None;
+    let mut vban_on = false;
 
     walk_xml_tags(input, |tag| {
         let (name, mut attrs) = match tag {
@@ -1191,9 +1239,14 @@ fn parse_xml_document(input: &str) -> Result<ParsedVmDoc> {
             attrs
                 .get("name")
                 .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && *s != "-")
                 .map(str::to_owned)
         };
+        // An ASIO output is stored as the driver's id, which means nothing to a reader.
+        let is_asio = attrs.get("type").is_some_and(|t| t == "256");
+        // One band of the 6-band strip or bus equalizer; both sides hold the same values.
+        let eq_cell = parse_usize_attr(&attrs, "cell");
+        let left_side = parse_usize_attr(&attrs, "channel") == Some(1);
         match name.as_str() {
             "inputdev" => {
                 if let (Some(idx), Some(name)) = (index, dev_name()) {
@@ -1202,19 +1255,119 @@ fn parse_xml_document(input: &str) -> Result<ParsedVmDoc> {
             }
             "outputdev" => {
                 if let (Some(idx), Some(name)) = (index, dev_name()) {
+                    let name = if is_asio {
+                        "ASIO device".to_owned()
+                    } else {
+                        name
+                    };
                     doc.output_devs.insert(idx, name);
+                }
+            }
+            "strip" if eq_cell.is_some() => {
+                if let (Some(idx), Some(cell), true) = (index, eq_cell, left_side) {
+                    if eq_cell_changes_sound(&attrs) {
+                        let extra = strip_extra.entry(idx).or_default();
+                        for (src, field) in [
+                            ("eqon", "on"),
+                            ("eqtype", "type"),
+                            ("freq", "f"),
+                            ("dblevel", "gain"),
+                            ("q", "q"),
+                        ] {
+                            if let Some(v) = attrs.remove(src) {
+                                extra.insert(format!("eqcell{cell}{field}"), v);
+                            }
+                        }
+                    }
                 }
             }
             "strip" => {
                 let idx = index.unwrap_or(next_strip_idx);
                 next_strip_idx = next_strip_idx.max(idx + 1);
                 cur_strip = Some(idx);
-                doc.strips.insert(idx, attrs);
+                let strip = doc.strips.entry(idx).or_default();
+                for (key, value) in attrs {
+                    // The pads span half of AudTato's -1..1 range from left to right.
+                    let (key, scale) = match key.as_str() {
+                        "dblimit" => ("limit", 1.0),
+                        "denoiser_g" => ("denoiser", 1.0),
+                        "audibility_c" => ("comp", 1.0),
+                        "audibility_g" => ("gate", 1.0),
+                        "colorpanelx" => ("color_x", 2.0),
+                        "colorpanely" => ("color_y", 1.0),
+                        "panel3dx" | "3dpanelx" => ("pan_x", 2.0),
+                        other => (other, 1.0),
+                    };
+                    let value = match value.trim().parse::<f32>() {
+                        Ok(v) if scale != 1.0 => (v * scale).to_string(),
+                        _ => value,
+                    };
+                    strip.insert(key.to_owned(), value);
+                }
+            }
+            "stripcomp" | "stripgate" => {
+                if let Some(idx) = index {
+                    let prefix = &name["strip".len()..];
+                    let extra = strip_extra.entry(idx).or_default();
+                    for (key, value) in attrs {
+                        let key = match key.as_str() {
+                            "index" => continue,
+                            "comprate" => "ratio",
+                            "thresin" => "threshold",
+                            "automakeup" => "autogain",
+                            other => other,
+                        };
+                        extra.insert(format!("{prefix}{key}"), value);
+                    }
+                }
+            }
+            "bus" if eq_cell.is_some() => {
+                if let (Some(idx), true) = (index, eq_cell_changes_sound(&attrs)) {
+                    doc.bus_eq.insert(idx);
+                }
             }
             "bus" => {
                 let idx = index.unwrap_or(next_bus_idx);
                 next_bus_idx = next_bus_idx.max(idx + 1);
-                doc.buses.insert(idx, attrs);
+                doc.buses.entry(idx).or_default().extend(attrs);
+            }
+            "patchinsert" => doc.insert_channels.extend(
+                attrs
+                    .iter()
+                    .filter(|(_, v)| parse_bool_value(v) == Some(true))
+                    .filter_map(|(k, _)| k.strip_prefix('c')?.parse::<usize>().ok()),
+            ),
+            "vban" => vban_on = parse_bool_attr(&attrs, "status") == Some(true),
+            "vbanstreamin" | "vbanstreamout" => {
+                if vban_on && parse_bool_attr(&attrs, "status") == Some(true) {
+                    doc.other_features.insert("Network audio (VBAN).");
+                }
+            }
+            "midimapitem" => {
+                if attrs.get("b1").is_some_and(|b| b != "00") {
+                    doc.other_features
+                        .insert("MIDI controller buttons and faders.");
+                }
+            }
+            "optiondev" => {
+                if attrs.iter().any(|(k, v)| {
+                    k.starts_with("msa") && v.trim().parse::<f32>().is_ok_and(|ms| ms > 0.0)
+                }) {
+                    doc.other_features.insert("Delay on the outputs.");
+                }
+            }
+            label if label.starts_with("label") => {
+                if let Some(text) = attrs.remove(XML_TEXT).filter(|t| !t.trim().is_empty()) {
+                    let slot = &label["label".len()..];
+                    let key = if let Some(n) = slot.strip_prefix("virtualbus") {
+                        format!("busb{n}")
+                    } else if let Some(n) = slot.strip_prefix("bus") {
+                        format!("busa{n}")
+                    } else {
+                        slot.to_owned()
+                    };
+                    doc.labels.insert(key, text);
+                }
             }
             "eq" | "stripeq" => {
                 let Some(idx) = cur_strip.or(index) else {
@@ -1284,14 +1437,25 @@ fn parse_xml_document(input: &str) -> Result<ParsedVmDoc> {
     Ok(doc)
 }
 
+/// True unless an equalizer band is off or flat (peak and shelf bands at 0 dB do nothing).
+fn eq_cell_changes_sound(attrs: &HashMap<String, String>) -> bool {
+    let flat_type = matches!(parse_usize_attr(attrs, "eqtype"), None | Some(0 | 5 | 6));
+    let flat = parse_f32_attr(attrs, &["dblevel"]).is_none_or(|db| db.abs() < 0.05);
+    parse_bool_attr(attrs, "eqon") != Some(false) && !(flat_type && flat)
+}
+
+/// Attribute key under which [`walk_xml_tags`] passes the text directly inside an element.
+const XML_TEXT: &str = "#text";
+
 /// One start or end tag (lowercased name); self-closing tags yield `Open` then `Close`.
 pub(crate) enum XmlTag {
     Open(String, HashMap<String, String>),
     Close(String),
 }
 
-/// Strict minimal XML tag walker: skips comments, PIs, CDATA and declarations, decodes attribute
-/// entities, and rejects malformed or unbalanced markup.
+/// Minimal XML tag walker: skips comments, PIs, CDATA and declarations, decodes entities, and
+/// rejects malformed or cut-off markup. Forgives a tag that was opened twice and closed once, and
+/// an attribute with a missing quote, because Voicemeeter writes both.
 pub(crate) fn walk_xml_tags(input: &str, mut on_tag: impl FnMut(XmlTag)) -> Result<()> {
     let bytes = input.as_bytes();
     let mut i = 0usize;
@@ -1357,18 +1521,16 @@ pub(crate) fn walk_xml_tags(input: &str, mut on_tag: impl FnMut(XmlTag)) -> Resu
                 ));
             }
             i += 1;
-            let expected = stack.pop().ok_or_else(|| {
-                AudTatoError::validation(
-                    "xml",
-                    format!("malformed XML: unexpected closing tag </{close_name}>"),
-                )
-            })?;
-            if !expected.eq_ignore_ascii_case(&close_name) {
-                return Err(AudTatoError::validation(
-                    "xml",
-                    format!("malformed XML: expected </{expected}>, found </{close_name}>"),
-                ));
-            }
+            let opened = stack
+                .iter()
+                .rposition(|open| open.eq_ignore_ascii_case(&close_name))
+                .ok_or_else(|| {
+                    AudTatoError::validation(
+                        "xml",
+                        format!("malformed XML: unexpected closing tag </{close_name}>"),
+                    )
+                })?;
+            stack.truncate(opened);
             on_tag(XmlTag::Close(close_name.to_ascii_lowercase()));
             continue;
         }
@@ -1376,12 +1538,34 @@ pub(crate) fn walk_xml_tags(input: &str, mut on_tag: impl FnMut(XmlTag)) -> Resu
         // Opening or self-closing tag.
         saw_any_tag = true;
         i += 1; // consume '<'
-        let (tag, self_closing) = parse_open_tag(input, &mut i)?;
+        let (mut tag, self_closing) = parse_open_tag(input, &mut i)?;
         let tag_lower = tag.name.to_ascii_lowercase();
         if self_closing {
             on_tag(XmlTag::Open(tag_lower.clone(), tag.attrs));
             on_tag(XmlTag::Close(tag_lower));
+        } else if ["labelstrip", "labelbus", "labelvirtual"]
+            .iter()
+            .any(|label| tag_lower.starts_with(label))
+        {
+            // Voicemeeter writes names as typed, so "Capture <TV>" or "Chat <3" is not markup.
+            let end = format!("</{}>", tag.name);
+            let Some((text, _)) = input[i..].split_once(end.as_str()) else {
+                return Err(AudTatoError::validation(
+                    "xml",
+                    format!("malformed XML: unclosed tag <{}>", tag.name),
+                ));
+            };
+            i += text.len() + end.len();
+            tag.attrs
+                .insert(XML_TEXT.to_owned(), decode_xml_entities(text.trim()));
+            on_tag(XmlTag::Open(tag_lower.clone(), tag.attrs));
+            on_tag(XmlTag::Close(tag_lower));
         } else {
+            let text = input[i..].split('<').next().unwrap_or_default().trim();
+            if !text.is_empty() {
+                tag.attrs
+                    .insert(XML_TEXT.to_owned(), decode_xml_entities(text));
+            }
             on_tag(XmlTag::Open(tag_lower, tag.attrs));
             stack.push(tag.name);
         }
@@ -1390,7 +1574,7 @@ pub(crate) fn walk_xml_tags(input: &str, mut on_tag: impl FnMut(XmlTag)) -> Resu
     if !saw_any_tag {
         return Err(AudTatoError::validation(
             "xml",
-            "malformed XML: no elements found",
+            "this isn't a Voicemeeter settings file",
         ));
     }
     if let Some(unclosed) = stack.last() {
@@ -1434,10 +1618,14 @@ fn parse_open_tag(input: &str, i: &mut usize) -> Result<(RawTag, bool)> {
         let attr_name = read_name(input, i)?;
         skip_ws(bytes, i);
         if bytes.get(*i) != Some(&b'=') {
-            return Err(AudTatoError::validation(
-                "xml",
-                format!("malformed XML: expected '=' after attribute `{attr_name}`"),
-            ));
+            // `srasio='0 msA1='0'` from old Voicemeeter versions leaves a stray `0'` behind.
+            while bytes
+                .get(*i)
+                .is_some_and(|b| !b.is_ascii_whitespace() && !matches!(b, b'>' | b'/'))
+            {
+                *i += 1;
+            }
+            continue;
         }
         *i += 1;
         skip_ws(bytes, i);
@@ -1533,6 +1721,7 @@ pub(crate) fn decode_xml_entities(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::models::MixColumnId;
     use crate::domain::validation::{
         validate_channel_state, validate_custom_mix, validate_master_bus,
     };
@@ -1976,7 +2165,7 @@ mod tests {
         assert_eq!(p2.custom_mixes[0].name, "A4");
     }
 
-    fn assert_valid_snapshot(res: &VoicemeeterImportResult) {
+    fn assert_valid_snapshot(res: &SetupImport) {
         crate::domain::validation::validate_mixer_snapshot(&crate::domain::models::MixerSnapshot {
             channels: res.channels.clone(),
             master: res.master.clone(),
@@ -2062,16 +2251,22 @@ mod tests {
         assert_eq!(
             res.mic_dsp_imported,
             [
-                "RNNoise",
+                "Noise removal",
                 "EQ",
-                "Comp",
+                "Compressor",
                 "Gate",
                 "Limiter",
-                "Intellipan",
-                "XLR Mono L"
+                "Tone and pan",
+                "Left input only"
             ]
         );
-        assert_eq!(res.patch_insert_strips, ["Mic"]);
+        assert!(
+            res.not_carried
+                .iter()
+                .any(|n| n.starts_with("Effects inserted on Mic")),
+            "{:?}",
+            res.not_carried
+        );
 
         // `limit='12'` is Voicemeeter's "off"; Audibility drives the 1-knob comp + gate.
         let desk = &res.channels[1];
@@ -2138,6 +2333,143 @@ mod tests {
         );
     }
 
+    /// The way Voicemeeter really writes its file: a tag opened twice, one `<Strip>` line per
+    /// group of settings, names in label tags.
+    const REAL_BANANA: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<VBAudioVoicemeeterSettings>
+  <VoiceMeeterDeviceConfiguration>
+    <InputDev index='1' type='3' name="Mikrofon (Größe USB)"/>
+    <InputDev index='2' type='1' name="-"/>
+    <OutputDev index='1' type='3' name="Наушники (Realtek(R) Audio)"/>
+    <OutputDev index='2' type='256' name="{AAAAAAAA-0000-0000-0000-000000000000}"/>
+  </VoiceMeeterDeviceConfiguration>
+  <VoiceMeeterParameters>
+  <VoiceMeeterParameters>
+    <LabelStrip1>Müller's Mic</LabelStrip1>
+    <LabelVirtualStrip1>デスクトップ</LabelVirtualStrip1>
+    <LabelBus1>Наушники</LabelBus1>
+    <Strip index='1' mute='0' solo='0' mono='0' busa='0' busa2='0' busa3='0' busb='1' busb2='1' dblevel='-6.50' dblimit='12' />
+    <Strip index='1' ColorPanelx='0.000' ColorPanely='0.000' Panel3Dx='0.250' audibility_c='0.0' audibility_g='0.0' />
+    <Strip index='4' mute='1' solo='0' mono='0' busa='1' busa2='1' busa3='0' busb='0' busb2='0' dblevel='-12.00' dblimit='12' />
+    <Strip index='4' EQGain1='3.00' EQGain2='0.00' EQGain3='0.00' />
+    <Strip index='5' mute='0' solo='0' mono='0' busa='1' busa2='0' busa3='0' busb='0' busb2='0' dblevel='0.00' dblimit='12' />
+    <StripComp index='1' gainin='0' attack='10' release='50' knee='0.5' comprate='3.0' threshold='-20' automakeup='0' gainout='2'/>
+    <StripGate index='1' thresin='-45' damping='-60' attack='0' hold='500' release='1000'/>
+    <StripComp index='4' gainin='0' attack='10' release='50' knee='0.5' comprate='3.0' threshold='-20' automakeup='0' gainout='0'/>
+    <Bus index='1' mute='0' dblevel='-3.00' EQon='1' />
+    <Bus index='1' channel='1' cell='1' dblevel='6.00' freq='100' Q='3' />
+    <Bus index='4' mute='0' dblevel='0.00' />
+  </VoiceMeeterParameters>
+  <VBAN status='1'><VBANStreamIn index='1' status='1'/></VBAN>
+</VBAudioVoicemeeterSettings>"#;
+
+    #[test]
+    fn reads_voicemeeters_real_file_shape() {
+        let devices = [
+            dev("mic", "Mikrofon (Größe USB)", AudioDirection::Input),
+            dev("other", "Line-In (Some Other Card)", AudioDirection::Input),
+            dev("hp", "Наушники (Realtek(R) Audio)", AudioDirection::Output),
+            dev(
+                "vaio",
+                "Voicemeeter Input (VB-Audio Voicemeeter VAIO)",
+                AudioDirection::Output,
+            ),
+        ];
+        let res = parse_voicemeeter_xml(REAL_BANANA, &devices).expect("parse ok");
+        assert_valid_snapshot(&res);
+        assert_eq!(res.app, "Voicemeeter Banana");
+
+        let mic = &res.channels[0];
+        assert_eq!(mic.name, "Müller's Mic");
+        assert_eq!(mic.kind, ChannelKind::Mic);
+        assert_eq!(mic.source.device_id(), Some("mic"));
+        assert_eq!((mic.monitor_gain_db, mic.stream_gain_db), (-6.5, -6.5));
+        assert_eq!((mic.route_to_monitor, mic.route_to_stream), (false, true));
+        assert_eq!(mic.intellipan.pan_x, 0.5);
+        let comp = &mic.dsp_chain.compressor;
+        assert_eq!(
+            (
+                comp.enabled,
+                comp.ratio,
+                comp.threshold_db,
+                comp.makeup_gain_db
+            ),
+            (true, 3.0, -20.0, 2.0)
+        );
+        assert_eq!(mic.dsp_chain.noise_gate.threshold_db, -45.0);
+
+        let desktop = &res.channels[1];
+        assert_eq!(desktop.name, "デスクトップ");
+        assert_eq!(desktop.source.device_id(), Some("vaio"));
+        assert!(desktop.monitor_muted && desktop.route_to_monitor);
+        assert!(desktop.dsp_chain.eq.enabled);
+        assert!(!desktop.dsp_chain.compressor.enabled, "unused defaults");
+
+        // Bus equalizer lines come after the bus itself and must not replace its level.
+        assert_eq!(res.master.monitor.gain_db, -3.0);
+        assert_eq!(res.master.monitor.output_device_id.as_deref(), Some("hp"));
+        assert_eq!(res.master.monitor_label.as_deref(), Some("A1 Наушники"));
+        // "-" means no device; a hyphen in some other device's name is no match.
+        assert_eq!(res.unmatched_devices, ["ASIO device"]);
+        for part in ["Equalizer on A1", "VBAN", "VAIO Aux"] {
+            assert!(
+                res.not_carried.iter().any(|n| n.contains(part)),
+                "{part}: {:?}",
+                res.not_carried
+            );
+        }
+    }
+
+    #[test]
+    fn reads_names_the_way_voicemeeter_writes_them() {
+        // Taken from Voicemeeter 1.1.3.4, which doesn't escape what people type.
+        let xml = "<VBAudioVoicemeeterSettings>
+<VoiceMeeterParameters>
+	<LabelStrip1>Capture <TV></LabelStrip1>
+	<LabelStrip2>Guitar & Amp</LabelStrip2>
+	<LabelVirtualStrip1>Chat <3 > game</LabelVirtualStrip1>
+	<Strip index='1' mute='0' vaio='0' busa='1' busb='1' dblevel='-3.50' />
+	<Strip index='2' mute='0' vaio='0' busa='1' busb='1' dblevel='0.00' />
+	<Strip index='3' mute='0' vaio='0' busa='1' busb='1' dblevel='0.00' />
+	<Bus index='1' mute='0' dblevel='0.00' />
+	<Bus index='2' mute='0' dblevel='0.00' />
+	<LabelBus1></LabelBus1>
+</VoiceMeeterParameters>
+</VBAudioVoicemeeterSettings>";
+        let res = parse_voicemeeter_xml(xml, &[]).expect("parse ok");
+        assert_valid_snapshot(&res);
+        let names: Vec<&str> = res.channels.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["Capture <TV>", "Guitar & Amp", "Chat <3 > game"]);
+        assert_eq!(res.channels[0].monitor_gain_db, -3.5);
+    }
+
+    #[test]
+    fn reads_the_two_strip_edition_and_its_missing_quote() {
+        let xml = "<VBAudioVoicemeeterSettings>
+  <VoiceMeeterDeviceConfiguration>
+    <OptionDev srasio='0 msA1='0' msA2='0'/>
+    <OutputDev index='2' type='3' name=\"Speakers (Desk)\"/>
+  </VoiceMeeterDeviceConfiguration>
+  <VoiceMeeterParameters>
+    <Strip index='1' mute='0' busa='1' busb='1' dblevel='2.00' />
+    <Strip index='2' mute='0' busa='1' busb='0' dblevel='0.00' />
+    <Strip index='3' mute='0' busa='1' busb='1' dblevel='-9.00' />
+    <Bus index='1' mute='0' dblevel='0.00' />
+    <Bus index='2' mute='1' dblevel='-4.00' />
+  </VoiceMeeterParameters>
+</VBAudioVoicemeeterSettings>"
+            .replace("\\\"", "\"");
+        let res = parse_voicemeeter_xml(&xml, &[]).expect("parse ok");
+        assert_valid_snapshot(&res);
+        assert_eq!(res.app, "Voicemeeter");
+        assert_eq!(res.channels.len(), 3);
+        assert_eq!(res.channels[2].kind, ChannelKind::System);
+        assert_eq!(res.channels[2].stream_gain_db, -9.0);
+        // Bus 2 is B in this edition, not A2.
+        assert!(res.master.stream.muted);
+        assert_eq!(res.master.stream.gain_db, -4.0);
+    }
+
     fn wire_xml(a1_device: &str, mic_routes: &str) -> String {
         format!(
             "<VBAudioVoicemeeterSettings>
@@ -2174,14 +2506,9 @@ mod tests {
         );
         assert!(b1.master.bus(BananaBus::B2).output_device_id.is_none());
         assert_eq!(b1.matched_devices, 2);
-        let wired = b1.auto_wired_mic_output.as_deref().expect("b1 wired");
-        assert!(
-            wired.starts_with("B1 → CABLE Input (VB-Audio Virtual Cable)"),
-            "{wired}"
-        );
-        assert!(
-            wired.contains("CABLE Output (VB-Audio Virtual Cable)"),
-            "{wired}"
+        assert_eq!(
+            b1.auto_wired_mic_output.as_deref(),
+            Some("CABLE Output (VB-Audio Virtual Cable)")
         );
         assert_valid_snapshot(&b1);
 
@@ -2194,7 +2521,7 @@ mod tests {
             .expect("B2 custom mix created");
         assert_eq!(b2_mix.output_device_id.as_deref(), Some("out-cable"));
         assert!(b2.master.bus(BananaBus::B2).output_device_id.is_none());
-        assert!(b2.auto_wired_mic_output.unwrap().starts_with("B2 → "));
+        assert!(b2.auto_wired_mic_output.is_some());
 
         // A1 already plays into the cable: wiring B1 there too would echo into Discord.
         let echo = parse_voicemeeter_xml(
@@ -2223,6 +2550,40 @@ mod tests {
             .output_device_id
             .is_none());
         assert!(!unrouted.channels[0].bus_routes.b1);
+    }
+
+    #[test]
+    fn virtual_strips_find_their_device_among_all_of_the_drivers() {
+        // Names and order as Windows lists them with Voicemeeter Potato 3.1.3.4 installed.
+        let devices: Vec<AudioDeviceInfo> = [
+            "Voicemeeter In 3 (VB-Audio Voicemeeter VAIO)",
+            "Voicemeeter In 1 (VB-Audio Voicemeeter VAIO)",
+            "Voicemeeter AUX Input (VB-Audio Voicemeeter VAIO)",
+            "Voicemeeter Input (VB-Audio Voicemeeter VAIO)",
+            "Voicemeeter VAIO3 Input (VB-Audio Voicemeeter VAIO)",
+        ]
+        .map(|name| AudioDeviceInfo {
+            id: name.into(),
+            name: name.into(),
+            direction: AudioDirection::Output,
+            is_default: false,
+            is_elgato_virtual: false,
+            sample_rate: 48_000,
+            channels: 2,
+        })
+        .into();
+        let found = [1, 2, 3].map(|slot| {
+            let dev = match_voicemeeter_vaio_output(slot, &devices, &HashSet::new());
+            dev.map(|d| d.name.split(" (").next().unwrap_or_default())
+        });
+        assert_eq!(
+            found,
+            [
+                Some("Voicemeeter Input"),
+                Some("Voicemeeter AUX Input"),
+                Some("Voicemeeter VAIO3 Input")
+            ]
+        );
     }
 
     #[test]

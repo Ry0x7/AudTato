@@ -30,6 +30,7 @@ use crate::domain::routing_guard::{
     is_known_helper_child, is_mic_or_stream_mix_name, is_voice_chat_channel, is_voice_chat_process,
     process_stem_key, validate_source_conflicts,
 };
+use crate::domain::setup_import::{SetupImport, SetupImportSummary};
 use crate::domain::validation::{
     validate_anti_feedback, validate_audio_source, validate_bus_patch, validate_channel_config,
     validate_channel_patch, validate_color_accent, validate_custom_mix_patch, validate_dsp_chain,
@@ -37,7 +38,7 @@ use crate::domain::validation::{
     validate_mixer_snapshot, validate_name, validate_plugin_slot, validate_profile_name,
     validate_range, validate_simple_fx, validate_sound_pad, validate_spatial,
 };
-use crate::domain::voicemeeter_import::{parse_voicemeeter_xml, VoicemeeterImportSummary};
+use crate::domain::voicemeeter_import::parse_voicemeeter_xml;
 use crate::domain::vst_chain_import::{
     match_imported_plugins_to_catalog, parse_vst_chain, VstChainImportSummary,
 };
@@ -1548,73 +1549,97 @@ impl MixerService {
         Ok(next_state)
     }
 
-    /// Non-destructively imports a Voicemeeter / Banana / Potato `.xml` profile:
-    /// backs up the current live mix as `"Before Voicemeeter Import"` (once), saves the imported
-    /// mix as a new profile, activates it on the live audio engine, and broadcasts updates.
+    /// Reads and applies a Voicemeeter / Banana / Potato `.xml` file in one go.
     pub fn import_voicemeeter_xml(
         &self,
         xml: &str,
         profile_name: &str,
-    ) -> Result<VoicemeeterImportSummary> {
-        const BACKUP_PROFILE: &str = "Before Voicemeeter Import";
+    ) -> Result<SetupImportSummary> {
+        let setup = parse_voicemeeter_xml(xml, &self.audio.list_devices()?)?;
+        self.apply_setup_import(setup, profile_name, &[], None)
+    }
 
-        let devices = self.audio.list_devices()?;
-        let parsed = parse_voicemeeter_xml(xml, &devices)?;
-
-        let (engine, live_snapshot, old_isolated) = {
-            let guard = self.state.read();
-            let isolated: Vec<AudioSource> = guard
-                .channels
-                .iter()
-                .filter(|c| c.source.is_isolated())
-                .map(|c| c.source.clone())
-                .collect();
-            (guard.engine, guard.to_snapshot(), isolated)
-        };
-
-        let candidate_snapshot = MixerSnapshot {
-            channels: parsed.channels.clone(),
-            master: parsed.master.clone(),
-            engine,
-            custom_mixes: parsed.custom_mixes.clone(),
-            mix_order: parsed.mix_order.clone(),
-        };
-        validate_mixer_snapshot(&candidate_snapshot)?;
-
-        let existing_profiles = self.profiles.list_profiles()?;
-        let has_backup = existing_profiles
-            .iter()
-            .any(|p| p.name.eq_ignore_ascii_case(BACKUP_PROFILE));
-        let mut taken: Vec<String> = existing_profiles.into_iter().map(|p| p.name).collect();
-        if !has_backup {
-            self.profiles.save_profile(Profile {
-                name: BACKUP_PROFILE.to_owned(),
-                updated_at_ms: unix_timestamp_ms(),
-                snapshot: live_snapshot,
-            })?;
-            taken.push(BACKUP_PROFILE.to_owned());
+    /// Replaces the live mixer with `setup` and saves it as a new profile. The mixer as it was
+    /// always stays available as a `"Before ... Import"` profile of its own, and so does
+    /// `replaced`, the saved mixer of the layout the import moves into.
+    pub fn apply_setup_import(
+        &self,
+        mut setup: SetupImport,
+        profile_name: &str,
+        plugin_catalog: &[PluginDescriptor],
+        replaced: Option<MixerSnapshot>,
+    ) -> Result<SetupImportSummary> {
+        let mut missing_effects = Vec::new();
+        for (channel_id, specs) in &setup.effects {
+            let Some(ch) = setup.channels.iter_mut().find(|c| c.id == *channel_id) else {
+                continue;
+            };
+            let (slots, missing) = match_imported_plugins_to_catalog(specs, plugin_catalog, &[]);
+            ch.plugins = slots;
+            missing_effects.extend(missing.into_iter().map(|fx| format!("{fx} on {}", ch.name)));
         }
 
-        let base_name = sanitize_profile_base_name(profile_name);
+        let live = self.state_snapshot().to_snapshot();
+        let incoming = MixerSnapshot {
+            channels: setup.channels,
+            master: setup.master,
+            engine: live.engine,
+            custom_mixes: setup.custom_mixes,
+            mix_order: setup.mix_order,
+        };
+        validate_mixer_snapshot(&incoming)?;
+
+        let app = if setup.app.starts_with("Voicemeeter") {
+            "Voicemeeter"
+        } else {
+            setup.app
+        };
+        let mut taken: Vec<String> = self
+            .profiles
+            .list_profiles()?
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        let backup_name = unique_channel_name(
+            &format!("Before {app} Import"),
+            taken.iter().map(String::as_str),
+        );
+        self.profiles.save_profile(Profile {
+            name: backup_name.clone(),
+            updated_at_ms: unix_timestamp_ms(),
+            snapshot: live,
+        })?;
+        taken.push(backup_name.clone());
+        let replaced_backup = match replaced {
+            Some(snapshot) => {
+                let layout = if snapshot.master.voicemeeter_mode {
+                    "console"
+                } else {
+                    "grid"
+                };
+                let name = unique_channel_name(
+                    &format!("{backup_name}, {layout}"),
+                    taken.iter().map(String::as_str),
+                );
+                self.profiles.save_profile(Profile {
+                    name: name.clone(),
+                    updated_at_ms: unix_timestamp_ms(),
+                    snapshot,
+                })?;
+                taken.push(name.clone());
+                Some(name)
+            }
+            None => None,
+        };
+
+        let base_name = match sanitize_profile_base_name(profile_name) {
+            name if name.is_empty() => format!("{app} Import"),
+            name => name,
+        };
         let deduped = unique_channel_name(&base_name, taken.iter().map(String::as_str));
         let final_name = validate_profile_name(&deduped)?;
 
-        let (mut next_state, revision) = self.mutate_state(|state| {
-            state.channels = parsed.channels;
-            state.master = parsed.master;
-            state.custom_mixes = parsed.custom_mixes;
-            state.mix_order = parsed.mix_order;
-            state.selected_spectrum_channel = None;
-            state.active_profile = Some(final_name.clone());
-            normalize_state(state);
-            Ok(state.clone())
-        })?;
-        next_state.revision = revision;
-
-        for src in &old_isolated {
-            self.release_isolated_source(src);
-        }
-
+        let next_state = self.replace_mixer_snapshot(incoming, Some(final_name.clone()))?;
         self.profiles.save_profile(Profile {
             name: final_name.clone(),
             updated_at_ms: unix_timestamp_ms(),
@@ -1622,23 +1647,15 @@ impl MixerService {
         })?;
 
         self.emit(MixerEvent::ProfileActivated {
-            revision,
+            revision: next_state.revision,
             name: final_name.clone(),
         });
-        self.emit(MixerEvent::StateUpdated {
-            revision,
-            state: Box::new(next_state),
-        });
 
-        Ok(VoicemeeterImportSummary {
+        Ok(SetupImportSummary {
             profile_name: final_name,
-            strips_imported: parsed.strips_imported,
-            buses_imported: parsed.buses_imported,
-            matched_devices: parsed.matched_devices,
-            unmatched_devices: parsed.unmatched_devices,
-            mic_dsp_imported: parsed.mic_dsp_imported,
-            auto_wired_mic_output: parsed.auto_wired_mic_output,
-            patch_insert_strips: parsed.patch_insert_strips,
+            backup_name,
+            replaced_backup,
+            missing_effects,
         })
     }
 
@@ -2793,12 +2810,7 @@ fn sanitize_profile_base_name(raw: &str) -> String {
         .chars()
         .take(MAX_NAME_LEN)
         .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() || trimmed == "." {
-        "Voicemeeter Import".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
+    cleaned.trim().trim_matches('.').to_owned()
 }
 
 fn unique_channel_name<'a>(base: &str, existing: impl Iterator<Item = &'a str>) -> String {
@@ -3934,10 +3946,7 @@ mod tests {
 
         let summary = svc.import_voicemeeter_xml(xml, "").unwrap();
         assert_eq!(summary.profile_name, "Voicemeeter Import");
-        assert_eq!(summary.strips_imported, 2);
-        assert_eq!(summary.buses_imported, 2);
-        assert_eq!(summary.matched_devices, 1);
-        assert_eq!(summary.unmatched_devices, vec!["Missing Studio Mic"]);
+        assert_eq!(summary.backup_name, "Before Voicemeeter Import");
 
         // Live state updated and active profile switched.
         let live = svc.state_snapshot();
@@ -3954,21 +3963,30 @@ mod tests {
         assert_eq!(live.master.monitor_label.as_deref(), Some("A1"));
         assert_eq!(live.master.stream_label.as_deref(), Some("B1"));
 
-        // Both ProfileActivated and StateUpdated were broadcast.
-        assert!(matches!(
-            rx.try_recv().unwrap(),
-            MixerEvent::ProfileActivated { ref name, .. } if name == "Voicemeeter Import"
-        ));
+        // Both StateUpdated and ProfileActivated were broadcast.
         assert!(matches!(
             rx.try_recv().unwrap(),
             MixerEvent::StateUpdated { .. }
         ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            MixerEvent::ProfileActivated { ref name, .. } if name == "Voicemeeter Import"
+        ));
 
-        // Second import keeps the original backup intact and deduplicates the new profile name.
+        // Second import keeps the original backup intact, saves what changed since then in a
+        // backup of its own, and deduplicates the new profile name.
+        svc.rename_channel(live.channels[0].id, "Edited after import")
+            .unwrap();
         let summary2 = svc
             .import_voicemeeter_xml(xml, "Voicemeeter Import")
             .unwrap();
         assert_eq!(summary2.profile_name, "Voicemeeter Import 2");
+        assert_eq!(summary2.backup_name, "Before Voicemeeter Import 2");
+        let edited = svc
+            .find_profile_snapshot(&summary2.backup_name)
+            .unwrap()
+            .unwrap();
+        assert_eq!(edited.channels[0].name, "Edited after import");
         let names: Vec<String> = svc
             .list_profiles()
             .unwrap()
@@ -3982,6 +4000,32 @@ mod tests {
         // Restoring the backup brings back the original pre-import studio mix.
         let restored = svc.activate_profile("Before Voicemeeter Import").unwrap();
         assert_eq!(restored.channels.len(), original_channels.len());
+    }
+
+    #[test]
+    fn applying_a_setup_also_saves_the_layout_it_replaces_and_lists_missing_effects() {
+        let (svc, _) = make_service(MixerState::default_studio());
+        let mut setup = parse_voicemeeter_xml(
+            "<VBAudioVoicemeeterSettings><VoiceMeeterParameters><Strip index='1' /></VoiceMeeterParameters></VBAudioVoicemeeterSettings>",
+            &[],
+        )
+        .unwrap();
+        setup.effects.push((
+            setup.channels[0].id,
+            vec![crate::domain::vst_chain_import::ImportedPluginSpec {
+                name: "Some EQ".into(),
+                path_hint: None,
+                enabled: true,
+            }],
+        ));
+        let console = MixerState::voicemeeter_potato_preset(&[]).to_snapshot();
+        let summary = svc
+            .apply_setup_import(setup, "", &[], Some(console.clone()))
+            .unwrap();
+        let kept = summary.replaced_backup.expect("replaced layout kept");
+        assert_eq!(kept, "Before Voicemeeter Import, console");
+        assert_eq!(svc.find_profile_snapshot(&kept).unwrap(), Some(console));
+        assert_eq!(summary.missing_effects, ["Some EQ on HW Input 1"]);
     }
 
     #[test]
@@ -4006,9 +4050,6 @@ mod tests {
 
         let summary = svc.import_voicemeeter_xml(xml, "Potato Studio").unwrap();
         assert_eq!(summary.profile_name, "Potato Studio");
-        assert_eq!(summary.strips_imported, 2);
-        assert_eq!(summary.buses_imported, 5);
-        assert_eq!(summary.matched_devices, 1);
 
         let live = svc.state_snapshot();
         assert_eq!(live.custom_mixes.len(), 3);
