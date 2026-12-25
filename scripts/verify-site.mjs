@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -103,7 +104,14 @@ for (const [found] of indexHtml.matchAll(/\d+\.\d+\.\d+/g)) {
 for (const url of ["https://github.com/sponsors/Ry0x7", "https://ko-fi.com/ry0x7"]) {
   assert.ok(indexHtml.includes(`href="${url}"`), `site/index.html must link to ${url}`);
 }
-for (const [, file] of indexHtml.matchAll(/(?:href|src)="\.\/([^"]+)"/g)) {
+// Browsers can keep an old styles.css after a deploy, so its address must change with its content.
+const stylesCss = readRepoFile("site/styles.css").replaceAll("\r\n", "\n");
+const stylesHash = createHash("sha256").update(stylesCss).digest("hex").slice(0, 8);
+assert.ok(
+  indexHtml.includes(`href="./styles.css?v=${stylesHash}"`),
+  `site/styles.css changed: set its link in site/index.html to ./styles.css?v=${stylesHash}`,
+);
+for (const [, file] of indexHtml.matchAll(/(?:href|src)="\.\/([^"?]+)[^"]*"/g)) {
   assert.ok(fs.existsSync(path.join(repoRoot, "site", file)), `site/${file} is missing`);
 }
 for (const [, id] of indexHtml.matchAll(/(?:href="#|\bfor=")([^"]+)"/g)) {
