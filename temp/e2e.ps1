@@ -114,9 +114,9 @@ function Same($file, $what) { Start-Sleep 3; $o = python tools\temp\compare.py s
 function State { Start-Sleep 3; Get-Content "$data\state.json" -Raw }
 $want = 'Voicemeeter Input','Voicemeeter AUX Input','Voicemeeter VAIO3 Input'
 function Devices($n) {
-  $ends = Get-PnpDevice -Class AudioEndpoint -Status OK | ForEach-Object { [pscustomobject]@{ id = $_.InstanceId.Split('\')[-1].ToLower(); name = $_.FriendlyName } }
+  $ends = Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render' | ForEach-Object { $q = Get-ItemProperty "$($_.PSPath)\Properties"; [pscustomobject]@{ id = "{0.0.0.00000000}.$($_.PSChildName)".ToLower(); name = $q.'{a45c254e-df1c-4efd-8020-67d146a850e0},2' } }
   $virt = (Get-Content "$data\state.json" -Raw | ConvertFrom-Json).mixer.channels | Select-Object -Last $n
-  $i = 0; foreach ($c in $virt) { $id = "$($c.source.device_id)".ToLower(); $name = ($ends | Where-Object { $id -and $_.id -eq $id } | Select-Object -First 1).name; Check "$($c.name) plays $name" ("$name".StartsWith($want[$i] + ' (')); $i++ }
+  $i = 0; foreach ($c in $virt) { $id = "$($c.source.device_id)".ToLower(); $name = ($ends | Where-Object { $id -and $_.id -eq $id } | Select-Object -First 1).name; Check "$($c.name) plays $name" ("$name".Equals($want[$i])); $i++ }
 }
 function UndoSame($what) {
   $u = (State | ConvertFrom-Json -AsHashtable).mixer; $k = (Get-Content "$data\profiles\Before Voicemeeter Import.json" -Raw | ConvertFrom-Json -AsHashtable).snapshot
@@ -132,8 +132,12 @@ if ($edition -eq 'all') {
   Fresh; Shot 'all-wizard'; Click 27 322; Esc; Click 27 322; Click 431 162; Scroll 640 600; Shot 'all-settings'
   # each row in the wizard in turn
   $files = $def.potato, $def.banana, $def.standard, "$env:USERPROFILE\Documents\Late night.xml"
-  $ys = 254, 296, 338, 380
+  $ys = 181, 231, 281, 331
   for ($n = 0; $n -lt 4; $n++) { Fresh; Click 858 $ys[$n] 3000; Shot "all-review-$n"; Click 905 (Blue) 4000; Same $files[$n] "row $($n+1) is $([IO.Path]::GetFileNameWithoutExtension($files[$n]))"; Click 440 (Blue) 3000; UndoSame "undo of row $($n+1)" }
+  # their own file, picked by hand from another place
+  New-Item 'C:\setups' -ItemType Directory | Out-Null; Copy-Item $def.potato 'C:\setups\my old mixer.xml'
+  Fresh; Click 27 322; Esc; Click 27 322; Click 431 162; Scroll 640 600; Click 1095 328 4000; [Windows.Forms.SendKeys]::SendWait('C:\setups\my old mixer.xml{ENTER}'); Start-Sleep 4; Shot 'all-picked'; Click 905 (Blue) 4000; Same 'C:\setups\my old mixer.xml' 'a file picked by hand from C:\setups'
+  "PROFILES $((Get-ChildItem "$data\profiles").Name -join ', ')"
   "FAILED CHECKS: $script:bad"; exit $script:bad
 }
 Get-ChildItem $env:APPDATA, "$env:USERPROFILE\Documents" -Recurse -Filter '*oicemeeter*.xml' -ErrorAction SilentlyContinue | ForEach-Object { "already there: $($_.FullName)" }
@@ -150,5 +154,5 @@ Click 858 254 3000; Click 905 (Blue) 4000; Click 905 (Blue) 2000
 VmStart $edition; F 'Strip[0].Gain' -33; Start-Sleep 2; Fresh; Click 858 254 3000; Shot "$edition-8-open"
 VmStop; Shot "$edition-9-closed"
 Check 'the newer change reached the file on closing' ((Get-Content $def[$edition] -Raw) -match "dblevel='-33.00'")
-Click 860 238 3000; Shot "$edition-10-reread"; Click 905 (Blue) 4000; Same $def[$edition] 'read again brings the newer change'
+Click 888 207 4000; Shot "$edition-10-reread"; Click 905 (Blue) 4000; Same $def[$edition] 'read again brings the newer change'
 "FAILED CHECKS: $script:bad"; exit $script:bad
