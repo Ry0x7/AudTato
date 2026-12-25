@@ -1537,6 +1537,23 @@ pub(crate) fn walk_xml_tags(input: &str, mut on_tag: impl FnMut(XmlTag)) -> Resu
         if self_closing {
             on_tag(XmlTag::Open(tag_lower.clone(), tag.attrs));
             on_tag(XmlTag::Close(tag_lower));
+        } else if ["labelstrip", "labelbus", "labelvirtual"]
+            .iter()
+            .any(|label| tag_lower.starts_with(label))
+        {
+            // Voicemeeter writes names as typed, so "Capture <TV>" or "Chat <3" is not markup.
+            let end = format!("</{}>", tag.name);
+            let Some((text, _)) = input[i..].split_once(end.as_str()) else {
+                return Err(AudTatoError::validation(
+                    "xml",
+                    format!("malformed XML: unclosed tag <{}>", tag.name),
+                ));
+            };
+            i += text.len() + end.len();
+            tag.attrs
+                .insert(XML_TEXT.to_owned(), decode_xml_entities(text.trim()));
+            on_tag(XmlTag::Open(tag_lower.clone(), tag.attrs));
+            on_tag(XmlTag::Close(tag_lower));
         } else {
             let text = input[i..].split('<').next().unwrap_or_default().trim();
             if !text.is_empty() {
@@ -2395,6 +2412,29 @@ mod tests {
                 res.not_carried
             );
         }
+    }
+
+    #[test]
+    fn reads_names_the_way_voicemeeter_writes_them() {
+        // Taken from Voicemeeter 1.1.3.4, which doesn't escape what people type.
+        let xml = "<VBAudioVoicemeeterSettings>
+<VoiceMeeterParameters>
+	<LabelStrip1>Capture <TV></LabelStrip1>
+	<LabelStrip2>Guitar & Amp</LabelStrip2>
+	<LabelVirtualStrip1>Chat <3 > game</LabelVirtualStrip1>
+	<Strip index='1' mute='0' vaio='0' busa='1' busb='1' dblevel='-3.50' />
+	<Strip index='2' mute='0' vaio='0' busa='1' busb='1' dblevel='0.00' />
+	<Strip index='3' mute='0' vaio='0' busa='1' busb='1' dblevel='0.00' />
+	<Bus index='1' mute='0' dblevel='0.00' />
+	<Bus index='2' mute='0' dblevel='0.00' />
+	<LabelBus1></LabelBus1>
+</VoiceMeeterParameters>
+</VBAudioVoicemeeterSettings>";
+        let res = parse_voicemeeter_xml(xml, &[]).expect("parse ok");
+        assert_valid_snapshot(&res);
+        let names: Vec<&str> = res.channels.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["Capture <TV>", "Guitar & Amp", "Chat <3 > game"]);
+        assert_eq!(res.channels[0].monitor_gain_db, -3.5);
     }
 
     #[test]

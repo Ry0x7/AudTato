@@ -16,7 +16,9 @@ use crate::domain::models::{AudioDeviceInfo, AudioSource, MixColumnId, MixerSnap
 use crate::domain::setup_import::{SetupImport, SetupImportSummary};
 use crate::plugins::scan_plugins;
 use crate::system::settings::{MixerLayout, UserSettings};
-use crate::system::setup_files::{read_setup_file, setup_file_label, setup_profile_name};
+use crate::system::setup_files::{
+    read_setup_file, setup_file_label, setup_profile_name, voicemeeter_is_running,
+};
 use crate::system::state_store::{
     default_state_path, flush_mixer_state, load_workspace_snapshot, save_workspace_snapshot,
     workspace_state_path, MixerWorkspace,
@@ -47,6 +49,8 @@ enum Step {
     Review {
         setup: Box<SetupImport>,
         profile_name: String,
+        /// The file, when Voicemeeter is open and may hold newer changes than it.
+        outdated: Option<PathBuf>,
     },
     Done(Box<Done>),
 }
@@ -148,17 +152,23 @@ impl MixerView {
                 .spawn(async move {
                     let devices = service.list_devices().unwrap_or(known);
                     let setup = read_setup_file(&path, &devices);
-                    (setup, setup_profile_name(&path), devices)
+                    let profile_name = setup_profile_name(&path);
+                    // A file they saved themselves is what they want, open or not.
+                    let outdated = profile_name.is_empty()
+                        && matches!(&setup, Ok(s) if s.master.voicemeeter_mode)
+                        && voicemeeter_is_running();
+                    (setup, profile_name, outdated.then_some(path), devices)
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                let (setup, profile_name, devices) = result;
+                let (setup, profile_name, outdated, devices) = result;
                 view.devices = devices;
                 view.set_move_in_step(
                     match setup {
                         Ok(setup) => Step::Review {
                             setup: Box::new(setup),
                             profile_name,
+                            outdated,
                         },
                         Err(why) => Step::Failed(why),
                     },
@@ -208,10 +218,12 @@ impl MixerView {
     /// Applies the reviewed setup. The mixer as it was goes into a profile first.
     fn bring_setup_over(&mut self, cx: &mut Context<Self>) {
         let Some(MoveIn {
-            step: Step::Review {
-                setup,
-                profile_name,
-            },
+            step:
+                Step::Review {
+                    setup,
+                    profile_name,
+                    ..
+                },
             ..
         }) = self.move_in.take()
         else {
@@ -411,70 +423,88 @@ impl MixerView {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        let mut seen: Vec<String> = Vec::new();
-        let mut rows = div().flex_none().flex().flex_col().gap(px(6.0));
-        for (idx, path) in self.detected_setups.iter().enumerate() {
-            let label = setup_file_label(path);
-            // Voicemeeter keeps its live settings twice; one row is enough outside Settings.
-            if !with_paths && seen.contains(&label) {
-                continue;
-            }
-            seen.push(label.clone());
-            let path = path.clone();
-            let place = with_paths.then(|| path.display().to_string());
-            rows = rows.child(
-                div()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(RADIUS_CONTROL))
-                    .bg(if with_paths {
-                        p.bg_inset
-                    } else {
-                        alpha(p.accent, 0.10)
-                    })
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(icon(SLIDERS, 15.0, p.accent))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.0))
-                            .child(
+        let row = |title: String, detail: Option<String>, action: gpui::Stateful<Div>| {
+            div()
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(RADIUS_CONTROL))
+                .bg(if with_paths {
+                    p.bg_inset
+                } else {
+                    alpha(p.accent, 0.10)
+                })
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(icon(SLIDERS, 15.0, p.accent))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(TEXT_CONTROL))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .child(title),
+                        )
+                        .when_some(detail, |d, detail| {
+                            d.child(
                                 div()
                                     .truncate()
-                                    .text_size(px(TEXT_CONTROL))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_primary)
-                                    .child(format!("Your {label} setup is on this PC")),
+                                    .text_size(px(TEXT_CAPTION))
+                                    .text_color(p.text_muted)
+                                    .child(detail),
                             )
-                            .when_some(place, |d, place| {
-                                d.child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(TEXT_CAPTION))
-                                        .text_color(p.text_muted)
-                                        .child(place),
-                                )
-                            }),
-                    )
-                    .child(
-                        button(
-                            ElementId::Name(format!("found-setup-{with_paths}-{idx}").into()),
-                            None,
-                            "See what comes over",
-                            p,
-                        )
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.review_setup_file(path.clone(), cx);
-                        })),
-                    ),
-            );
+                        }),
+                )
+                .child(action)
+        };
+        let mut rows: Vec<Div> = Vec::new();
+        for (idx, path) in self.detected_setups.iter().enumerate() {
+            let path = path.clone();
+            rows.push(row(
+                if setup_profile_name(&path).is_empty() {
+                    format!("Your {} setup is on this PC", setup_file_label(&path))
+                } else {
+                    format!("{} is a Voicemeeter setup", setup_file_label(&path))
+                },
+                with_paths.then(|| path.display().to_string()),
+                button(
+                    ElementId::Name(format!("found-setup-{with_paths}-{idx}").into()),
+                    None,
+                    "See what comes over",
+                    p,
+                )
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.review_setup_file(path.clone(), cx);
+                })),
+            ));
         }
-        (!seen.is_empty()).then_some(rows)
+        if self.voicemeeter_unsaved {
+            rows.push(row(
+                "Voicemeeter is on this PC, but hasn't saved a setup yet".into(),
+                Some("It saves when it closes. Quit it from its Menu, then look again.".into()),
+                button("found-setup-again", None, "Look again", p).on_click(cx.listener(
+                    |view, _, _, cx| {
+                        view.refresh_detected_migration_files();
+                        cx.notify();
+                    },
+                )),
+            ));
+        }
+        (!rows.is_empty()).then(|| {
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .children(rows)
+        })
     }
 
     pub(crate) fn render_move_in(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -505,12 +535,20 @@ impl MixerView {
                             .child(other_file_button(&p, cx)),
                     ),
                 ),
-                Step::Review { setup, .. } => {
+                Step::Review {
+                    setup, outdated, ..
+                } => {
                     (
                         DOWNLOAD,
                         format!("Your {} setup", setup.app),
                         "Nothing changes until you press Bring it over.".into(),
-                        self.review_body(setup, &p).into_any_element(),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(14.0))
+                            .children(outdated.clone().map(|path| outdated_note(path, &p, cx)))
+                            .child(self.review_body(setup, &p))
+                            .into_any_element(),
                         Some(
                             footer_row(&p)
                                 .child(
@@ -841,6 +879,33 @@ fn other_file_button(p: &Palette, cx: &mut Context<MixerView>) -> gpui::Stateful
     button("move-in-other", Some(FOLDER), "Choose another file…", p)
         .h(px(30.0))
         .on_click(cx.listener(|view, _, _, cx| view.pick_setup_file(cx)))
+}
+
+/// Voicemeeter writes its settings only when it closes.
+fn outdated_note(path: PathBuf, p: &Palette, cx: &mut Context<MixerView>) -> Div {
+    section(
+        ALERT_TRIANGLE,
+        p.warn,
+        "Voicemeeter is open, so this can be an older setup".into(),
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(
+                small(
+                    "It saves only when it closes. To bring your latest changes, quit it from its Menu and read the setup again.",
+                    p,
+                )
+                .flex_1()
+                .min_w(px(0.0)),
+            )
+            .child(
+                button("move-in-reread", None, "Read it again", p).on_click(
+                    cx.listener(move |view, _, _, cx| view.review_setup_file(path.clone(), cx)),
+                ),
+            ),
+        p,
+    )
 }
 
 fn small(text: impl Into<SharedString>, p: &Palette) -> Div {

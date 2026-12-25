@@ -3,9 +3,11 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::audio::app_discovery::{process_stem, snapshot_processes};
 use crate::domain::models::AudioDeviceInfo;
 use crate::domain::setup_import::SetupImport;
 use crate::domain::voicemeeter_import::{parse_voicemeeter_xml, MAX_VOICEMEETER_XML_BYTES};
@@ -51,9 +53,29 @@ fn documents_dirs() -> Vec<PathBuf> {
 }
 
 /// Voicemeeter `.xml` files in Documents, `Documents\Voicemeeter` and `%APPDATA%`: the settings
-/// Voicemeeter itself loads first, then newest first, capped at 5 files.
+/// Voicemeeter itself loads first (one per edition), then newest first, capped at 5 files.
 pub fn detect_voicemeeter_xml_paths() -> Vec<PathBuf> {
     detect_voicemeeter_xml_paths_in(&documents_dirs(), env_dir("APPDATA").as_deref())
+}
+
+/// Voicemeeter only writes its settings when it closes, so an edition that has been set up but
+/// never closed is on the PC with nothing to read yet.
+fn voicemeeter_is_installed() -> bool {
+    ["ProgramFiles(x86)", "ProgramFiles"]
+        .iter()
+        .filter_map(|key| env_dir(key))
+        .any(|dir| dir.join(r"VB\Voicemeeter\voicemeeter.exe").is_file())
+}
+
+/// True while Voicemeeter, Banana or Potato is open (its MacroButtons helper doesn't count).
+pub fn voicemeeter_is_running() -> bool {
+    snapshot_processes().iter().any(|p| {
+        let stem = process_stem(&p.exe_name);
+        stem.strip_prefix("voicemeeter").is_some_and(|edition| {
+            let edition = edition.trim_end_matches("x64").trim_end_matches('_');
+            ["", "pro", "8"].contains(&edition)
+        })
+    })
 }
 
 /// Wave Link 3's settings (a Microsoft Store app, so its folder name carries a publisher id).
@@ -82,6 +104,14 @@ pub fn detect_setup_files() -> Vec<PathBuf> {
         .into_iter()
         .chain(detect_voicemeeter_xml_paths())
         .collect()
+}
+
+/// Voicemeeter is on this PC, but none of `found` is its setup.
+pub fn voicemeeter_has_no_setup(found: &[PathBuf]) -> bool {
+    voicemeeter_is_installed()
+        && !found
+            .iter()
+            .any(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")))
 }
 
 /// Name of a setup file as people know it.
@@ -150,6 +180,17 @@ pub fn read_setup_file(path: &Path, devices: &[AudioDeviceInfo]) -> Result<Setup
     })
 }
 
+/// These folders also hold macro button maps, scenes and other apps' `.xml` files.
+fn is_voicemeeter_xml(path: &Path) -> bool {
+    let mut head = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(1024).read_to_end(&mut head))
+        .is_ok()
+        && String::from_utf8_lossy(&head)
+            .to_ascii_lowercase()
+            .contains("<vbaudiovoicemeetersettings")
+}
+
 pub(crate) fn detect_voicemeeter_xml_paths_in(
     documents: &[PathBuf],
     appdata: Option<&Path>,
@@ -157,7 +198,7 @@ pub(crate) fn detect_voicemeeter_xml_paths_in(
     let mut found: Vec<(PathBuf, bool, SystemTime, String)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    let mut scan_dir = |dir: &Path, require_vm_prefix: bool| {
+    let mut scan_dir = |dir: &Path| {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
@@ -176,7 +217,7 @@ pub(crate) fn detect_voicemeeter_xml_paths_in(
             if !lower.ends_with(".xml") {
                 continue;
             }
-            if require_vm_prefix && !lower.starts_with("voicemeeter") {
+            if !is_voicemeeter_xml(&path) {
                 continue;
             }
             let dedup_key = path.to_string_lossy().to_ascii_lowercase();
@@ -190,11 +231,11 @@ pub(crate) fn detect_voicemeeter_xml_paths_in(
     };
 
     for docs in documents {
-        scan_dir(&docs.join("Voicemeeter"), false);
-        scan_dir(docs, true);
+        scan_dir(&docs.join("Voicemeeter"));
+        scan_dir(docs);
     }
     if let Some(roaming) = appdata {
-        scan_dir(roaming, true);
+        scan_dir(roaming);
     }
 
     found.sort_by(|a, b| {
@@ -202,8 +243,13 @@ pub(crate) fn detect_voicemeeter_xml_paths_in(
             .then_with(|| b.2.cmp(&a.2))
             .then_with(|| a.3.cmp(&b.3))
     });
+    // Each edition keeps its settings twice; the newer copy is enough.
+    let mut editions = HashSet::new();
     found
         .into_iter()
+        .filter(|(path, is_preferred, _, _)| {
+            !is_preferred || editions.insert(setup_file_label(path))
+        })
         .take(MAX_DETECTED_XMLS)
         .map(|(path, _, _, _)| path)
         .collect()
@@ -277,6 +323,47 @@ mod tests {
         assert_eq!(detected_both.len(), MAX_DETECTED_XMLS);
         assert!(detected_both[..2].contains(&potato));
         assert!(detected_both[..2].contains(&banana));
+    }
+
+    #[test]
+    fn lists_every_edition_once_with_its_newest_copy_and_skips_other_voicemeeter_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let docs = tmp.path().join("Documents");
+        let vm_dir = docs.join("Voicemeeter");
+        let appdata = tmp.path().join("appdata");
+        fs::create_dir_all(&vm_dir).unwrap();
+        fs::create_dir_all(&appdata).unwrap();
+        fs::write(vm_dir.join("MacroButtonConfig.xml"), "<MacroButtonMap/>").unwrap();
+        let old = SystemTime::now() - std::time::Duration::from_secs(3600);
+        for (default, last) in [
+            ("VoiceMeeterDefault", "VoicemeeterStandard_LastSettings"),
+            ("VoiceMeeterBananaDefault", "VoicemeeterBanana_LastSettings"),
+            ("VoiceMeeterPotatoDefault", "VoicemeeterPotato_LastSettings"),
+        ] {
+            let stale = appdata.join(format!("{default}.xml"));
+            fs::write(&stale, "<VBAudioVoicemeeterSettings/>").unwrap();
+            let stale = fs::File::options().write(true).open(stale).unwrap();
+            stale.set_modified(old).unwrap();
+            let newer = vm_dir.join(format!("{last}.xml"));
+            fs::write(newer, "<VBAudioVoicemeeterSettings/>").unwrap();
+        }
+        let own = docs.join("Late night.xml");
+        fs::write(&own, "<VBAudioVoicemeeterSettings/>").unwrap();
+
+        let found = detect_voicemeeter_xml_paths_in(std::slice::from_ref(&docs), Some(&appdata));
+        let mut labels: Vec<String> = found.iter().map(|p| setup_file_label(p)).collect();
+        labels.sort();
+        assert_eq!(
+            labels,
+            [
+                "Late night.xml",
+                "Voicemeeter",
+                "Voicemeeter Banana",
+                "Voicemeeter Potato"
+            ]
+        );
+        assert!(found[..3].iter().all(|p| p.starts_with(&vm_dir)));
+        assert_eq!(found[3], own);
     }
 
     #[test]

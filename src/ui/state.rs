@@ -52,7 +52,7 @@ use crate::system::settings::{
     SupportPromptAction, ThemeId, UserSettings, GITHUB_SPONSORS_URL, HOTKEY_MOD_ALT,
     HOTKEY_MOD_CTRL, HOTKEY_MOD_SHIFT, HOTKEY_MOD_WIN, KOFI_URL,
 };
-use crate::system::setup_files::detect_setup_files;
+use crate::system::setup_files::{detect_setup_files, voicemeeter_has_no_setup};
 use crate::system::startup::{cleanup_legacy_startup_entries, set_startup_enabled};
 use crate::system::state_store::{
     default_state_path, flush_mixer_state, load_workspace_snapshot, save_workspace_snapshot,
@@ -368,6 +368,8 @@ pub struct MixerView {
     pub(crate) vst_path_draft: String,
     /// Setups other mixers left on this PC, Wave Link 3 first.
     pub(crate) detected_setups: Vec<PathBuf>,
+    /// Voicemeeter is installed but hasn't written a setup yet.
+    pub(crate) voicemeeter_unsaved: bool,
     pub(crate) diagnostic_report: Option<String>,
     /// Mirrors `MeterSnapshot::system_paused`.
     pub(crate) system_paused: bool,
@@ -620,6 +622,7 @@ impl MixerView {
         let draft_safe_buffer_mode = settings.safe_buffer_mode;
         let mini_mode = settings.mini_mode;
         let detected_setups = detect_setup_files();
+        let voicemeeter_unsaved = voicemeeter_has_no_setup(&detected_setups);
         let detected_vst_chains = detect_vst_chain_paths();
         let detected_legacy_installs = detect_legacy_installations();
 
@@ -719,6 +722,7 @@ impl MixerView {
             draft_safe_buffer_mode,
             vst_path_draft: String::new(),
             detected_setups,
+            voicemeeter_unsaved,
             diagnostic_report: None,
             system_paused: false,
             detected_vst_chains,
@@ -1482,6 +1486,7 @@ impl MixerView {
 
     pub(crate) fn refresh_detected_migration_files(&mut self) {
         self.detected_setups = detect_setup_files();
+        self.voicemeeter_unsaved = voicemeeter_has_no_setup(&self.detected_setups);
         self.detected_vst_chains = detect_vst_chain_paths();
     }
 
@@ -1492,8 +1497,7 @@ impl MixerView {
     }
 
     pub(crate) fn refresh_devices(&mut self, cx: &mut Context<Self>) {
-        self.detected_setups = detect_setup_files();
-        self.detected_vst_chains = detect_vst_chain_paths();
+        self.refresh_detected_migration_files();
         self.detected_legacy_installs = detect_legacy_installations();
         match self.service.list_devices() {
             Ok(devices) => {
