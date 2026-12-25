@@ -24,8 +24,8 @@ use crate::ui::components::controls::{
     ViewAction,
 };
 use crate::ui::design::icons::{
-    icon, BROADCAST, CHECK, COFFEE, EYE, EYE_OFF, HEADPHONES, HEART, LINK, MICROPHONE, PENCIL,
-    PLUS, REFRESH, ROUTING, SEARCH, SLIDERS, SPARKLES, SPEAKER, STOP_SQUARE, TRASH, UNLINK, VOLUME,
+    icon, BROADCAST, CHECK, COFFEE, EQ_BANDS, EYE, EYE_OFF, HEADPHONES, HEART, LINK, MICROPHONE,
+    PENCIL, PLUS, REFRESH, ROUTING, SEARCH, SLIDERS, SPEAKER, STOP_SQUARE, TRASH, UNLINK, VOLUME,
     VOLUME_MUTED, WAVE, WIN_CLOSE,
 };
 use crate::ui::design::theme::{alpha, modal_shadows, opaque, specular_top_rim, Palette};
@@ -636,7 +636,7 @@ impl MixerView {
             .child(
                 menu_item(
                     "pop-wizard",
-                    Some(SPARKLES),
+                    Some(WAVE),
                     "Run Setup Wizard",
                     false,
                     p.text_primary,
@@ -1131,7 +1131,7 @@ impl MixerView {
             .child(
                 menu_item(
                     "pop-ch-fx-page",
-                    Some(SPARKLES),
+                    Some(EQ_BANDS),
                     "Effects & Plugins",
                     false,
                     p.text_primary,
@@ -1412,7 +1412,7 @@ impl MixerView {
                     col = col.child(
                         menu_item(
                             "pop-src-sys-isolate",
-                            Some(SPARKLES),
+                            Some(ROUTING),
                             format!("Isolate System → {}", sink.name),
                             false,
                             p.accent,
