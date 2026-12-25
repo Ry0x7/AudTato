@@ -309,7 +309,8 @@ impl MixerView {
                     .justify_end()
                     .child(drag_spacer())
                     .child(actions)
-                    .child(window_controls),
+                    // In the web demo the browser is the window.
+                    .children((!cfg!(target_family = "wasm")).then_some(window_controls)),
             )
     }
 }

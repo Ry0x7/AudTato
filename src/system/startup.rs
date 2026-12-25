@@ -133,6 +133,11 @@ pub fn is_startup_enabled() -> bool {
 
 #[cfg(not(windows))]
 pub fn set_startup_enabled(_enabled: bool, _start_minimized: bool) -> Result<()> {
+    #[cfg(target_family = "wasm")]
+    return Err(crate::error::AudTatoError::Internal(
+        "launch at sign-in is only supported on Windows".into(),
+    ));
+    #[cfg(not(target_family = "wasm"))]
     Ok(())
 }
 

@@ -16,7 +16,7 @@ use crate::domain::models::{ChannelId, MixColumnId, MixId, OutputBus};
 use crate::ui::design::icons::{icon, CHECK, GRIP_VERTICAL};
 use crate::ui::design::theme::{alpha, ink_on, Palette};
 use crate::ui::design::tokens::{CONTROL_SM_PX, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL, SPACE_3};
-use crate::ui::design::typography::{TEXT_CAPTION, TEXT_CONTROL};
+use crate::ui::design::typography::{TEXT_CAPTION, TEXT_CONTROL, UI_FONT_FAMILY};
 use crate::ui::state::MixerView;
 
 /// Drag payload for reordering mixer channels via native GPUI drag-and-drop.
@@ -63,6 +63,10 @@ impl Render for DragBadge {
             .border_1()
             .border_color(self.border)
             .shadow_md()
+            // Outside the main view it gets the system font, which a browser does not have.
+            .when(cfg!(target_family = "wasm"), |badge| {
+                badge.font_family(UI_FONT_FAMILY)
+            })
             .text_size(px(TEXT_CONTROL))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(self.text)

@@ -53,6 +53,9 @@ img { display: block; max-width: 100%; height: auto; }
 }
 .button:active { transform: scale(0.97); }
 
+.start { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; }
+.try { padding: 8px 0; color: var(--tile); font-size: 1.25rem; font-weight: 600; }
+
 /* Header and hero: light above the cut, dark below it */
 .cut {
   --horizon: calc(88px + 40px + var(--up));

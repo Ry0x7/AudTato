@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>AudTato in your browser</title>
+    <meta name="robots" content="noindex">
+    <link rel="icon" href="../favicon.svg" type="image/svg+xml">
+    <style>
+      @font-face { font-family: Gabarito; src: url("../assets/gabarito.woff2") format("woff2"); font-weight: 400 900; }
+      html, body { height: 100%; margin: 0; }
+      body { display: flex; flex-direction: column; background: #101319; color: #f2f5fa; font: 500 1rem/1.3 Gabarito, system-ui, sans-serif; }
+      header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; padding: 10px 16px; background: #f2f5fa; color: #101319; }
+      header p { flex: 1 1 16em; margin: 0; }
+      a { color: inherit; }
+      button { padding: 8px 14px; border: 0; border-radius: 10px; background: #0a84ff; color: #06101d; font: inherit; font-weight: 600; cursor: pointer; }
+      button:disabled { background: #cdd5e2; cursor: default; }
+      :focus-visible { outline: 3px solid #0a84ff; outline-offset: 3px; }
+      #status { margin: auto; padding: 24px; max-width: 30em; font-size: 1.25rem; text-align: center; }
+      canvas { flex: 1; min-height: 0; margin-inline: auto; }
+      /* The app asks for its own window size after Mini Mode; here it gets all there is. */
+      canvas[style*="width: 1280px"] { width: 100% !important; }
+      @media (max-width: 640px) { header p { flex-basis: 100%; order: 1; font-size: 0.9375rem; } button { margin-left: auto; } }
+    </style>
+  </head>
+  <body>
+    <header>
+      <a href="../">Back to the site</a>
+      <p>This is the real app with made-up sounds. Recording, plugins, global shortcuts and your own devices need the Windows app.</p>
+      <button id="sound" type="button" aria-pressed="false" disabled>Turn sound on</button>
+    </header>
+    <p id="status" role="status">Opening AudTato…</p>
+    <script type="module">
+      // pages.yml builds both files and swaps BUILD for the commit, so a browser never mixes two versions.
+      import init, { Demo } from "./app/audtato_web.js?v=BUILD";
+
+      const status = document.getElementById("status");
+      const note = document.querySelector("header p");
+      const button = document.getElementById("sound");
+      try {
+        // A crash inside the app stops it for good, so say so.
+        addEventListener("error", () => { note.textContent = "The demo stopped working. Reload the page to start again."; });
+        await init({ module_or_path: "./app/audtato_web_bg.wasm?v=BUILD" });
+        const demo = new Demo(innerWidth < 900);
+        status.remove();
+
+        // The app's mixer runs in blocks. With sound on, the speakers ask for each one.
+        // Otherwise a timer does, to move the meters.
+        const FRAMES = 512;
+        let context, on = false, next = 0;
+        const startSound = async () => {
+          // The app's own rate: the browser matches it to the sound card without seams between blocks.
+          const opened = context = new AudioContext({ sampleRate: demo.sample_rate });
+          await opened.audioWorklet.addModule("./speakers.js?v=BUILD");
+          const speakers = new AudioWorkletNode(opened, "speakers", { numberOfInputs: 0, outputChannelCount: [2] });
+          speakers.port.onmessage = () => {
+            const block = demo.render(FRAMES);
+            speakers.port.postMessage(block, [block.buffer]);
+          };
+          speakers.connect(opened.destination);
+        };
+        setInterval(() => {
+          // Someone changed the rate in the app's settings.
+          if (on && context.sampleRate !== demo.sample_rate) {
+            context.close();
+            startSound();
+          }
+          const now = performance.now() / 1000;
+          if (on || document.hidden || next < now - 0.2) next = now;
+          if (on || document.hidden) return;
+          while (next < now + 0.02) {
+            demo.render(FRAMES);
+            next += FRAMES / demo.sample_rate;
+          }
+        }, 20);
+
+        // The app reads a sliding finger as scrolling. Pass sideways slides on as a mouse, so faders follow.
+        let down, as;
+        const pass = (event) => event.target.dispatchEvent(new PointerEvent(event.type, {
+          bubbles: true, cancelable: true, pointerId: event.pointerId, isPrimary: true, pointerType: as,
+          clientX: event.clientX, clientY: event.clientY, button: event.button, buttons: event.buttons,
+        }));
+        const onTouch = (event) => {
+          if (!event.isTrusted || event.pointerType !== "touch" || event.target.tagName !== "CANVAS") return;
+          event.stopPropagation();
+          if (!event.isPrimary) return;
+          if (event.type === "pointerdown") {
+            [down, as] = [event, undefined];
+            return;
+          }
+          if (!as) {
+            const [x, y] = [Math.abs(event.clientX - down.clientX), Math.abs(event.clientY - down.clientY)];
+            if (event.type === "pointermove" && Math.max(x, y) < 6) return;
+            as = x > y ? "mouse" : "touch";
+            pass(down);
+          }
+          pass(event);
+        };
+        for (const type of ["pointerdown", "pointermove", "pointerup", "pointercancel"]) addEventListener(type, onTouch, true);
+
+        button.disabled = false;
+        button.onclick = async () => {
+          on = !on;
+          button.setAttribute("aria-pressed", on);
+          button.textContent = on ? "Turn sound off" : "Turn sound on";
+          if (!on) context.suspend();
+          else if (context) context.resume();
+          else await startSound();
+        };
+      } catch (error) {
+        console.error(error);
+        status.textContent = "The demo needs a newer browser or graphics turned on. Try Chrome, Edge or Firefox on a computer.";
+      }
+    </script>
+  </body>
+</html>

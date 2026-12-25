@@ -241,13 +241,13 @@ fn c_str(p: *const c_char) -> String {
 struct Module {
     entry: *const ClapEntry,
     factory: *const PluginFactory,
-    _lib: libloading::Library,
+    _lib: super::libloading::Library,
 }
 
 impl Module {
     fn open(path: &Path) -> std::result::Result<Self, String> {
         // SAFETY: loading a plugin runs its DllMain; inherent to in-process hosting.
-        let lib = unsafe { libloading::Library::new(path) }.map_err(|e| e.to_string())?;
+        let lib = unsafe { super::libloading::Library::new(path) }.map_err(|e| e.to_string())?;
         // SAFETY: `clap_entry` is an exported data symbol of type `clap_plugin_entry_t`.
         let entry = unsafe { lib.get::<*const ClapEntry>(b"clap_entry\0") }
             .map(|s| *s)

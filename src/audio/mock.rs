@@ -36,6 +36,8 @@ struct MockInner {
     tap: Option<RecorderTap>,
     /// Mock "Windows default playback" output device id.
     default_output_id: String,
+    #[cfg(target_family = "wasm")]
+    sounds: Option<fn(ChannelKind, f64) -> f32>,
 }
 
 impl MockInner {
@@ -51,6 +53,8 @@ impl MockInner {
             channels_synthesized: vec![vec![0.0; DEFAULT_BUFFER_FRAMES as usize]; MAX_CHANNELS],
             channels_synthesized_r: vec![vec![0.0; DEFAULT_BUFFER_FRAMES as usize]; MAX_CHANNELS],
             tap: None,
+            #[cfg(target_family = "wasm")]
+            sounds: None,
         }
     }
 }
@@ -167,6 +171,13 @@ impl MockAudioBackend {
         self
     }
 
+    /// Plays `sounds(kind, seconds)` on every channel in place of the test tones (web demo).
+    #[cfg(target_family = "wasm")]
+    pub fn with_sounds(self, sounds: fn(ChannelKind, f64) -> f32) -> Self {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).sounds = Some(sounds);
+        self
+    }
+
     /// Synthesizes `frames` of deterministic per-channel signal into `inner`
     /// scratch and mixes one block. Caller must hold the lock and be running.
     fn render_locked(inner: &mut MockInner, frames: usize) -> (Vec<f32>, Vec<f32>, MeterSnapshot) {
@@ -211,6 +222,14 @@ impl MockAudioBackend {
                 continue;
             }
             let kind = ch.kind;
+            #[cfg(target_family = "wasm")]
+            if let Some(sounds) = inner.sounds {
+                for (j, sample) in synth_l.iter_mut().enumerate() {
+                    *sample = sounds(kind, (inner.sample_count + j as u64) as f64 / sr);
+                }
+                synth_r.copy_from_slice(synth_l);
+                continue;
+            }
             let base = kind_freq(kind);
             let phase_step = 2.0 * std::f64::consts::PI * base / sr;
             let phase_step_r = phase_step * 1.003;
@@ -731,7 +750,15 @@ impl MockAudioBackend {
             };
             return (vec![0.0; frames], vec![0.0; frames], snapshot);
         }
-        let (l, r, snapshot) = Self::render_locked(&mut inner, frames);
+        // The engine mixes at most its own block size at a time.
+        let step = inner.engine.buffer_frames();
+        let (mut l, mut r, mut snapshot) = Self::render_locked(&mut inner, frames.min(step));
+        while l.len() < frames {
+            let next = Self::render_locked(&mut inner, (frames - l.len()).min(step));
+            l.extend(next.0);
+            r.extend(next.1);
+            snapshot = next.2;
+        }
         drop(inner);
         let _ = self.meter_tx.send(snapshot.clone());
         (l, r, snapshot)
@@ -770,6 +797,26 @@ mod tests {
         )];
         s.engine = AudioEngineConfig::default();
         s
+    }
+
+    #[test]
+    fn long_blocks_play_without_gaps() {
+        let state = one_channel_state();
+        let [long, short] = [(); 2].map(|()| {
+            let backend = MockAudioBackend::new();
+            backend
+                .start(&AudioEngineConfig::default(), &state)
+                .unwrap();
+            backend
+        });
+        let (left, right, _) = long.render_block_deterministic(1000);
+        let (mut l, mut r) = (Vec::new(), Vec::new());
+        for frames in [256, 256, 256, 232] {
+            let block = short.render_block_deterministic(frames);
+            l.extend(block.0);
+            r.extend(block.1);
+        }
+        assert_eq!((left, right), (l, r));
     }
 
     #[test]
