@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build:
-    if: "!contains(github.event.head_commit.message, '[try]')"
+    if: "!contains(github.event.head_commit.message, '[try]') && !contains(github.event.head_commit.message, '[published]')"
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -111,7 +111,7 @@ jobs:
 
   try:
     needs: build
-    if: ${{ !cancelled() && needs.build.result != 'failure' }}
+    if: ${{ !contains(github.event.head_commit.message, '[published]') && !cancelled() && needs.build.result != 'failure' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -129,3 +129,21 @@ jobs:
       - shell: pwsh
         timeout-minutes: 6
         run: ${{ contains(github.event.head_commit.message, '[report]') && 'temp/report.ps1' || 'temp/try.ps1' }}
+
+  published:
+    if: contains(github.event.head_commit.message, '[published]')
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        script: [try, report, inapp]
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        run: |
+          New-Item -ItemType Directory packages | Out-Null
+          foreach ($f in 'AudTato-Setup-0.2.9-x64.exe', 'AudTato-0.2.9-win64-portable.zip', 'audtato.exe', 'SHA256SUMS.txt') { Invoke-WebRequest "https://github.com/Ry0x7/AudTato/releases/download/v0.2.9/$f" -OutFile "packages/$f" }
+          foreach ($l in Get-Content packages/SHA256SUMS.txt) { $h, $n = $l -split '\s+'; if ((Get-FileHash "packages/$n").Hash -ne $h) { throw "checksum $n" }; "PASS checksum $n" }
+      - shell: pwsh
+        timeout-minutes: 6
+        run: temp/${{ matrix.script }}.ps1
