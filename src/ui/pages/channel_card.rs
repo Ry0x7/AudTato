@@ -26,9 +26,9 @@ use crate::ui::components::controls::{
 };
 use crate::ui::components::live_meters::{MeterKey, MeterSource, PeakBadgeVariant};
 use crate::ui::design::icons::{
-    icon, BROADCAST, CHEVRON_DOWN, CHEVRON_RIGHT, GAMEPAD, GLOBE, GRIP_VERTICAL, HEADPHONES,
-    IEM_EARPHONE, LINK, MICROPHONE, MORE, MUSIC, SHIELD_CHECK, SLIDERS, SPARKLES, SPEAKER, UNLINK,
-    VOLUME, VOLUME_MUTED,
+    icon, BROADCAST, CHEVRON_DOWN, CHEVRON_RIGHT, EQ_BANDS, GAMEPAD, GLOBE, GRIP_VERTICAL,
+    HEADPHONES, IEM_EARPHONE, LINK, MICROPHONE, MORE, MUSIC, PAD_GRID, SHIELD_CHECK, SLIDERS,
+    SPEAKER, UNLINK, VOLUME, VOLUME_MUTED,
 };
 use crate::ui::design::theme::{alpha, parse_hex_color, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
@@ -52,7 +52,7 @@ pub(crate) fn kind_visual(kind: ChannelKind, p: &Palette) -> (IconName, Hsla) {
         ChannelKind::VoiceChat => (HEADPHONES, p.success),
         ChannelKind::Browser => (GLOBE, p.success),
         ChannelKind::Game => (GAMEPAD, p.warn),
-        ChannelKind::Sfx => (SPARKLES, p.warn),
+        ChannelKind::Sfx => (PAD_GRID, p.warn),
         ChannelKind::Music => (MUSIC, p.text_secondary),
         ChannelKind::System => (SPEAKER, p.text_secondary),
         ChannelKind::Custom => (SLIDERS, p.text_secondary),
@@ -3129,7 +3129,7 @@ impl MixerView {
                     .cursor_pointer()
                     .hover(|s| s.bg(p.bg_hover))
                     .child(icon(
-                        SPARKLES,
+                        EQ_BANDS,
                         14.0,
                         if fx_on { p.accent } else { p.text_secondary },
                     ))
@@ -3261,7 +3261,7 @@ impl MixerView {
                     .cursor_pointer()
                     .hover(|s| s.bg(p.bg_hover))
                     .child(icon(
-                        SPARKLES,
+                        EQ_BANDS,
                         14.0,
                         if fx_on { p.accent } else { p.text_secondary },
                     ))

@@ -24,7 +24,6 @@ pub const MUSIC: IconName = IconName::Music;
 pub const WAVEFORM: IconName = IconName::AudioWaveform;
 pub const GLOBE: IconName = IconName::Globe;
 pub const SPEAKER: IconName = IconName::MonitorSpeaker;
-pub const SPARKLES: IconName = IconName::Sparkles;
 pub const SLIDERS: IconName = IconName::SlidersHorizontal;
 pub const AUDIOPHILE_WAVE: IconName = IconName::Activity;
 pub const SHIELD_CHECK: IconName = IconName::ShieldCheck;
@@ -138,7 +137,6 @@ gpui::assets::icon_assets!(
         ShieldCheck,
         SlidersHorizontal,
         SlidersVertical,
-        Sparkles,
         Speaker,
         Split,
         Square,
@@ -241,7 +239,7 @@ mod tests {
     use super::*;
     use gpui::AssetSource;
 
-    const ALL: [IconName; 64] = [
+    const ALL: [IconName; 63] = [
         WAVE,
         HEADPHONES,
         IEM_EARPHONE,
@@ -253,7 +251,6 @@ mod tests {
         WAVEFORM,
         GLOBE,
         SPEAKER,
-        SPARKLES,
         SLIDERS,
         AUDIOPHILE_WAVE,
         SHIELD_CHECK,

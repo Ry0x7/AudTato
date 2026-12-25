@@ -37,7 +37,7 @@ use crate::ui::components::controls::{
 };
 use crate::ui::design::icons::{
     icon, EQ_BANDS, FOLDER, GLOBE, GRIP_VERTICAL, MICROPHONE, PLUG, PLUS, REFRESH, SEARCH, SLIDERS,
-    SPARKLES, TRASH,
+    TRASH,
 };
 use crate::ui::design::theme::{alpha, ink_on, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
@@ -1356,7 +1356,7 @@ impl MixerView {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .child(icon(SPARKLES, 15.0, p.accent))
+                            .child(icon(MICROPHONE, 15.0, p.accent))
                             .child(
                                 div()
                                     .text_size(px(TEXT_SECTION))

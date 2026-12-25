@@ -9,7 +9,7 @@ use gpui::{
 
 use crate::ui::design::icons::{
     icon, CHEVRON_DOWN, EQ_BANDS, GEAR, HEART, HELP_CIRCLE, MIXER, PAD_GRID, ROUTING, SLIDERS,
-    SPARKLES, TAPE_REEL,
+    TAPE_REEL, WAVE,
 };
 use crate::ui::design::theme::Palette;
 use crate::ui::design::tokens::{NAV_ROW_PX, RADIUS_CONTROL, RADIUS_PILL, SPACE_2, SPACE_3};
@@ -165,7 +165,7 @@ impl MixerView {
             .child(
                 rail_tile(
                     "sb-wizard",
-                    icon(SPARKLES, 20.0, p.text_secondary).into_any_element(),
+                    icon(WAVE, 20.0, p.text_secondary).into_any_element(),
                     "Setup Wizard",
                     collapsed,
                     &p,
