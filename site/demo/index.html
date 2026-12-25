@@ -44,28 +44,33 @@
         const demo = new Demo(innerWidth < 900);
         status.remove();
 
-        // The app's mixer runs in blocks. With sound on they are queued for the speakers,
-        // otherwise they only move the meters.
-        const FRAMES = 1024;
-        const audio = { context: undefined, on: false, next: 0 };
-        const now = () => (audio.on ? audio.context.currentTime : performance.now() / 1000);
-        audio.next = now();
-        setInterval(() => {
-          if (document.hidden) return;
-          if (audio.next < now() - 0.2) audio.next = now();
-          while (audio.next < now() + 0.08) {
+        // The app's mixer runs in blocks. With sound on, the speakers ask for each one.
+        // Otherwise a timer does, to move the meters.
+        const FRAMES = 512;
+        let context, on = false, next = 0;
+        const startSound = async () => {
+          // The app's own rate: the browser matches it to the sound card without seams between blocks.
+          const opened = context = new AudioContext({ sampleRate: demo.sample_rate });
+          await opened.audioWorklet.addModule("./speakers.js?v=BUILD");
+          const speakers = new AudioWorkletNode(opened, "speakers", { numberOfInputs: 0, outputChannelCount: [2] });
+          speakers.port.onmessage = () => {
             const block = demo.render(FRAMES);
-            const rate = demo.sample_rate;
-            if (audio.on) {
-              const buffer = audio.context.createBuffer(2, FRAMES, rate);
-              buffer.copyToChannel(block.subarray(0, FRAMES), 0);
-              buffer.copyToChannel(block.subarray(FRAMES), 1);
-              const source = audio.context.createBufferSource();
-              source.buffer = buffer;
-              source.connect(audio.context.destination);
-              source.start(audio.next);
-            }
-            audio.next += FRAMES / rate;
+            speakers.port.postMessage(block, [block.buffer]);
+          };
+          speakers.connect(opened.destination);
+        };
+        setInterval(() => {
+          // Someone changed the rate in the app's settings.
+          if (on && context.sampleRate !== demo.sample_rate) {
+            context.close();
+            startSound();
+          }
+          const now = performance.now() / 1000;
+          if (on || document.hidden || next < now - 0.2) next = now;
+          if (on || document.hidden) return;
+          while (next < now + 0.02) {
+            demo.render(FRAMES);
+            next += FRAMES / demo.sample_rate;
           }
         }, 20);
 
@@ -95,13 +100,12 @@
 
         button.disabled = false;
         button.onclick = async () => {
-          audio.context ??= new AudioContext();
-          const on = !audio.on;
-          await (on ? audio.context.resume() : audio.context.suspend());
-          audio.on = on;
-          audio.next = now();
+          on = !on;
           button.setAttribute("aria-pressed", on);
           button.textContent = on ? "Turn sound off" : "Turn sound on";
+          if (!on) context.suspend();
+          else if (context) context.resume();
+          else await startSound();
         };
       } catch (error) {
         console.error(error);

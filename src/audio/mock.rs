@@ -750,7 +750,15 @@ impl MockAudioBackend {
             };
             return (vec![0.0; frames], vec![0.0; frames], snapshot);
         }
-        let (l, r, snapshot) = Self::render_locked(&mut inner, frames);
+        // The engine mixes at most its own block size at a time.
+        let step = inner.engine.buffer_frames();
+        let (mut l, mut r, mut snapshot) = Self::render_locked(&mut inner, frames.min(step));
+        while l.len() < frames {
+            let next = Self::render_locked(&mut inner, (frames - l.len()).min(step));
+            l.extend(next.0);
+            r.extend(next.1);
+            snapshot = next.2;
+        }
         drop(inner);
         let _ = self.meter_tx.send(snapshot.clone());
         (l, r, snapshot)
@@ -789,6 +797,26 @@ mod tests {
         )];
         s.engine = AudioEngineConfig::default();
         s
+    }
+
+    #[test]
+    fn long_blocks_play_without_gaps() {
+        let state = one_channel_state();
+        let [long, short] = [(); 2].map(|()| {
+            let backend = MockAudioBackend::new();
+            backend
+                .start(&AudioEngineConfig::default(), &state)
+                .unwrap();
+            backend
+        });
+        let (left, right, _) = long.render_block_deterministic(1000);
+        let (mut l, mut r) = (Vec::new(), Vec::new());
+        for frames in [256, 256, 256, 232] {
+            let block = short.render_block_deterministic(frames);
+            l.extend(block.0);
+            r.extend(block.1);
+        }
+        assert_eq!((left, right), (l, r));
     }
 
     #[test]

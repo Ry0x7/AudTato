@@ -52,3 +52,6 @@ jobs:
 
       - name: Check the app compiles for browsers
         run: cargo check -p audtato-web --target wasm32-unknown-unknown --locked
+
+      - name: Check the demo's sound has no gaps or clicks
+        run: node web/speakers.test.mjs
