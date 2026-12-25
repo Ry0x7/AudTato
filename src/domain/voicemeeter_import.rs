@@ -60,28 +60,34 @@ pub(crate) fn match_voicemeeter_vaio_output<'a>(
     devices: &'a [AudioDeviceInfo],
     excluded_ids: &HashSet<String>,
 ) -> Option<&'a AudioDeviceInfo> {
-    devices.iter().find(|d| {
-        if d.direction != AudioDirection::Output || excluded_ids.contains(&d.id) {
-            return false;
-        }
-        let lower = d.name.to_ascii_lowercase();
-        match slot {
-            1 => {
-                (lower.contains("voicemeeter input") || lower.contains("voicemeeter vaio"))
-                    && !lower.contains("aux")
-                    && !lower.contains("vaio3")
-                    && !lower.contains("vaio 3")
+    let find = |slot1_name: &str| {
+        devices.iter().find(|d| {
+            if d.direction != AudioDirection::Output || excluded_ids.contains(&d.id) {
+                return false;
             }
-            2 => {
-                (lower.contains("voicemeeter aux input")
-                    || (lower.contains("voicemeeter") && lower.contains("aux")))
-                    && !lower.contains("vaio3")
-                    && !lower.contains("vaio 3")
+            let lower = d.name.to_ascii_lowercase();
+            match slot {
+                1 => {
+                    lower.contains(slot1_name)
+                        && !lower.contains("aux")
+                        && !lower.contains("vaio3")
+                        && !lower.contains("vaio 3")
+                        && !lower.starts_with("voicemeeter in ")
+                }
+                2 => {
+                    (lower.contains("voicemeeter aux input")
+                        || (lower.contains("voicemeeter") && lower.contains("aux")))
+                        && !lower.contains("vaio3")
+                        && !lower.contains("vaio 3")
+                }
+                3 => lower.contains("vaio3") || lower.contains("vaio 3"),
+                _ => false,
             }
-            3 => lower.contains("vaio3") || lower.contains("vaio 3"),
-            _ => false,
-        }
-    })
+        })
+    };
+    // Every device of the driver ends in "(VB-Audio Voicemeeter VAIO)", also the separate
+    // "Voicemeeter In 1" to "In 5" of newer versions, so the exact name goes first.
+    find("voicemeeter input").or_else(|| find("voicemeeter vaio"))
 }
 
 #[derive(Debug, Clone)]
@@ -2544,6 +2550,40 @@ mod tests {
             .output_device_id
             .is_none());
         assert!(!unrouted.channels[0].bus_routes.b1);
+    }
+
+    #[test]
+    fn virtual_strips_find_their_device_among_all_of_the_drivers() {
+        // Names and order as Windows lists them with Voicemeeter Potato 3.1.3.4 installed.
+        let devices: Vec<AudioDeviceInfo> = [
+            "Voicemeeter In 3 (VB-Audio Voicemeeter VAIO)",
+            "Voicemeeter In 1 (VB-Audio Voicemeeter VAIO)",
+            "Voicemeeter AUX Input (VB-Audio Voicemeeter VAIO)",
+            "Voicemeeter Input (VB-Audio Voicemeeter VAIO)",
+            "Voicemeeter VAIO3 Input (VB-Audio Voicemeeter VAIO)",
+        ]
+        .map(|name| AudioDeviceInfo {
+            id: name.into(),
+            name: name.into(),
+            direction: AudioDirection::Output,
+            is_default: false,
+            is_elgato_virtual: false,
+            sample_rate: 48_000,
+            channels: 2,
+        })
+        .into();
+        let found = [1, 2, 3].map(|slot| {
+            let dev = match_voicemeeter_vaio_output(slot, &devices, &HashSet::new());
+            dev.map(|d| d.name.split(" (").next().unwrap_or_default())
+        });
+        assert_eq!(
+            found,
+            [
+                Some("Voicemeeter Input"),
+                Some("Voicemeeter AUX Input"),
+                Some("Voicemeeter VAIO3 Input")
+            ]
+        );
     }
 
     #[test]
