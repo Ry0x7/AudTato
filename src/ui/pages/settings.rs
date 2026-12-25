@@ -1338,7 +1338,7 @@ impl MixerView {
                 .when(tab.shows(SettingsTab::PluginsAndImport), |d| {
                     d.child(self.render_backup_and_migration_card(&p, cx))
                         .child(vst_card)
-                        .child(self.render_voicemeeter_import_card(&p, cx))
+                        .child(self.render_move_in_card(&p, cx))
                 })
                 .when(tab.shows(SettingsTab::System), |d| d.child(startup_card))
                 .when(tab.shows(SettingsTab::Keybinds), |d| d.child(keybinds_card))
@@ -1577,8 +1577,16 @@ impl MixerView {
         card
     }
 
-    fn render_voicemeeter_import_card(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let mut card = settings_group("Migration & Voicemeeter Import", p)
+    fn render_move_in_card(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let mut card = settings_group("Move from Another App", p)
+            .child(setting_row(
+                "Voicemeeter or Wave Link 3 setup",
+                "Shows what comes over and what doesn't before anything changes, and saves your current mixer first",
+                button("set-move-in-browse", Some(FOLDER), "Choose a file…", p)
+                    .on_click(cx.listener(|view, _, _, cx| view.pick_setup_file(cx))),
+                p,
+            ))
+            .children(self.render_found_setups(true, p, cx))
             .child(setting_row(
                 "Voicemeeter Potato Preset (A1-A5 / B1-B3)",
                 "Loads 6 console strips (3 Hardware + 3 Virtual) + A1-A5 hardware & B1-B3 virtual buses; backs up your current mix first",
@@ -1594,20 +1602,8 @@ impl MixerView {
                 p,
             ))
             .child(setting_row(
-                "Import Voicemeeter Banana / Potato (.xml)",
-                "Imports strips, DSP, and extra buses (A2/A3/B2/A4/A5/B3) as Custom Mixes; backs up your current mix first",
-                button(
-                    "set-vm-import-browse",
-                    Some(FOLDER),
-                    "Import Voicemeeter (.xml)…",
-                    p,
-                )
-                .on_click(cx.listener(|view, _, _, cx| view.pick_and_import_voicemeeter_xml(cx))),
-                p,
-            ))
-            .child(setting_row(
                 "Import Mic VST Chain (Optional)",
-                "Optional: copy your mic plugins from Wave Link, Cantabile, or Light Host.",
+                "Optional: copy your mic plugins from Wave Link 2, Cantabile, or Light Host.",
                 div()
                     .flex()
                     .items_center()
@@ -1709,75 +1705,6 @@ impl MixerView {
                 .child(vst_rows);
         }
 
-        if !self.detected_voicemeeter_xmls.is_empty() {
-            let mut rows = div().flex().flex_col().gap(px(6.0));
-            for (idx, path) in self.detected_voicemeeter_xmls.iter().enumerate() {
-                let file_name = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Voicemeeter.xml")
-                    .to_owned();
-                let full_path = path.display().to_string();
-                let import_path = path.clone();
-                rows = rows.child(
-                    div()
-                        .px(px(10.0))
-                        .py(px(7.0))
-                        .rounded(px(RADIUS_CONTROL))
-                        .bg(p.bg_inset)
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.0))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(TEXT_CONTROL))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.text_primary)
-                                        .child(file_name),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(TEXT_CAPTION))
-                                        .text_color(p.text_muted)
-                                        .child(full_path),
-                                ),
-                        )
-                        .child(
-                            button(
-                                ElementId::Name(format!("set-vm-import-auto-{idx}").into()),
-                                Some(DOWNLOAD),
-                                "Import Now",
-                                p,
-                            )
-                            .on_click(cx.listener(
-                                move |view, _, _, cx| {
-                                    view.import_voicemeeter_file(import_path.clone(), cx);
-                                },
-                            )),
-                        ),
-                );
-            }
-            card = card
-                .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
-                .child(
-                    div()
-                        .text_size(px(TEXT_CAPTION))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.text_muted)
-                        .child("Detected Voicemeeter Configurations"),
-                )
-                .child(rows);
-        }
         card
     }
 

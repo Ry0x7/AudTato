@@ -1,5 +1,5 @@
 //! Seamless-transition 4-step Setup Wizard: Wave Link / Voicemeeter / Fresh path presets
-//! (with 1-click Voicemeeter `.xml` import), physical-first Dual Output + Audiophile Mode,
+//! (setups found on this PC open in `move_in`), physical-first Dual Output + Audiophile Mode,
 //! general mic input mode + voice preset, Easy Discord / OBS MicFX on one VB-Cable, and review.
 
 use std::path::Path;
@@ -156,12 +156,8 @@ impl TransitionPath {
 
     const fn blurb(self) -> &'static str {
         match self {
-            Self::WaveLink => {
-                "Grid mixer with Wave Charcoal theme. Reuses Wave Link virtual devices."
-            }
-            Self::Voicemeeter => {
-                "1-screen Potato console (A1-A5 / B1-B3) plus 1-click .xml import."
-            }
+            Self::WaveLink => "Grid mixer with Wave Charcoal theme. Brings your setup over.",
+            Self::Voicemeeter => "Console with A1-A5 / B1-B3 buses. Brings your setup over.",
             Self::Fresh => "Start clean and pick either the Wave Link grid or Potato console.",
         }
     }
@@ -776,6 +772,7 @@ impl MixerView {
                         "Familiar on day one: grid mixer + Wave Charcoal theme. Keep Wave Link installed (closed) so AudTato reuses its virtual devices for per-app separation.",
                         p,
                     ))
+                    .child(setup_file_row(p, cx))
                     .child(labeled_row(
                         "Auto-separate running apps on finish",
                         Some("Assigns active apps (Discord, Spotify, Browser, Games) to separate channels."),
@@ -795,34 +792,10 @@ impl MixerView {
                     ));
             }
             TransitionPath::Voicemeeter => {
-                let mut imports = div().flex().flex_wrap().gap(px(8.0));
-                for (idx, path) in self.detected_voicemeeter_xmls.iter().enumerate() {
-                    let name = path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("Voicemeeter.xml")
-                        .to_owned();
-                    let import_path = path.clone();
-                    imports = imports.child(
-                        button(
-                            ElementId::Name(format!("wiz-vm-import-{idx}").into()),
-                            Some(DOWNLOAD),
-                            format!("Import {name}"),
-                            p,
-                        )
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.import_voicemeeter_file(import_path.clone(), cx);
-                        })),
-                    );
-                }
-                imports = imports.child(
-                    button("wiz-vm-browse", Some(FOLDER), "Browse Voicemeeter .xml…", p)
-                        .on_click(cx.listener(|v, _, _, cx| v.pick_and_import_voicemeeter_xml(cx))),
-                );
                 options = options
                     .child(note(
                         SLIDERS,
-                        "1-screen Potato console with 3 Hardware + 3 Virtual strips and A1-A5 / B1-B3 buses. Keep Voicemeeter installed (closed) and load Potato or import your .xml.",
+                        "One console with your strips and A1-A5 / B1-B3 buses. Bring your own Voicemeeter setup over, or start from the ready-made Potato layout below.",
                         p,
                     ))
                     .child(labeled_row(
@@ -842,7 +815,7 @@ impl MixerView {
                         ),
                         p,
                     ))
-                    .child(imports);
+                    .child(setup_file_row(p, cx));
             }
             TransitionPath::Fresh => {
                 let layout_act = |layout: MixerLayout| -> ViewAction {
@@ -877,7 +850,11 @@ impl MixerView {
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(how_it_works)
+            // People with a setup to bring know what channels and mixes are.
+            .child(
+                self.render_found_setups(false, p, cx)
+                    .unwrap_or(how_it_works),
+            )
             .child(keep_virtual_banner)
             .child(cards)
             .child(options)
@@ -1769,6 +1746,17 @@ fn labeled_row(
                 }),
         )
         .child(control)
+}
+
+/// For setups AudTato didn't find by itself.
+fn setup_file_row(p: &Palette, cx: &mut Context<MixerView>) -> Div {
+    labeled_row(
+        "Bring a setup file over",
+        Some("A Voicemeeter .xml or Wave Link 3's Settings.json. You see what comes over first."),
+        button("wiz-setup-file", Some(FOLDER), "Choose a file…", p)
+            .on_click(cx.listener(|v, _, _, cx| v.pick_setup_file(cx))),
+        p,
+    )
 }
 
 /// Tinted one-line explainer with a leading glyph.

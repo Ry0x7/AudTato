@@ -35,7 +35,6 @@ use crate::domain::models::{
 };
 use crate::domain::ports::AudioBackend;
 use crate::domain::service::MixerService;
-use crate::domain::voicemeeter_import::MAX_VOICEMEETER_XML_BYTES;
 use crate::domain::vst_chain_import::MAX_VST_CHAIN_BYTES;
 use crate::plugins::scan_plugins;
 use crate::system::backup::{
@@ -53,13 +52,13 @@ use crate::system::settings::{
     SupportPromptAction, ThemeId, UserSettings, GITHUB_SPONSORS_URL, HOTKEY_MOD_ALT,
     HOTKEY_MOD_CTRL, HOTKEY_MOD_SHIFT, HOTKEY_MOD_WIN, KOFI_URL,
 };
+use crate::system::setup_files::detect_setup_files;
 use crate::system::startup::{cleanup_legacy_startup_entries, set_startup_enabled};
 use crate::system::state_store::{
     default_state_path, flush_mixer_state, load_workspace_snapshot, save_workspace_snapshot,
     MixerWorkspace,
 };
 use crate::system::updater::ReleaseInfo;
-use crate::system::voicemeeter::detect_voicemeeter_xml_paths;
 use crate::system::vst_chains::{detect_vst_chain_paths, DetectedVstChain};
 use crate::ui::components::app_avatar::{
     clear_negative_process_cache, render_image_for_process, snapshot_window_titles,
@@ -77,6 +76,7 @@ use crate::ui::model::{
 };
 use crate::ui::overlays::fx_sheet::FxTab;
 use crate::ui::overlays::help_guide::HelpTab;
+use crate::ui::overlays::move_in::MoveIn;
 use crate::ui::overlays::onboarding::OnboardingState;
 use crate::ui::overlays::popovers::{
     AddChannelTab, BuiltinEffectKind, EffectsPopoverFilter, MatrixMixTarget, PopoverKind,
@@ -310,6 +310,8 @@ pub struct MixerView {
     pub(crate) fx_sheet: Option<(ChannelId, FxTab)>,
     pub(crate) apps_modal_channel: Option<ChannelId>,
     pub(crate) onboarding: Option<OnboardingState>,
+    /// Bringing a Voicemeeter or Wave Link 3 setup over, from its review to undo.
+    pub(crate) move_in: Option<MoveIn>,
     /// `Some(tab)` while the `?` / F1 Guide overlay is open.
     pub(crate) help: Option<HelpTab>,
     /// Last dark theme, restored by the header dark/light flip.
@@ -364,7 +366,8 @@ pub struct MixerView {
     pub(crate) draft_exclusive_mode: bool,
     pub(crate) draft_safe_buffer_mode: bool,
     pub(crate) vst_path_draft: String,
-    pub(crate) detected_voicemeeter_xmls: Vec<PathBuf>,
+    /// Setups other mixers left on this PC, Wave Link 3 first.
+    pub(crate) detected_setups: Vec<PathBuf>,
     pub(crate) diagnostic_report: Option<String>,
     /// Mirrors `MeterSnapshot::system_paused`.
     pub(crate) system_paused: bool,
@@ -616,7 +619,7 @@ impl MixerView {
         let draft_exclusive_mode = settings.exclusive_mode;
         let draft_safe_buffer_mode = settings.safe_buffer_mode;
         let mini_mode = settings.mini_mode;
-        let detected_voicemeeter_xmls = detect_voicemeeter_xml_paths();
+        let detected_setups = detect_setup_files();
         let detected_vst_chains = detect_vst_chain_paths();
         let detected_legacy_installs = detect_legacy_installations();
 
@@ -671,6 +674,7 @@ impl MixerView {
             popover: None,
             fx_sheet: None,
             apps_modal_channel: None,
+            move_in: None,
             onboarding,
             help: None,
             last_dark_theme: None,
@@ -714,7 +718,7 @@ impl MixerView {
             draft_exclusive_mode,
             draft_safe_buffer_mode,
             vst_path_draft: String::new(),
-            detected_voicemeeter_xmls,
+            detected_setups,
             diagnostic_report: None,
             system_paused: false,
             detected_vst_chains,
@@ -1049,150 +1053,6 @@ impl MixerView {
         self.refresh_all();
         self.sync_meter_store(cx);
         cx.notify();
-    }
-
-    /// Reads a Voicemeeter `.xml` file off the UI thread (max 2 MiB), imports it into a new
-    /// profile (preserving the live mix in `"Before Voicemeeter Import"`), persists settings/state,
-    /// and shows a summary toast. Extra A2/A3/B2/A4/A5/B3 buses import as Custom Mixes.
-    pub(crate) fn import_voicemeeter_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let state_path = default_state_path();
-        if !self.state.master.voicemeeter_mode {
-            if let Err(err) = save_workspace_snapshot(
-                &state_path,
-                MixerWorkspace::WaveLink,
-                &self.state.to_snapshot(),
-            ) {
-                warn!("could not save Wave Link workspace before Voicemeeter import: {err}");
-            }
-            self.settings.wavelink_pro_mode = Some(self.settings.pro_mode);
-        }
-        let service = self.service.clone();
-        let bg = cx.background_executor().clone();
-        cx.spawn(async move |this, cx| {
-            let result = bg
-                .spawn(async move {
-                    let meta = std::fs::metadata(&path)
-                        .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
-                    if meta.len() > MAX_VOICEMEETER_XML_BYTES as u64 {
-                        return Err("Voicemeeter XML file is too large (max 2 MiB)".to_owned());
-                    }
-                    let xml = std::fs::read_to_string(&path)
-                        .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
-                    let profile_name = voicemeeter_profile_name_for_path(&path);
-                    service
-                        .import_voicemeeter_xml(&xml, &profile_name)
-                        .map_err(|e| e.to_string())
-                })
-                .await;
-            let _ = this.update(cx, |view, cx| match result {
-                Ok(summary) => {
-                    let imported_snap = view.service.state_snapshot().to_snapshot();
-                    if let Err(err) = save_workspace_snapshot(
-                        &state_path,
-                        MixerWorkspace::Voicemeeter,
-                        &imported_snap,
-                    ) {
-                        warn!("could not save imported Voicemeeter workspace: {err}");
-                    }
-                    view.settings.voicemeeter_mode = true;
-                    view.settings.voicemeeter_pro_mode = Some(true);
-                    view.settings.pro_mode = true;
-                    view.prefs.ui_mode = UiMode::Pro;
-                    view.apps_modal_channel = None;
-                    if view.settings.effective_mixer_layout() != MixerLayout::Vertical {
-                        view.settings.set_mixer_layout(MixerLayout::Vertical);
-                        view.page_nonce = view.page_nonce.wrapping_add(1);
-                    }
-                    view.save_user_settings();
-                    flush_mixer_state(&view.service, &state_path);
-                    view.sync_from_service(cx);
-                    // Re-seed an open Setup Wizard so Steps 1-2 show the imported devices
-                    // instead of re-applying the pre-import defaults on finish.
-                    if let Some(prev) = view.onboarding.take() {
-                        let mut wiz = OnboardingState::new(
-                            &view.devices,
-                            &view.state,
-                            view.prefs.ui_mode,
-                            &view.settings,
-                        );
-                        wiz.step = prev.step;
-                        wiz.select_path(prev.path);
-                        wiz.load_voicemeeter_potato = false;
-                        wiz.auto_separate_apps = prev.auto_separate_apps;
-                        view.onboarding = Some(wiz);
-                    }
-                    let mut msg = if summary.unmatched_devices.is_empty() {
-                        format!(
-                            "Imported {} strips & {} buses · {} devices matched (\"{}\")",
-                            summary.strips_imported,
-                            summary.buses_imported,
-                            summary.matched_devices,
-                            summary.profile_name,
-                        )
-                    } else {
-                        format!(
-                            "Imported {} strips & {} buses · {} matched, {} offline (\"{}\")",
-                            summary.strips_imported,
-                            summary.buses_imported,
-                            summary.matched_devices,
-                            summary.unmatched_devices.len(),
-                            summary.profile_name,
-                        )
-                    };
-                    if !summary.mic_dsp_imported.is_empty() {
-                        msg += &format!(" · Mic DSP: {}", summary.mic_dsp_imported.join(", "));
-                    }
-                    if let Some(wired) = &summary.auto_wired_mic_output {
-                        msg += &format!(" · Mic {wired}");
-                    }
-                    if !summary.patch_insert_strips.is_empty() {
-                        msg += &format!(
-                            " · Patch Insert on {}: re-add those VSTs via Import VST Chain…",
-                            summary.patch_insert_strips.join(", ")
-                        );
-                    }
-                    view.push_toast(msg, ToastKind::Success, cx);
-                    view.refresh_endpoint_sessions(cx);
-                    view.sync_sessions_poll_timer(cx);
-                }
-                Err(err) => {
-                    view.push_toast(
-                        format!("Voicemeeter import failed: {err}"),
-                        ToastKind::Error,
-                        cx,
-                    );
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Opens the native OS file picker and imports the chosen Voicemeeter Banana / Potato `.xml`.
-    pub(crate) fn pick_and_import_voicemeeter_xml(&mut self, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Select Voicemeeter Banana / Potato XML".into()),
-        });
-        cx.spawn(async move |this, cx| match rx.await {
-            Ok(Ok(Some(mut paths))) => {
-                if let Some(path) = paths.pop() {
-                    let _ = this.update(cx, |view, cx| view.import_voicemeeter_file(path, cx));
-                }
-            }
-            Ok(Err(err)) => {
-                let _ = this.update(cx, |view, cx| {
-                    view.push_toast(
-                        format!("Could not open file picker: {err}"),
-                        ToastKind::Error,
-                        cx,
-                    );
-                });
-            }
-            _ => {}
-        })
-        .detach();
     }
 
     /// The Mic strip, else the first channel (hotkey + import targets).
@@ -1621,7 +1481,7 @@ impl MixerView {
     }
 
     pub(crate) fn refresh_detected_migration_files(&mut self) {
-        self.detected_voicemeeter_xmls = detect_voicemeeter_xml_paths();
+        self.detected_setups = detect_setup_files();
         self.detected_vst_chains = detect_vst_chain_paths();
     }
 
@@ -1632,7 +1492,7 @@ impl MixerView {
     }
 
     pub(crate) fn refresh_devices(&mut self, cx: &mut Context<Self>) {
-        self.detected_voicemeeter_xmls = detect_voicemeeter_xml_paths();
+        self.detected_setups = detect_setup_files();
         self.detected_vst_chains = detect_vst_chain_paths();
         self.detected_legacy_installs = detect_legacy_installations();
         match self.service.list_devices() {
@@ -1872,7 +1732,7 @@ impl MixerView {
         .detach();
     }
 
-    fn sync_sessions_poll_timer(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_sessions_poll_timer(&mut self, cx: &mut Context<Self>) {
         if !self.should_poll_endpoint_sessions() {
             self._sessions_task = None;
             return;
@@ -3375,7 +3235,7 @@ impl MixerView {
 
     /// Keeps the live mixer's Dual Physical Output state (mirror flag, active mode, A2 device)
     /// aligned with `UserSettings` across profile switches, studio resets, and Wave Link switches.
-    fn sync_dual_output_to_service(&mut self) {
+    pub(crate) fn sync_dual_output_to_service(&mut self) {
         let live = self.service.state_snapshot();
         if live.master.voicemeeter_mode {
             return;
@@ -4856,6 +4716,10 @@ impl MixerView {
                 cx.notify();
                 return;
             }
+            if self.move_in.is_some() {
+                self.close_move_in(cx);
+                return;
+            }
             if self.onboarding.is_some() {
                 self.skip_onboarding(cx);
                 return;
@@ -4867,7 +4731,7 @@ impl MixerView {
         }
 
         let mods = &event.keystroke.modifiers;
-        if mods.control || mods.alt || mods.platform {
+        if mods.control || mods.alt || mods.platform || self.move_in.is_some() {
             return;
         }
         let Some(action) = map_keystroke_to_action(&event.keystroke.key, mods.shift) else {
@@ -5144,23 +5008,6 @@ fn physical_restore_target<'a>(
     output_devices(devices)
         .find(|d| Some(d.id.as_str()) == pinned && classify_virtual_sink(d).is_none())
         .or_else(|| pick_physical_output(devices))
-}
-
-fn voicemeeter_profile_name_for_path(path: &Path) -> String {
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(str::trim)
-        .unwrap_or("");
-    if stem.is_empty()
-        || stem.eq_ignore_ascii_case("VoiceMeeterBananaDefault")
-        || stem.eq_ignore_ascii_case("VoiceMeeterDefault")
-        || stem.eq_ignore_ascii_case("VoiceMeeterPotatoDefault")
-    {
-        "Voicemeeter Import".to_owned()
-    } else {
-        stem.to_owned()
-    }
 }
 
 fn open_path_in_shell(dir: &Path, label: &str, view: &mut MixerView, cx: &mut Context<MixerView>) {

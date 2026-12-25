@@ -60,7 +60,7 @@ const MIXER_AUDIO: [HelpCard; 6] = [
     card(SPEAKERS_DUAL, "Dual Output", "Play My Mix on a headset or IEMs and desktop speakers at once. Switch between IEM, Speakers or Both with Ctrl+Shift+O or in Settings."),
     card(AUDIOPHILE_WAVE, "Audiophile Mode", "Bit-transparent 0 dB listening: skips coloration on music channels and prefers 48/96 kHz low-jitter playback with optional Exclusive WASAPI."),
     card(ROUTING, "Custom Output Mixes", "Create up to 8 independent hardware or virtual mixes (e.g. MicFX, OBS VOD, Headphones), each with its own output device, fader, mute and per-channel trims."),
-    card(FOLDER, "Voicemeeter Import", "Banana and Potato .xml settings import in one click from the Setup Wizard or Settings, mapping extra buses into Custom Mixes while backing up your current mix first."),
+    card(FOLDER, "Move From Another App", "AudTato finds your Voicemeeter or Wave Link 3 setup and shows what comes over before anything changes. Your current mixer is saved first, and one press undoes it. Start in Setup Wizard or Settings."),
     card(PAD_GRID, "Soundboard", "Trigger clips from pads, send each one to My Mix, Stream or both, and fire them with global hotkeys."),
     card(TAPE_REEL, "Recorder", "Record any mix straight to WAV, then play takes back or open their folder from the Recorder page."),
 ];
