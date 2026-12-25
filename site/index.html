@@ -159,6 +159,31 @@
       for (const fader of document.querySelectorAll(".app input")) {
         fader.oninput = () => fader.parentElement.style.setProperty("--v", fader.value);
       }
+
+      // Scrolling plays the bars like level meters. They settle when it stops.
+      const bars = [...document.querySelectorAll(".app i")];
+      const still = matchMedia("(prefers-reduced-motion: reduce)");
+      let level = 0, last = 0, scrolled = scrollY;
+      function play(now) {
+        level *= 0.999 ** Math.min(now - last, 50);
+        last = now;
+        if (level < 0.01 || still.matches) level = 0;
+        bars.forEach((bar, n) => {
+          const app = n >> 1; // one app's two bars move together
+          const beat = Math.abs(Math.sin(now / (150 + app * 17) + app * 2));
+          bar.style.translate = level ? `0 ${(n % 2 ? -45 : 45) * level * beat}%` : "";
+        });
+        if (level) requestAnimationFrame(play);
+      }
+      function louder(by) {
+        if (!level) requestAnimationFrame((now) => { last = now; play(now); });
+        level = Math.min(1, level + by);
+      }
+      addEventListener("scroll", () => {
+        louder(Math.abs(scrollY - scrolled) / 150);
+        scrolled = scrollY;
+      }, { passive: true });
+      louder(1);
     </script>
   </body>
 </html>
