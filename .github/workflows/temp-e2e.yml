@@ -1,0 +1,35 @@
+name: Temp real Voicemeeter and AudTato
+on:
+  push:
+    branches: [temp/import-check]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: app, ref: import-voicemeeter-wavelink }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: app, key: real }
+      - run: cargo build -j 4
+        working-directory: app
+      - uses: actions/upload-artifact@v4
+        with: { name: app, path: app/target/debug/audtato.exe, retention-days: 1 }
+  move:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        edition: [standard, banana, potato, all]
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: tools }
+      - uses: actions/download-artifact@v4
+        with: { name: app, path: app/target/debug }
+      - shell: pwsh
+        run: ./tools/temp/e2e.ps1 ${{ matrix.edition }}
