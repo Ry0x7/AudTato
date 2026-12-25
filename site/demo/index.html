@@ -40,6 +40,8 @@
       try {
         // A crash inside the app stops it for good, so say so.
         addEventListener("error", () => { note.textContent = "The demo stopped working. Reload the page to start again."; });
+        // Without graphics the app only shows a technical error, so stop before downloading it.
+        if (!document.createElement("canvas").getContext("webgl2") && !(await navigator.gpu?.requestAdapter())) throw new Error("No WebGL2 or WebGPU");
         await init({ module_or_path: "./app/audtato_web_bg.wasm?v=BUILD" });
         const demo = new Demo(innerWidth < 900);
         status.remove();
