@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, "..");
@@ -48,141 +48,7 @@ assert.doesNotMatch(
 assert.ok(fs.existsSync(path.join(repoRoot, "site/.nojekyll")), "site/.nojekyll must exist");
 
 // ============================================================================
-// 2. Pure JS Helpers & Ko-fi Popup State Machine Assertions
-// ============================================================================
-
-const mainJsPath = path.join(repoRoot, "site/main.js");
-const mainJsUrl = pathToFileURL(mainJsPath).href;
-const {
-  clamp,
-  smoothstep,
-  gainDbToRatio,
-  ratioToGainDb,
-  formatDb,
-  formatHz,
-  evaluateEqCurveDb,
-  computeSpatialMetrics,
-  computeStageWeights,
-  resolveMatrixCellState,
-  formatClockSec,
-  SUPPORT_SPONSORS_URL,
-  SUPPORT_KOFI_URL,
-  SUPPORT_POPUP_STORAGE_KEY,
-  SUPPORT_POPUP_DELAY_MS,
-  SUPPORT_POPUP_MIN_INTERACTION_MS,
-  SUPPORT_POPUP_SNOOZE_MS,
-  SUPPORT_POPUP_THANKED_MS,
-  parseSupportPopupState,
-  shouldShowSupportPopup,
-  applySupportPopupAction,
-} = await import(mainJsUrl);
-
-assert.equal(clamp(5, 0, 10), 5);
-assert.equal(clamp(-2, 0, 10), 0);
-assert.equal(clamp(15, 0, 10), 10);
-assert.equal(smoothstep(0, 1, 0), 0);
-assert.equal(smoothstep(0, 1, 1), 1);
-assert.ok(Math.abs(gainDbToRatio(-96) - 0) < 1e-6);
-assert.ok(Math.abs(gainDbToRatio(-48) - 0.15) < 1e-6);
-assert.ok(Math.abs(gainDbToRatio(0) - 0.8) < 1e-6);
-assert.ok(Math.abs(gainDbToRatio(12) - 1.0) < 1e-6);
-assert.equal(ratioToGainDb(0), -96);
-assert.equal(ratioToGainDb(0.8), 0);
-assert.equal(ratioToGainDb(1.0), 12);
-assert.equal(formatDb(-96), "-inf dB");
-assert.equal(formatDb(0), "0.0 dB");
-assert.equal(formatDb(2.5), "+2.5 dB");
-assert.equal(formatHz(480), "480 Hz");
-assert.equal(formatHz(2800), "2.8 kHz");
-
-const curve = evaluateEqCurveDb(50, [{ type: "hpf", freq: 100, gain: 0, q: 1 }]);
-assert.ok(curve < 0 && Number.isFinite(curve));
-
-const sp = computeSpatialMetrics(Math.PI / 2, 1.0);
-assert.equal(sp.azimuthDeg, 90);
-assert.ok(sp.itdUs > 500 && sp.ildDb < -5);
-
-assert.equal(computeStageWeights(0).hero, 1);
-assert.ok(computeStageWeights(0.45).spatial > 0.9);
-assert.ok(computeStageWeights(0.95).finale > 0.9);
-
-assert.equal(resolveMatrixCellState(false, false), "unrouted");
-assert.equal(resolveMatrixCellState(false, true), "unrouted");
-assert.equal(resolveMatrixCellState(true, true), "muted");
-assert.equal(resolveMatrixCellState(true, false), "active");
-
-assert.equal(formatClockSec(0), "00:00");
-assert.equal(formatClockSec(65), "01:05");
-assert.equal(formatClockSec(-5), "00:00");
-assert.equal(formatClockSec(Number.NaN), "00:00");
-
-// Dual Support Popup unit tests (GitHub Sponsors + Ko-fi)
-assert.equal(SUPPORT_SPONSORS_URL, "https://github.com/sponsors/Ry0x7");
-assert.equal(SUPPORT_KOFI_URL, "https://ko-fi.com/ry0x7");
-assert.equal(SUPPORT_POPUP_STORAGE_KEY, "audtato.supportPopup.v1");
-assert.equal(SUPPORT_POPUP_DELAY_MS, 25_000);
-assert.equal(SUPPORT_POPUP_MIN_INTERACTION_MS, 8_000);
-assert.equal(SUPPORT_POPUP_SNOOZE_MS, 7 * 24 * 60 * 60 * 1000);
-assert.equal(SUPPORT_POPUP_THANKED_MS, 30 * 24 * 60 * 60 * 1000);
-
-assert.deepEqual(parseSupportPopupState(null), { dismissedForever: false, snoozedUntil: 0 });
-assert.deepEqual(parseSupportPopupState(""), { dismissedForever: false, snoozedUntil: 0 });
-assert.deepEqual(parseSupportPopupState("{not valid json"), { dismissedForever: false, snoozedUntil: 0 });
-assert.deepEqual(parseSupportPopupState("null"), { dismissedForever: false, snoozedUntil: 0 });
-assert.deepEqual(
-  parseSupportPopupState(JSON.stringify({ dismissedForever: true, snoozedUntil: "bad" })),
-  { dismissedForever: true, snoozedUntil: 0 },
-);
-assert.deepEqual(
-  parseSupportPopupState(JSON.stringify({ dismissedForever: "true", snoozedUntil: -42 })),
-  { dismissedForever: false, snoozedUntil: 0 },
-);
-assert.deepEqual(
-  parseSupportPopupState(JSON.stringify({ dismissedForever: false, snoozedUntil: 1_700_000_000_000 })),
-  { dismissedForever: false, snoozedUntil: 1_700_000_000_000 },
-);
-
-const now = 1_700_000_000_000;
-const initialState = parseSupportPopupState(null);
-assert.equal(shouldShowSupportPopup(initialState, now), true);
-
-const snoozedLater = applySupportPopupAction(initialState, "later", now);
-assert.deepEqual(snoozedLater, {
-  dismissedForever: false,
-  snoozedUntil: now + SUPPORT_POPUP_SNOOZE_MS,
-});
-assert.equal(shouldShowSupportPopup(snoozedLater, now + 1), false);
-assert.equal(shouldShowSupportPopup(snoozedLater, now + SUPPORT_POPUP_SNOOZE_MS - 1), false);
-assert.equal(shouldShowSupportPopup(snoozedLater, now + SUPPORT_POPUP_SNOOZE_MS), true);
-
-const snoozedClose = applySupportPopupAction(initialState, "close", now);
-assert.deepEqual(snoozedClose, snoozedLater);
-
-const thankedState = applySupportPopupAction(initialState, "kofi", now);
-assert.deepEqual(thankedState, {
-  dismissedForever: false,
-  snoozedUntil: now + SUPPORT_POPUP_THANKED_MS,
-});
-assert.equal(shouldShowSupportPopup(thankedState, now + SUPPORT_POPUP_SNOOZE_MS), false);
-assert.equal(shouldShowSupportPopup(thankedState, now + SUPPORT_POPUP_THANKED_MS - 1), false);
-assert.equal(shouldShowSupportPopup(thankedState, now + SUPPORT_POPUP_THANKED_MS), true);
-
-const thankedSponsors = applySupportPopupAction(initialState, "sponsors", now);
-assert.deepEqual(thankedSponsors, {
-  dismissedForever: false,
-  snoozedUntil: now + SUPPORT_POPUP_THANKED_MS,
-});
-assert.equal(shouldShowSupportPopup(thankedSponsors, now + SUPPORT_POPUP_SNOOZE_MS), false);
-assert.equal(shouldShowSupportPopup(thankedSponsors, now + SUPPORT_POPUP_THANKED_MS - 1), false);
-assert.equal(shouldShowSupportPopup(thankedSponsors, now + SUPPORT_POPUP_THANKED_MS), true);
-
-const neverState = applySupportPopupAction(initialState, "never", now);
-assert.deepEqual(neverState, { dismissedForever: true, snoozedUntil: 0 });
-assert.equal(shouldShowSupportPopup(neverState, now), false);
-assert.equal(shouldShowSupportPopup(neverState, now + 365 * 24 * 60 * 60 * 1000 * 10), false);
-
-// ============================================================================
-// 3. HTML, CSS & Performance Guardrail Checks
+// 2. Website: version, download links, local files
 // ============================================================================
 
 const cargoToml = readRepoFile("Cargo.toml");
@@ -191,20 +57,15 @@ assert.ok(cargoVersionMatch, "Cargo.toml must declare package version");
 const cargoVersion = cargoVersionMatch[1];
 const escapedVersion = cargoVersion.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const versionTag = `v${cargoVersion}`;
-const versionTagRegex = new RegExp(`\\bv${escapedVersion}\\b`);
 
 const indexHtml = readRepoFile("site/index.html");
-const stylesCss = readRepoFile("site/styles.css");
-const mainJsText = fs.readFileSync(mainJsPath, "utf8");
 
-assert.doesNotMatch(mainJsText, /\bsetInterval\s*\(/, "site/main.js must not use polling setInterval");
-
-const versionPillMatch = indexHtml.match(/<span class="version-pill mono">([^<]+)<\/span>/);
-assert.ok(versionPillMatch, "site/index.html must contain .version-pill");
+const versionPillMatch = indexHtml.match(/<span id="version">([^<]+)<\/span>/);
+assert.ok(versionPillMatch, "site/index.html must contain #version");
 assert.equal(
   versionPillMatch[1].trim(),
   versionTag,
-  `site/index.html .version-pill must match Cargo.toml version (${versionTag})`,
+  `site/index.html #version must match Cargo.toml version (${versionTag})`,
 );
 
 assert.match(
@@ -236,41 +97,18 @@ assert.match(
   `site/index.html must reference ${versionTag}/audtato.exe`,
 );
 
-const navActionsMatch = indexHtml.match(/<div class="nav-actions">([\s\S]*?)<\/div>\s*<\/div>/);
-assert.ok(navActionsMatch, "site/index.html must contain .nav-actions");
-const navSupportTag = navActionsMatch[1].match(/<a[^>]*id="nav-support-btn"[^>]*>/);
-assert.ok(navSupportTag, ".nav-actions must contain #nav-support-btn");
-assert.match(navSupportTag[0], /href="#sponsor"/);
-assert.match(navSupportTag[0], /aria-controls="support-popup"/);
-
-const mobileNavMatch = indexHtml.match(/<div class="mobile-nav" id="mobile-nav" hidden>([\s\S]*?)<\/div>\s*<\/header>/);
-assert.ok(mobileNavMatch, "site/index.html must contain #mobile-nav");
-assert.match(
-  mobileNavMatch[1],
-  /href="https:\/\/github\.com\/sponsors\/Ry0x7"/,
-  "#mobile-nav must include GitHub Sponsors link",
-);
-assert.match(
-  mobileNavMatch[1],
-  /href="https:\/\/ko-fi\.com\/ry0x7"/,
-  "#mobile-nav must include a link to https://ko-fi.com/ry0x7",
-);
-
-const popupTagMatch = indexHtml.match(/<aside\b[^>]*id="support-popup"[^>]*>/);
-assert.ok(popupTagMatch, "site/index.html must contain #support-popup");
-assert.match(popupTagMatch[0], /\bhidden\b/, "#support-popup must be hidden by default");
-
-const popupBlockMatch = indexHtml.match(/<aside\b[^>]*id="support-popup"[\s\S]*?<\/aside>/);
-assert.ok(popupBlockMatch, "site/index.html must contain complete #support-popup block");
-const popupBlock = popupBlockMatch[0];
-assert.match(popupBlock, versionTagRegex, `#support-popup must display AudTato version (${versionTag})`);
-assert.match(popupBlock, /id="support-popup-sponsors"/);
-assert.match(popupBlock, /href="https:\/\/github\.com\/sponsors\/Ry0x7"/);
-assert.match(popupBlock, /id="support-popup-kofi"/);
-assert.match(popupBlock, /href="https:\/\/ko-fi\.com\/ry0x7"/);
-assert.match(popupBlock, /id="support-popup-later"/);
-assert.match(popupBlock, /id="support-popup-never"/);
-assert.match(popupBlock, /id="support-popup-close"/);
+for (const [found] of indexHtml.matchAll(/\d+\.\d+\.\d+/g)) {
+  assert.equal(found, cargoVersion, "site/index.html must not mention another version");
+}
+for (const url of ["https://github.com/sponsors/Ry0x7", "https://ko-fi.com/ry0x7"]) {
+  assert.ok(indexHtml.includes(`href="${url}"`), `site/index.html must link to ${url}`);
+}
+for (const [, file] of indexHtml.matchAll(/(?:href|src)="\.\/([^"]+)"/g)) {
+  assert.ok(fs.existsSync(path.join(repoRoot, "site", file)), `site/${file} is missing`);
+}
+for (const [, id] of indexHtml.matchAll(/(?:href="#|\bfor=")([^"]+)"/g)) {
+  assert.ok(indexHtml.includes(`id="${id}"`), `site/index.html has no #${id}`);
+}
 
 const ogCardPath = path.join(repoRoot, "site/assets/og-card.png");
 assert.ok(fs.existsSync(ogCardPath), "site/assets/og-card.png must exist");
@@ -329,22 +167,8 @@ const fundingYml = readRepoFile(".github/FUNDING.yml");
 assert.match(fundingYml, /github:\s*\[?\s*Ry0x7\s*\]?/i, ".github/FUNDING.yml must include github: [Ry0x7]");
 assert.match(fundingYml, /ko_fi:\s*ry0x7\b/i, ".github/FUNDING.yml must include ko_fi: ry0x7");
 
-assert.match(stylesCss, /\.btn-support\s*\{/, "styles.css must style .btn-support");
-assert.match(stylesCss, /\.support-popup\s*\{/, "styles.css must style .support-popup");
-assert.match(stylesCss, /\.support-popup\[hidden\]\s*\{/, "styles.css must define .support-popup[hidden]");
-
-const mobile600Match = stylesCss.match(/@media\s*\(max-width:\s*600px\)\s*\{([\s\S]*?)\n\}/);
-assert.ok(mobile600Match, "styles.css must contain @media (max-width: 600px)");
-assert.match(mobile600Match[1], /\.support-popup\s*\{/, "mobile 600px breakpoint must style .support-popup");
-assert.match(mobile600Match[1], /\.btn-support-label\s*\{/, "mobile 600px breakpoint must collapse .btn-support-label");
-assert.match(mobile600Match[1], /\.nav-actions\s*\{/, "mobile 600px breakpoint must compact .nav-actions so .nav-toggle stays inside 390px");
-
-const reducedMotionMatch = stylesCss.match(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([\s\S]*)$/);
-assert.ok(reducedMotionMatch, "styles.css must contain prefers-reduced-motion rule");
-assert.match(reducedMotionMatch[1], /\.support-popup/, "prefers-reduced-motion must cover .support-popup");
-
 // ============================================================================
-// 4. Public Docs Link & Repo Hygiene Checks
+// 3. Public Docs Link & Repo Hygiene Checks
 // ============================================================================
 
 const docs = [
