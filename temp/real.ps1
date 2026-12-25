@@ -5,7 +5,7 @@ $kind = @{ standard=1; banana=2; potato=3 }[$edition]
 $html = (Invoke-WebRequest "https://vb-audio.com/Voicemeeter/$page" -UserAgent 'Mozilla/5.0').Content
 $urls = [regex]::Matches($html, 'https?://[^"''\s<>]+?\.(zip|exe)') | ForEach-Object Value | Sort-Object -Unique
 "LINKS on ${page}:"; $urls
-$pat = @{ standard='/VoicemeeterSetup'; banana='/VoicemeeterProSetup'; potato='/Voicemeeter8Setup' }[$edition]
+$pat = @{ standard='/VoicemeeterSetup_v1'; banana='/VoicemeeterSetup_v2'; potato='/Voicemeeter8?Setup' }[$edition]
 $url = $urls | Where-Object { $_ -match $pat } | Sort-Object { $_ -match '\.zip$' } -Descending | Select-Object -First 1
 if (-not $url) { throw "no installer link for $edition" }
 if (([uri]$url).Host -notmatch '(^|\.)vb-audio\.com$') { throw "unexpected host $url" }
@@ -62,7 +62,7 @@ $names = 'Müller''s Mic','Guitar & Amp','Capture <TV>','Phone','Spare','Desktop
 for ($i = 0; $i -lt $hw + $virt; $i++) {
   T "Strip[$i].Label" $names[$(if ($i -lt $hw) { $i } else { 5 + $i - $hw })]
   F "Strip[$i].Gain" (-3.5 - 2 * $i); F "Strip[$i].Mute" ($i % 3 -eq 1)
-  if ($edition -eq 'standard') { F "Strip[$i].A" ($i -ne 1); F "Strip[$i].B" ($i -ne 2) }
+  if ($edition -eq 'standard') { F "Strip[$i].A1" ($i -ne 1); F "Strip[$i].B1" ($i -ne 2) }
   else { for ($j = 1; $j -le $a; $j++) { F "Strip[$i].A$j" (($i + $j) % 2 -eq 0) }; for ($j = 1; $j -le $b; $j++) { F "Strip[$i].B$j" (($i + $j) % 3 -eq 0) } }
 }
 for ($i = 0; $i -lt $(if ($edition -eq 'standard') { 2 } else { $a + $b }); $i++) { F "Bus[$i].Gain" (-1.5 * $i - 1); F "Bus[$i].Mute" ($i -eq 1); T "Bus[$i].Label" "Mix $($i+1)" }
@@ -79,3 +79,10 @@ Get-ChildItem $env:APPDATA, "$env:USERPROFILE\Documents" -Recurse -Filter *.xml 
   $t = [Convert]::ToBase64String([IO.File]::ReadAllBytes($_.FullName)); $n = $_.FullName.Replace($env:USERPROFILE, '').Replace(' ', '_')
   for ($i = 0; $i -lt $t.Length; $i += 4000) { "XML $n " + $t.Substring($i, [Math]::Min(4000, $t.Length - $i)) }
 }
+# does a change made while it runs reach the file before it is closed?
+$def = Get-Item "$env:APPDATA\VoiceMeeter*Default.xml" | Select-Object -First 1; $before = (Get-FileHash $def).Hash; $bt = $def.LastWriteTime
+"login $([V]::VBVMR_Login())"; "run $([V]::VBVMR_RunVoicemeeter($kind))"; Start-Sleep 12; [void][V]::VBVMR_Logout(); [void][V]::VBVMR_Login(); Start-Sleep 1
+F 'Strip[0].Gain' -33; Start-Sleep 25
+"FILE WHILE RUNNING changed: $((Get-FileHash $def).Hash -ne $before)"
+F 'Command.Shutdown' 1; Start-Sleep 8; [void][V]::VBVMR_Logout()
+"FILE AFTER CLOSING has the change: $((Get-Content $def -Raw) -match "dblevel='-33.00'")"
