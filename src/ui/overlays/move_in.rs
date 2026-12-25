@@ -17,7 +17,8 @@ use crate::domain::setup_import::{SetupImport, SetupImportSummary};
 use crate::plugins::scan_plugins;
 use crate::system::settings::{MixerLayout, UserSettings};
 use crate::system::setup_files::{
-    read_setup_file, setup_file_label, setup_profile_name, voicemeeter_is_running,
+    is_live_voicemeeter_file, newest_copy, read_setup_file, setup_file_label, setup_profile_name,
+    voicemeeter_is_running,
 };
 use crate::system::state_store::{
     default_state_path, flush_mixer_state, load_workspace_snapshot, save_workspace_snapshot,
@@ -151,12 +152,11 @@ impl MixerView {
             let result = bg
                 .spawn(async move {
                     let devices = service.list_devices().unwrap_or(known);
+                    let path = newest_copy(path);
                     let setup = read_setup_file(&path, &devices);
                     let profile_name = setup_profile_name(&path);
                     // A file they saved themselves is what they want, open or not.
-                    let outdated = profile_name.is_empty()
-                        && matches!(&setup, Ok(s) if s.master.voicemeeter_mode)
-                        && voicemeeter_is_running();
+                    let outdated = is_live_voicemeeter_file(&path) && voicemeeter_is_running();
                     (setup, profile_name, outdated.then_some(path), devices)
                 })
                 .await;

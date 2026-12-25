@@ -123,6 +123,32 @@ pub fn voicemeeter_has_no_setup(found: &[PathBuf]) -> bool {
             .any(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")))
 }
 
+/// True for a file Voicemeeter itself keeps up to date, not a backup or one the user saved.
+pub fn is_live_voicemeeter_file(path: &Path) -> bool {
+    let named_by_voicemeeter = path
+        .file_name()
+        .and_then(|f| f.to_str())
+        .is_some_and(|f| voicemeeter_edition(f).is_some());
+    let documents = documents_dirs();
+    named_by_voicemeeter
+        && documents
+            .iter()
+            .map(|docs| docs.join("Voicemeeter"))
+            .chain(documents.iter().cloned())
+            .chain(env_dir("APPDATA"))
+            .any(|dir| path.parent() == Some(&dir))
+}
+
+/// The newest copy of a live setup, which can have moved on since the files were listed.
+pub fn newest_copy(path: PathBuf) -> PathBuf {
+    if !is_live_voicemeeter_file(&path) {
+        return path;
+    }
+    let label = setup_file_label(&path);
+    let mut found = detect_voicemeeter_xml_paths().into_iter();
+    found.find(|p| setup_file_label(p) == label).unwrap_or(path)
+}
+
 /// Name of a setup file as people know it.
 pub fn setup_file_label(path: &Path) -> String {
     let file = path.file_name().unwrap_or_default().to_string_lossy();
