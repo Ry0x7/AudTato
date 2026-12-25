@@ -29,11 +29,11 @@ pub struct VstHostGuide {
 
 pub const VST_HOST_GUIDES: [VstHostGuide; 3] = [
     VstHostGuide {
-        host: "Elgato Wave Link",
+        host: "Wave Link 2 or older",
         extensions: ".json",
         location: r"%APPDATA%\Elgato\WaveLink\",
         how_to_get:
-            "Look for MixerConfiguration.json (only if you added VST effects in Wave Link).",
+            "Pick MixerConfiguration.json. Wave Link 3 comes over whole, so use its own import instead.",
     },
     VstHostGuide {
         host: "Cantabile",

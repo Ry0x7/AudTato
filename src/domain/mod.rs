@@ -3,9 +3,11 @@ pub mod ports;
 pub mod presets;
 pub mod routing_guard;
 pub mod service;
+pub mod setup_import;
 pub mod validation;
 pub mod voicemeeter_import;
 pub mod vst_chain_import;
+pub mod wave_link_import;
 
 pub use models::{
     db_to_linear, linear_to_db, recommended_mic_input_mode, AntiFeedbackConfig, AudioAppInfo,
@@ -42,10 +44,10 @@ pub use routing_guard::{
     is_voice_chat_process, process_stem_key,
 };
 pub use service::MixerService;
-pub use voicemeeter_import::{
-    parse_voicemeeter_xml, VoicemeeterImportResult, VoicemeeterImportSummary,
-};
+pub use setup_import::{SetupImport, SetupImportSummary};
+pub use voicemeeter_import::parse_voicemeeter_xml;
 pub use vst_chain_import::{
     match_imported_plugins_to_catalog, parse_vst_chain, ImportedPluginSpec, VstChainImportResult,
     VstChainImportSummary, MAX_VST_CHAIN_BYTES,
 };
+pub use wave_link_import::parse_wave_link_settings;

@@ -131,7 +131,11 @@ impl Render for MixerView {
         let support_banner = self.render_support_banner(cx);
         let fx_sheet = self.render_fx_sheet(cx);
         let apps_modal = self.render_apps_modal(cx);
-        let onboarding = self.render_onboarding(cx);
+        let onboarding = match self.move_in {
+            Some(_) => None,
+            None => self.render_onboarding(cx),
+        };
+        let move_in = self.render_move_in(cx);
         let help = self.render_help_overlay(cx);
 
         div()
@@ -188,6 +192,9 @@ impl Render for MixerView {
                 d.child(gpui::deferred(el).with_priority(3))
             })
             .when_some(onboarding, |d, el| {
+                d.child(gpui::deferred(el).with_priority(3))
+            })
+            .when_some(move_in, |d, el| {
                 d.child(gpui::deferred(el).with_priority(3))
             })
             .when_some(help, |d, el| d.child(gpui::deferred(el).with_priority(3)))
