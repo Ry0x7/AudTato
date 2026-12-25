@@ -9,6 +9,7 @@ node_modules/
 dist/
 installer/dist/
 build/
+site/demo/app/
 
 # Environment secrets
 .env*

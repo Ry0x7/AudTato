@@ -34,3 +34,21 @@ jobs:
 
       - name: Run library and binary tests
         run: cargo test -j 2 --lib --bins -- --test-threads=1
+
+  check-web:
+    name: Website demo still builds
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check the app compiles for browsers
+        run: cargo check -p audtato-web --target wasm32-unknown-unknown --locked

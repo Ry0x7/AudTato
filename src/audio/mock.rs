@@ -36,6 +36,8 @@ struct MockInner {
     tap: Option<RecorderTap>,
     /// Mock "Windows default playback" output device id.
     default_output_id: String,
+    #[cfg(target_family = "wasm")]
+    sounds: Option<fn(ChannelKind, f64) -> f32>,
 }
 
 impl MockInner {
@@ -51,6 +53,8 @@ impl MockInner {
             channels_synthesized: vec![vec![0.0; DEFAULT_BUFFER_FRAMES as usize]; MAX_CHANNELS],
             channels_synthesized_r: vec![vec![0.0; DEFAULT_BUFFER_FRAMES as usize]; MAX_CHANNELS],
             tap: None,
+            #[cfg(target_family = "wasm")]
+            sounds: None,
         }
     }
 }
@@ -167,6 +171,13 @@ impl MockAudioBackend {
         self
     }
 
+    /// Plays `sounds(kind, seconds)` on every channel in place of the test tones (web demo).
+    #[cfg(target_family = "wasm")]
+    pub fn with_sounds(self, sounds: fn(ChannelKind, f64) -> f32) -> Self {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).sounds = Some(sounds);
+        self
+    }
+
     /// Synthesizes `frames` of deterministic per-channel signal into `inner`
     /// scratch and mixes one block. Caller must hold the lock and be running.
     fn render_locked(inner: &mut MockInner, frames: usize) -> (Vec<f32>, Vec<f32>, MeterSnapshot) {
@@ -211,6 +222,14 @@ impl MockAudioBackend {
                 continue;
             }
             let kind = ch.kind;
+            #[cfg(target_family = "wasm")]
+            if let Some(sounds) = inner.sounds {
+                for (j, sample) in synth_l.iter_mut().enumerate() {
+                    *sample = sounds(kind, (inner.sample_count + j as u64) as f64 / sr);
+                }
+                synth_r.copy_from_slice(synth_l);
+                continue;
+            }
             let base = kind_freq(kind);
             let phase_step = 2.0 * std::f64::consts::PI * base / sr;
             let phase_step_r = phase_step * 1.003;

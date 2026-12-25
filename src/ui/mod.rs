@@ -491,6 +491,10 @@ pub fn run_with_application(
     let api_settings_slot = RefCell::new(api_settings_rx);
 
     app.run(move |cx: &mut App| {
+        #[cfg(target_family = "wasm")]
+        cx.text_system()
+            .add_fonts(design::typography::web_fonts())
+            .expect("bundled fonts load");
         let close_to_tray_flag = Rc::new(Cell::new(settings.close_to_tray));
         let quitting = Rc::new(Cell::new(false));
         let main_window_handle: Rc<RefCell<Option<AnyWindowHandle>>> = Rc::new(RefCell::new(None));

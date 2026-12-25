@@ -25,6 +25,22 @@ jobs:
       - name: Verify site assets and scripts
         run: node scripts/verify-site.mjs
 
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build the demo
+        run: |
+          cargo build -p audtato-web --profile web --target wasm32-unknown-unknown --locked
+          version=$(grep -A1 'name = "wasm-bindgen"' Cargo.lock | grep -oP '(?<=version = ")[^"]+')
+          cargo install wasm-bindgen-cli --version "$version" --locked
+          wasm-bindgen --target web --no-typescript --remove-name-section --out-dir site/demo/app target/wasm32-unknown-unknown/web/audtato_web.wasm
+          sed -i "s/?v=BUILD/?v=$GITHUB_SHA/" site/demo/index.html
+
       - name: Setup Pages
         uses: actions/configure-pages@v6
 

@@ -176,14 +176,18 @@ impl MixerView {
                     .child(icon(MINI_WINDOW, 12.0, p.text_secondary))
                     .child("Expand"),
             )
-            .child(
-                win_btn("mini-win-min", WIN_MIN, p.bg_hover, p.text_primary)
-                    .on_click(cx.listener(|view, _, window, cx| view.handle_minimize(window, cx))),
-            )
-            .child(
-                win_btn("mini-win-close", WIN_CLOSE, p.danger, ink_on(p.danger))
-                    .on_click(cx.listener(|view, _, window, cx| view.handle_close(window, cx))),
-            );
+            // In the web demo the browser is the window.
+            .when(!cfg!(target_family = "wasm"), |bar| {
+                bar.child(
+                    win_btn("mini-win-min", WIN_MIN, p.bg_hover, p.text_primary).on_click(
+                        cx.listener(|view, _, window, cx| view.handle_minimize(window, cx)),
+                    ),
+                )
+                .child(
+                    win_btn("mini-win-close", WIN_CLOSE, p.danger, ink_on(p.danger))
+                        .on_click(cx.listener(|view, _, window, cx| view.handle_close(window, cx))),
+                )
+            });
 
         // Clean borderless mix/bus selector bar that stays spacious at 400px even with 8 Potato buses.
         let mut mix_tabs = div()

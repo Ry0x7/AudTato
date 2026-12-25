@@ -492,9 +492,9 @@ impl MixerView {
             let mut meters_open = true;
             let mut settings_open = api_settings_rx.is_some();
             let mut system_paused = false;
-            let mut last_meter_notify = std::time::Instant::now()
+            let mut last_meter_notify = web_time::Instant::now()
                 .checked_sub(Duration::from_secs(1))
-                .unwrap_or_else(std::time::Instant::now);
+                .unwrap_or_else(web_time::Instant::now);
             while events_open || meters_open || settings_open {
                 tokio::select! {
                     ev = event_rx.recv(), if events_open => {
@@ -589,7 +589,7 @@ impl MixerView {
                             }
                         }
                         let snapshot = meter_rx.borrow_and_update().clone();
-                        last_meter_notify = std::time::Instant::now();
+                        last_meter_notify = web_time::Instant::now();
                         let alive = this.update(cx, |view, cx| {
                             if view.should_poll_endpoint_sessions() && view._sessions_task.is_none() {
                                 view.refresh_endpoint_sessions(cx);
@@ -943,6 +943,19 @@ impl MixerView {
     }
 
     pub(crate) fn toggle_mini_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_family = "wasm")]
+        if self.mini_mode
+            && window
+                .display(cx)
+                .is_some_and(|d| d.bounds().size.width < px(900.0))
+        {
+            self.push_toast(
+                "The full window needs a bigger screen. Open this page on a computer.",
+                ToastKind::Info,
+                cx,
+            );
+            return;
+        }
         self.mini_mode = !self.mini_mode;
         self.popover = None;
         self.fx_sheet = None;
@@ -3075,7 +3088,12 @@ impl MixerView {
         };
         #[cfg(target_os = "macos")]
         let res = Command::new("open").arg(URL).spawn();
-        #[cfg(all(not(windows), not(target_os = "macos")))]
+        #[cfg(target_family = "wasm")]
+        let res = {
+            cx.open_url(URL);
+            std::io::Result::Ok(())
+        };
+        #[cfg(not(any(windows, target_os = "macos", target_family = "wasm")))]
         let res = Command::new("xdg-open").arg(URL).spawn();
 
         match res {
@@ -4672,6 +4690,12 @@ impl MixerView {
         cx: &mut Context<Self>,
     ) {
         let text = text.into();
+        #[cfg(target_family = "wasm")]
+        let text = if text.contains("supported on") {
+            "That needs the Windows app. This demo runs in your browser.".into()
+        } else {
+            text
+        };
         if self.toasts.last().is_some_and(|t| t.text == text) {
             return;
         }

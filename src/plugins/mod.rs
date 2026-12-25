@@ -9,6 +9,23 @@
 //! - Editors run on one dedicated STA GUI thread ([`editor_window`]); an editor is always
 //!   closed before its instance is dropped.
 
+#[cfg(not(target_family = "wasm"))]
+use ::libloading;
+
+/// A browser cannot load plugin files, so every plugin reports that instead.
+#[cfg(target_family = "wasm")]
+mod libloading {
+    pub struct Library;
+    impl Library {
+        pub unsafe fn new(_: &std::path::Path) -> Result<Self, &'static str> {
+            Err("plugins only load in the Windows app")
+        }
+        pub unsafe fn get<T>(&self, _: &[u8]) -> Result<Box<T>, &'static str> {
+            Err("plugins only load in the Windows app")
+        }
+    }
+}
+
 pub mod clap;
 pub mod editor_window;
 pub mod scanner;

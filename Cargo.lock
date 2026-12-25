@@ -511,7 +511,17 @@ dependencies = [
  "tray-icon",
  "uuid",
  "wasapi",
+ "web-time",
  "windows 0.62.2",
+]
+
+[[package]]
+name = "audtato-web"
+version = "0.0.0"
+dependencies = [
+ "audtato",
+ "gpui-kit",
+ "wasm-bindgen",
 ]
 
 [[package]]

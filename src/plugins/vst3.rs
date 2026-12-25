@@ -639,13 +639,13 @@ struct ClassEntry {
 struct Module {
     factory: This,
     exit: Option<ModuleFn>,
-    _lib: libloading::Library,
+    _lib: super::libloading::Library,
 }
 
 impl Module {
     fn open(path: &Path) -> std::result::Result<Self, String> {
         // SAFETY: loading a plugin runs its DllMain; inherent to in-process hosting.
-        let lib = unsafe { libloading::Library::new(path) }.map_err(|e| e.to_string())?;
+        let lib = unsafe { super::libloading::Library::new(path) }.map_err(|e| e.to_string())?;
         // SAFETY: export signatures follow the VST3 module ABI.
         let (init, exit, get_factory) = unsafe {
             let init = lib.get::<ModuleFn>(b"InitDll\0").ok().map(|s| *s);

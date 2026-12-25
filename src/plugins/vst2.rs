@@ -154,12 +154,12 @@ unsafe extern "C" fn host_callback(
 
 struct Loaded {
     effect: *mut AEffect,
-    lib: libloading::Library,
+    lib: super::libloading::Library,
 }
 
 fn instantiate(path: &Path) -> std::result::Result<Loaded, String> {
     // SAFETY: loading a plugin runs its DllMain; this is inherent to in-process hosting.
-    let lib = unsafe { libloading::Library::new(path) }.map_err(|e| e.to_string())?;
+    let lib = unsafe { super::libloading::Library::new(path) }.map_err(|e| e.to_string())?;
     // SAFETY: symbol signatures follow the VST 2.4 ABI.
     let entry: EntryFn = unsafe {
         match lib.get::<EntryFn>(b"VSTPluginMain\0") {
@@ -241,7 +241,7 @@ pub struct Vst2Plugin {
     in_ptrs: Vec<*mut f32>,
     out_ptrs: Vec<*mut f32>,
     // Declared last: the library must unload after the effect is closed.
-    _lib: libloading::Library,
+    _lib: super::libloading::Library,
 }
 
 // SAFETY: the AEffect is used by one thread at a time for processing (rack lock); editor

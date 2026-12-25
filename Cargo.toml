@@ -10,8 +10,10 @@ categories = ["multimedia::audio"]
 homepage = "https://audtato.ry0x7.dev/"
 repository = "https://github.com/Ry0x7/AudTato"
 
+[workspace]
+members = ["web"]
+
 [dependencies]
-axum = { version = "0.8", features = ["ws"] }
 # GPUI Kit facade renamed to `gpui`: `use gpui::…` is GPUI core (`gpui-pre =0.3.16`),
 # `gpui::platform` is the native platform, `gpui::assets` is the bundled Lucide icon set.
 gpui = { package = "gpui-kit", version = "0.13.0", default-features = false, features = ["gpui-pre", "assets"] }
@@ -26,11 +28,18 @@ rtrb = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "net", "fs"] }
-tower-http = { version = "0.6", features = ["cors", "trace"] }
+tokio = { version = "1", features = ["macros", "sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+# `std::time` clocks panic in a browser. Everywhere else this crate is `std::time` itself.
+web-time = "1"
+
+# The website's demo (`web/`) runs the interface in a browser, which has no sockets for the control API.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "signal", "time", "net", "fs"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
@@ -70,3 +79,10 @@ lto = "thin"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# The website's demo is downloaded on every first visit, so size counts most.
+[profile.web]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+strip = "debuginfo"

@@ -8,6 +8,7 @@
 //! - `ui`: event-driven GPUI desktop studio mixer console
 //! - `config`: environment-driven runtime configuration
 
+#[cfg(not(target_family = "wasm"))]
 pub mod api;
 pub mod audio;
 pub mod config;
