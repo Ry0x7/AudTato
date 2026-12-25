@@ -305,16 +305,23 @@ impl MixerView {
         let state_path = default_state_path();
         let vm = setup.master.voicemeeter_mode;
         if vm {
-            self.settings.wavelink_pro_mode = self.settings.wavelink_pro_mode.or(Some(
-                self.settings.pro_mode && !undo.mixer.master.voicemeeter_mode,
-            ));
+            if !undo.mixer.master.voicemeeter_mode {
+                self.settings.wavelink_pro_mode = Some(self.settings.pro_mode);
+            }
             self.settings.voicemeeter_pro_mode = Some(true);
         } else {
             self.settings.secondary_speakers_device_id = setup.master.a2.output_device_id.clone();
             self.settings.dual_output_mode = setup.master.dual_output_mode;
         }
         self.settings.onboarding_completed = true;
-        self.show_layout_of_live_mixer(cx);
+        self.settings.voicemeeter_mode = vm;
+        self.settings.set_mixer_layout(if vm {
+            MixerLayout::Vertical
+        } else {
+            MixerLayout::Matrix
+        });
+        self.settings.pro_mode = self.settings.effective_pro_mode(vm);
+        self.show_swapped_mixer(cx);
         let live = self.service.state_snapshot().to_snapshot();
         if let Err(err) = save_workspace_snapshot(&state_path, undo.workspace, &live) {
             warn!("could not save the imported workspace: {err}");
@@ -330,16 +337,8 @@ impl MixerView {
         );
     }
 
-    /// Points the window at whichever layout the mixer now uses, and saves both.
-    fn show_layout_of_live_mixer(&mut self, cx: &mut Context<Self>) {
-        let vm = self.service.state_snapshot().master.voicemeeter_mode;
-        self.settings.voicemeeter_mode = vm;
-        self.settings.set_mixer_layout(if vm {
-            MixerLayout::Vertical
-        } else {
-            MixerLayout::Matrix
-        });
-        self.settings.pro_mode = self.settings.effective_pro_mode(vm);
+    /// Shows and saves a mixer that was just swapped in along with its settings.
+    fn show_swapped_mixer(&mut self, cx: &mut Context<Self>) {
         self.prefs.ui_mode = if self.settings.pro_mode {
             UiMode::Pro
         } else {
@@ -384,7 +383,7 @@ impl MixerView {
             warn!("could not restore the other layout after undoing the import");
         }
         self.settings = settings;
-        self.show_layout_of_live_mixer(cx);
+        self.show_swapped_mixer(cx);
         self.onboarding = wizard;
         self.sync_meter_visibility_flag();
         self.push_toast("Your mixer is back as it was", ToastKind::Success, cx);
