@@ -21,7 +21,7 @@ const MAX_ITD_SEC: f32 = 0.000_65; // ±0.65 ms (~31.2 samples @ 48 kHz)
 const XFEED_DELAY_SEC: f32 = 0.000_28; // ~0.28 ms (~13.4 samples @ 48 kHz)
 const XFEED_LPF_HZ: f32 = 700.0;
 
-const ER_BUF_LEN: usize = 2048;
+const ER_BUF_LEN: usize = 4096;
 const ER_MASK: usize = ER_BUF_LEN - 1;
 /// Mutually prime early-reflection tap delays at 48 kHz (~6.1, 9.6, 14.1, 19.7 ms).
 const ER_BASE_TAPS_48K: [f32; 4] = [293.0, 461.0, 677.0, 947.0];
@@ -29,8 +29,8 @@ const ER_BASE_TAPS_48K: [f32; 4] = [293.0, 461.0, 677.0, 947.0];
 const BASS_MONO_HZ: f32 = 120.0;
 const SHADOW_OPEN_HZ: f32 = 18_000.0;
 const SHADOW_CLOSED_HZ: f32 = 2_200.0;
-/// Sub-rate interval (samples) for head-shadow biquad coefficient updates during 8D orbit.
-const ORBIT_COEFF_STRIDE: u8 = 32;
+/// Sub-rate interval (samples) for linear interpolation of 8D orbit azimuth `sin`/`cos`.
+const ORBIT_TRIG_STRIDE: usize = 16;
 
 #[inline]
 fn read_frac_128(buf: &[f32; ITD_BUF_LEN], write_pos: usize, delay_samples: f32) -> f32 {
@@ -188,7 +188,11 @@ pub struct SpatialProcessor {
     current_az_rad: f32,
     sin_az: f32,
     cos_az: f32,
-    coeff_countdown: u8,
+    sin_az_step: f32,
+    cos_az_step: f32,
+    trig_rem: u8,
+    orbit_coeff_stride: usize,
+    coeff_countdown: usize,
 }
 
 impl Default for SpatialProcessor {
@@ -212,6 +216,10 @@ impl SpatialProcessor {
             current_az_rad: 0.0,
             sin_az: 0.0,
             cos_az: 1.0,
+            sin_az_step: 0.0,
+            cos_az_step: 0.0,
+            trig_rem: 0,
+            orbit_coeff_stride: 320,
             coeff_countdown: 0,
         };
         p.update_rate_constants(sr);
@@ -247,6 +255,7 @@ impl SpatialProcessor {
         }
         // ~6 kHz 1-pole air-damping LPF keeps early reflections natural and warm.
         self.er_damp_alpha = (1.0 - (-TAU * 6_000.0 / sr).exp()).clamp(0.05, 0.99);
+        self.orbit_coeff_stride = ((sr as usize) / 150).max(32);
 
         if let Some(st) = self.state.as_mut() {
             st.update_rate_biquads(sr);
@@ -304,6 +313,9 @@ impl SpatialProcessor {
             if was_active {
                 self.orbit_phase = 0.0;
                 self.coeff_countdown = 0;
+                self.trig_rem = 0;
+                self.sin_az_step = 0.0;
+                self.cos_az_step = 0.0;
             }
             return;
         }
@@ -316,8 +328,10 @@ impl SpatialProcessor {
             SpatialMode::Off => 0.0,
         };
         self.current_az_rad = az_rad;
-        self.sin_az = az_rad.sin();
-        self.cos_az = az_rad.cos();
+        (self.sin_az, self.cos_az) = az_rad.sin_cos();
+        self.sin_az_step = 0.0;
+        self.cos_az_step = 0.0;
+        self.trig_rem = 0;
         st.update_shadow_filters(
             self.sin_az,
             self.cos_az,
@@ -333,6 +347,16 @@ impl SpatialProcessor {
         }
         self.orbit_phase = 0.0;
         self.coeff_countdown = 0;
+        self.trig_rem = 0;
+        self.sin_az_step = 0.0;
+        self.cos_az_step = 0.0;
+        let az_rad = match self.config.mode {
+            SpatialMode::Spatial3D => self.config.azimuth_deg.to_radians(),
+            SpatialMode::Orbit8D => compute_orbit_az_rad(&self.config, 0.0),
+            SpatialMode::Off => 0.0,
+        };
+        self.current_az_rad = az_rad;
+        (self.sin_az, self.cos_az) = az_rad.sin_cos();
     }
 
     #[inline]
@@ -362,19 +386,31 @@ impl SpatialProcessor {
         let w_l = mid + side;
         let w_r = mid - side;
 
-        // 3. Azimuth & 8D auto-orbit update.
+        // 3. Azimuth & 8D auto-orbit update (16-sample linearly interpolated trig, sample-rate scaled shadow stride).
         if self.config.mode == SpatialMode::Orbit8D {
-            self.orbit_phase += self.config.orbit_rate_hz / self.sample_rate;
+            let phase_inc = self.config.orbit_rate_hz / self.sample_rate;
+            if self.trig_rem == 0 {
+                let az_next = compute_orbit_az_rad(
+                    &self.config,
+                    self.orbit_phase + phase_inc * ORBIT_TRIG_STRIDE as f32,
+                );
+                let (sin_next, cos_next) = az_next.sin_cos();
+                let inv_stride = 1.0 / ORBIT_TRIG_STRIDE as f32;
+                self.sin_az_step = (sin_next - self.sin_az) * inv_stride;
+                self.cos_az_step = (cos_next - self.cos_az) * inv_stride;
+                self.current_az_rad = compute_orbit_az_rad(&self.config, self.orbit_phase);
+                self.trig_rem = ORBIT_TRIG_STRIDE as u8;
+            }
+            self.orbit_phase += phase_inc;
             if self.orbit_phase >= 1.0 {
                 self.orbit_phase -= 1.0;
             }
-            let az_rad = compute_orbit_az_rad(&self.config, self.orbit_phase);
-            self.current_az_rad = az_rad;
-            self.sin_az = az_rad.sin();
-            self.cos_az = az_rad.cos();
+            self.sin_az = (self.sin_az + self.sin_az_step).clamp(-1.0, 1.0);
+            self.cos_az = (self.cos_az + self.cos_az_step).clamp(-1.0, 1.0);
+            self.trig_rem -= 1;
             if self.coeff_countdown == 0 {
                 st.update_shadow_filters(self.sin_az, self.cos_az, true, self.sample_rate);
-                self.coeff_countdown = ORBIT_COEFF_STRIDE;
+                self.coeff_countdown = self.orbit_coeff_stride;
             } else {
                 self.coeff_countdown -= 1;
             }
@@ -638,5 +674,17 @@ mod tests {
                 assert!(ol.is_finite() && or.is_finite(), "preset {preset:?}");
             }
         }
+    }
+
+    #[test]
+    fn early_reflection_taps_stay_distinct_at_192khz() {
+        let p = SpatialProcessor::new(192_000);
+        let t = p.er_taps;
+        assert!(
+            t[0] < t[1] && t[1] < t[2] && t[2] < t[3],
+            "192 kHz ER taps must stay strictly distinct: {t:?}"
+        );
+        assert!(t[3] < ER_BUF_LEN - 1);
+        assert_eq!(p.orbit_coeff_stride, 192_000 / 150);
     }
 }

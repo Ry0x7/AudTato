@@ -59,23 +59,20 @@ const HILBERT_B: [f32; 4] = [
     0.990_599_16, // 0.9952884791278^2
 ];
 
-/// Second-order allpass section `H(z) = (c - z^-2) / (1 - c z^-2)` used in the Hilbert network.
+/// Second-order allpass section `H(z) = (c - z^-2) / (1 - c z^-2)` (DF-II transposed)
+/// used in the Hilbert network.
 #[derive(Debug, Clone, Copy, Default)]
 struct HilbertAllpass {
-    x1: f32,
-    x2: f32,
-    y1: f32,
-    y2: f32,
+    z1: f32,
+    z2: f32,
 }
 
 impl HilbertAllpass {
     #[inline]
     fn process(&mut self, x: f32, c: f32) -> f32 {
-        let y = sanitize_sample(c * (x + self.y2) - self.x2);
-        self.x2 = self.x1;
-        self.x1 = x;
-        self.y2 = self.y1;
-        self.y1 = y;
+        let y = sanitize_sample(c * x + self.z1);
+        self.z1 = self.z2;
+        self.z2 = sanitize_sample(c * y - x);
         y
     }
 
@@ -219,10 +216,14 @@ struct EchoCancellerState {
     w_l_im: [[f32; AEC_BINS]; AEC_PARTITIONS],
     w_r_re: [[f32; AEC_BINS]; AEC_PARTITIONS],
     w_r_im: [[f32; AEC_BINS]; AEC_PARTITIONS],
+    /// Incrementally maintained raw sum of `|X|^2` across all `P` partitions.
+    raw_power_sum: [f32; AEC_BINS],
     /// Smoothed total far-end spectral power across all `P` partitions.
     total_power: [f32; AEC_BINS],
+    power_resync_ctr: u16,
     far_energy_avg: f32,
     constrain_cursor: usize,
+    constrain_cursor_r: usize,
     diverge_streak: u8,
     /// Reusable FFT scratch buffers.
     fft_re: [f32; AEC_FFT],
@@ -254,9 +255,12 @@ impl EchoCancellerState {
             w_l_im: [[0.0; AEC_BINS]; AEC_PARTITIONS],
             w_r_re: [[0.0; AEC_BINS]; AEC_PARTITIONS],
             w_r_im: [[0.0; AEC_BINS]; AEC_PARTITIONS],
+            raw_power_sum: [0.0; AEC_BINS],
             total_power: [0.0; AEC_BINS],
+            power_resync_ctr: 0,
             far_energy_avg: 0.0,
             constrain_cursor: 0,
+            constrain_cursor_r: 0,
             diverge_streak: 0,
             fft_re: [0.0; AEC_FFT],
             fft_im: [0.0; AEC_FFT],
@@ -285,9 +289,12 @@ impl EchoCancellerState {
             self.w_r_im[p].fill(0.0);
         }
         self.x_head = 0;
+        self.raw_power_sum.fill(0.0);
         self.total_power.fill(0.0);
+        self.power_resync_ctr = 0;
         self.far_energy_avg = 0.0;
         self.constrain_cursor = 0;
+        self.constrain_cursor_r = 0;
         self.diverge_streak = 0;
     }
 
@@ -323,15 +330,32 @@ impl EchoCancellerState {
     /// Runs frequency-domain NLMS weight update for the frame that just finished,
     /// pushes the new `ref` spectrum into `x_hist`, and precomputes `echo_est` for the next frame.
     fn finish_frame(&mut self, strength: f32) {
-        let mic_e: f32 = self.mic_l.iter().map(|&v| v * v).sum();
-        let err_e: f32 = self.err_l.iter().map(|&v| v * v).sum();
+        if strength <= 0.01 {
+            self.echo_est_l.fill(0.0);
+            self.echo_est_r.fill(0.0);
+            self.ref_prev.copy_from_slice(&self.ref_cur);
+            return;
+        }
+
+        let mic_l_e: f32 = self.mic_l.iter().map(|&v| v * v).sum();
+        let err_l_e: f32 = self.err_l.iter().map(|&v| v * v).sum();
+        let (err_e, diverged) = if self.stereo_diff {
+            let mic_r_e: f32 = self.mic_r.iter().map(|&v| v * v).sum();
+            let err_r_e: f32 = self.err_r.iter().map(|&v| v * v).sum();
+            (
+                err_l_e.max(err_r_e),
+                err_l_e > 4.0 * mic_l_e + 1e-5 || err_r_e > 4.0 * mic_r_e + 1e-5,
+            )
+        } else {
+            (err_l_e, err_l_e > 4.0 * mic_l_e + 1e-5)
+        };
         let ref_e: f32 = self.ref_cur.iter().map(|&v| v * v).sum();
 
         // Update smoothed far-end energy across recent frames (tracks room tail).
         self.far_energy_avg = 0.85 * self.far_energy_avg + 0.15 * ref_e;
 
         // Stability guard: if error energy stays wildly above mic energy, damp weights smoothly.
-        if err_e > 4.0 * mic_e + 1e-5 {
+        if diverged {
             self.diverge_streak = self.diverge_streak.saturating_add(1);
             if self.diverge_streak >= 4 {
                 for p in 0..AEC_PARTITIONS {
@@ -349,7 +373,7 @@ impl EchoCancellerState {
         }
 
         // 1. Adapt weights against the past reference spectra `x_hist` that generated `echo_est`.
-        if self.far_energy_avg > 1e-8 && strength > 0.01 {
+        if self.far_energy_avg > 1e-8 {
             // Double-talk detector: attenuate adaptation when near-end vocal dominates error.
             let dtd = (self.far_energy_avg / (self.far_energy_avg + 2.0 * err_e)).clamp(0.04, 1.0);
             let mu = AEC_MU_BASE * (0.4 + 0.6 * strength) * dtd;
@@ -363,6 +387,7 @@ impl EchoCancellerState {
                     self.w_r_re[p] = self.w_l_re[p];
                     self.w_r_im[p] = self.w_l_im[p];
                 }
+                self.constrain_cursor_r = self.constrain_cursor;
             }
         }
 
@@ -379,18 +404,50 @@ impl EchoCancellerState {
         self.ref_prev.copy_from_slice(&self.ref_cur);
 
         self.x_head = (self.x_head + AEC_PARTITIONS - 1) % AEC_PARTITIONS;
-        self.x_hist_re[self.x_head].copy_from_slice(&self.fft_re[..AEC_BINS]);
-        self.x_hist_im[self.x_head].copy_from_slice(&self.fft_im[..AEC_BINS]);
-
-        // Recompute smoothed total far-end bin power across all P partitions.
-        for f in 0..AEC_BINS {
-            let mut sum_p = 0.0f32;
-            for p in 0..AEC_PARTITIONS {
-                let xr = self.x_hist_re[p][f];
-                let xi = self.x_hist_im[p][f];
-                sum_p += xr * xr + xi * xi;
+        self.power_resync_ctr = self.power_resync_ctr.wrapping_add(1);
+        if self.power_resync_ctr & 255 == 0 {
+            self.x_hist_re[self.x_head].copy_from_slice(&self.fft_re[..AEC_BINS]);
+            self.x_hist_im[self.x_head].copy_from_slice(&self.fft_im[..AEC_BINS]);
+            for f in 0..AEC_BINS {
+                let mut sum_p = 0.0f32;
+                for p in 0..AEC_PARTITIONS {
+                    let xr = self.x_hist_re[p][f];
+                    let xi = self.x_hist_im[p][f];
+                    sum_p += xr * xr + xi * xi;
+                }
+                self.raw_power_sum[f] = sum_p;
+                self.total_power[f] = if !self.total_power[f].is_finite() || !sum_p.is_finite() {
+                    if sum_p.is_finite() {
+                        sum_p
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.7 * self.total_power[f] + 0.3 * sum_p
+                };
             }
-            self.total_power[f] = 0.7 * self.total_power[f] + 0.3 * sum_p;
+        } else {
+            for f in 0..AEC_BINS {
+                let old_r = self.x_hist_re[self.x_head][f];
+                let old_i = self.x_hist_im[self.x_head][f];
+                let new_r = self.fft_re[f];
+                let new_i = self.fft_im[f];
+                self.x_hist_re[self.x_head][f] = new_r;
+                self.x_hist_im[self.x_head][f] = new_i;
+                let old_p = old_r * old_r + old_i * old_i;
+                let new_p = new_r * new_r + new_i * new_i;
+                let sum_p = (self.raw_power_sum[f] - old_p + new_p).max(0.0);
+                self.raw_power_sum[f] = sum_p;
+                self.total_power[f] = if !self.total_power[f].is_finite() || !sum_p.is_finite() {
+                    if sum_p.is_finite() {
+                        sum_p
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.7 * self.total_power[f] + 0.3 * sum_p
+                };
+            }
         }
 
         // 3. Precompute `echo_est` for the NEXT 128-sample frame (strictly causal, 0 added latency).
@@ -466,8 +523,11 @@ impl EchoCancellerState {
                 self.w_r_im[p][f] = sanitize_sample(self.w_r_im[p][f] * AEC_LEAKAGE + gi);
             }
         }
-        let p = self.constrain_cursor % AEC_PARTITIONS;
-        self.constrain_partition_r(p);
+        for _ in 0..AEC_CONSTRAIN_PER_FRAME {
+            let p = self.constrain_cursor_r % AEC_PARTITIONS;
+            self.constrain_cursor_r = (self.constrain_cursor_r + 1) % AEC_PARTITIONS;
+            self.constrain_partition_r(p);
+        }
     }
 
     fn constrain_partition_l(&mut self, p: usize) {
@@ -720,6 +780,19 @@ impl NotchBankState {
 
     fn analyze_hop(&mut self, sr: f32, strength: f32) {
         if strength <= 0.01 {
+            self.bin_persist.fill(0);
+            for slot in &mut self.notches {
+                if !slot.active {
+                    continue;
+                }
+                slot.hold_hops = 0;
+                slot.depth_db = (slot.depth_db - 0.5).max(0.0);
+                if slot.depth_db <= 0.25 {
+                    slot.clear();
+                } else {
+                    slot.update_filter(sr);
+                }
+            }
             return;
         }
         let start = self.write_pos;
@@ -865,7 +938,10 @@ pub struct AntiFeedbackProcessor {
     notches: Option<Box<NotchBankState>>,
     shift_l: MonoFreqShifter,
     shift_r: MonoFreqShifter,
-    osc_phase: f32,
+    osc_cos: f64,
+    osc_sin: f64,
+    osc_step_cos: f64,
+    osc_step_sin: f64,
 }
 
 impl Default for AntiFeedbackProcessor {
@@ -878,16 +954,22 @@ impl AntiFeedbackProcessor {
     pub fn new(sample_rate: u32) -> Self {
         let sr = sample_rate.max(1) as f32;
         let hpf = BiquadCoefficients::high_pass(85.0, 0.707, sr);
+        let default_cfg = AntiFeedbackConfig::default();
+        let phase_inc =
+            std::f64::consts::TAU * f64::from(default_cfg.freq_shift_hz) / f64::from(sr);
         Self {
             sample_rate: sr,
-            config: AntiFeedbackConfig::default(),
+            config: default_cfg,
             hpf_l: Biquad::with_coefficients(hpf),
             hpf_r: Biquad::with_coefficients(hpf),
             aec: None,
             notches: None,
             shift_l: MonoFreqShifter::default(),
             shift_r: MonoFreqShifter::default(),
-            osc_phase: 0.0,
+            osc_cos: 1.0,
+            osc_sin: 0.0,
+            osc_step_cos: phase_inc.cos(),
+            osc_step_sin: phase_inc.sin(),
         }
     }
 
@@ -914,6 +996,10 @@ impl AntiFeedbackProcessor {
             echo_cancel: config.echo_cancel,
             low_latency_mic: config.low_latency_mic,
         };
+        let phase_inc =
+            std::f64::consts::TAU * f64::from(self.config.freq_shift_hz) / f64::from(sr);
+        self.osc_step_cos = phase_inc.cos();
+        self.osc_step_sin = phase_inc.sin();
 
         if sr_changed {
             let hpf = BiquadCoefficients::high_pass(85.0, 0.707, sr);
@@ -928,8 +1014,13 @@ impl AntiFeedbackProcessor {
                 self.notches = Some(Box::new(NotchBankState::new()));
             }
             if self.config.echo_cancel {
-                if self.aec.is_none() {
-                    self.aec = Some(Box::new(EchoCancellerState::new()));
+                match self.aec.as_mut() {
+                    None => self.aec = Some(Box::new(EchoCancellerState::new())),
+                    Some(aec) if self.config.strength <= 0.01 => {
+                        aec.echo_est_l.fill(0.0);
+                        aec.echo_est_r.fill(0.0);
+                    }
+                    Some(_) => {}
                 }
             } else {
                 self.aec = None;
@@ -966,7 +1057,8 @@ impl AntiFeedbackProcessor {
         }
         self.shift_l.reset();
         self.shift_r.reset();
-        self.osc_phase = 0.0;
+        self.osc_cos = 1.0;
+        self.osc_sin = 0.0;
     }
 
     /// Processes a stereo mic block in place with optional mono non-mic speaker reference.
@@ -983,10 +1075,15 @@ impl AntiFeedbackProcessor {
         let n = left.len().min(right.len());
         let sr = self.sample_rate;
         let strength = self.config.strength;
-        let shift_hz = self.config.freq_shift_hz;
-        let do_shift = shift_hz > 0.05;
-        let phase_inc = TAU * shift_hz / sr;
-        let do_aec = self.config.echo_cancel && speaker_ref.is_some() && self.aec.is_some();
+        let do_shift = self.config.freq_shift_hz > 0.05;
+        let do_aec = self.config.echo_cancel
+            && speaker_ref.is_some()
+            && self.aec.is_some()
+            && strength > 0.01;
+        let mut cos_p = self.osc_cos;
+        let mut sin_p = self.osc_sin;
+        let d_cos = self.osc_step_cos;
+        let d_sin = self.osc_step_sin;
 
         for i in 0..n {
             let mut l = sanitize_sample(left[i]);
@@ -1015,20 +1112,30 @@ impl AntiFeedbackProcessor {
                 r = nr;
             }
 
-            // 4. Subtle SSB frequency shift to break acoustic loop phase lock.
+            // 4. Subtle SSB frequency shift via coupled quadrature phasor (zero per-sample trig).
             if do_shift {
-                let cos_p = self.osc_phase.cos();
-                let sin_p = self.osc_phase.sin();
-                l = self.shift_l.process(l, cos_p, sin_p);
-                r = self.shift_r.process(r, cos_p, sin_p);
-                self.osc_phase += phase_inc;
-                if self.osc_phase >= TAU {
-                    self.osc_phase -= TAU;
-                }
+                l = self.shift_l.process(l, cos_p as f32, sin_p as f32);
+                r = self.shift_r.process(r, cos_p as f32, sin_p as f32);
+                let next_cos = cos_p * d_cos - sin_p * d_sin;
+                let next_sin = sin_p * d_cos + cos_p * d_sin;
+                cos_p = next_cos;
+                sin_p = next_sin;
             }
 
             left[i] = sanitize_sample(l);
             right[i] = sanitize_sample(r);
+        }
+
+        if do_shift {
+            let mag2 = cos_p * cos_p + sin_p * sin_p;
+            if mag2.is_finite() && mag2 > 1e-6 {
+                let inv = 1.0 / mag2.sqrt();
+                self.osc_cos = cos_p * inv;
+                self.osc_sin = sin_p * inv;
+            } else {
+                self.osc_cos = 1.0;
+                self.osc_sin = 0.0;
+            }
         }
     }
 }
@@ -1385,5 +1492,103 @@ mod tests {
             af.process_block(&mut l, &mut r, Some(&spk));
             assert!(l.iter().chain(&r).all(|x| x.is_finite()));
         }
+    }
+
+    #[test]
+    fn aec_right_channel_constrains_odd_partitions() {
+        let mut aec = EchoCancellerState::new();
+        // Inject a non-causal time-domain impulse (upper half of block) into odd partition 1 of w_r.
+        aec.fft_re.fill(0.0);
+        aec.fft_im.fill(0.0);
+        aec.fft_re[10] = 0.5; // causal lower half (must survive)
+        aec.fft_re[AEC_BLOCK + 10] = 1.0; // non-causal upper half (must be zeroed by constraint)
+        fft_radix2(&mut aec.fft_re, &mut aec.fft_im, &aec.cos_tw, &aec.sin_tw);
+        aec.w_r_re[1].copy_from_slice(&aec.fft_re[..AEC_BINS]);
+        aec.w_r_im[1].copy_from_slice(&aec.fft_im[..AEC_BINS]);
+
+        // One adapt_channel_r call with mu = 0 constrains partitions 0 and 1 via constrain_cursor_r.
+        aec.adapt_channel_r(0.0);
+        assert_eq!(aec.constrain_cursor_r, AEC_CONSTRAIN_PER_FRAME);
+
+        // Transform w_r[1] back to time domain and verify upper half is zeroed while lower half survives.
+        aec.fft_re[..AEC_BINS].copy_from_slice(&aec.w_r_re[1]);
+        aec.fft_im[..AEC_BINS].copy_from_slice(&aec.w_r_im[1]);
+        for f in 1..(AEC_BINS - 1) {
+            aec.fft_re[AEC_FFT - f] = aec.w_r_re[1][f];
+            aec.fft_im[AEC_FFT - f] = -aec.w_r_im[1][f];
+        }
+        ifft_radix2(&mut aec.fft_re, &mut aec.fft_im, &aec.cos_tw, &aec.sin_tw);
+        let upper_peak = aec.fft_re[AEC_BLOCK..]
+            .iter()
+            .map(|x| x.abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            upper_peak < 1e-5,
+            "right-channel odd partition upper half must be constrained to 0, got {upper_peak}"
+        );
+        assert!(
+            (aec.fft_re[10] - 0.5).abs() < 1e-4,
+            "causal lower half tap must be preserved, got {}",
+            aec.fft_re[10]
+        );
+    }
+
+    #[test]
+    fn notch_q_26_is_preserved_and_active_notches_decay_at_zero_strength() {
+        // Verify cookbook Q clamp allows NOTCH_Q = 26.0 (narrower than Q = 20.0).
+        let c26 = BiquadCoefficients::peaking(1_000.0, -24.0, NOTCH_Q, 48_000.0);
+        let c20 = BiquadCoefficients::peaking(1_000.0, -24.0, 20.0, 48_000.0);
+        assert_ne!(c26, c20, "NOTCH_Q=26.0 must not be clamped to 20.0");
+        assert!(
+            c26.magnitude_db(1_040.0, 48_000.0) > c20.magnitude_db(1_040.0, 48_000.0),
+            "Q=26 notch must be narrower off-center than Q=20"
+        );
+
+        // Lock a notch at 2450 Hz, then turn strength to 0.0 -> notch must decay cleanly to 0.
+        let sr = 48_000u32;
+        let mut af = AntiFeedbackProcessor::new(sr);
+        af.set_config(
+            &AntiFeedbackConfig {
+                enabled: true,
+                strength: 0.85,
+                freq_shift_hz: 0.0,
+                echo_cancel: false,
+                low_latency_mic: true,
+            },
+            sr,
+        );
+        let total = 24_000usize;
+        let mut l: Vec<f32> = (0..total)
+            .map(|i| (TAU * 2_450.0 * i as f32 / sr as f32).sin() * 0.4)
+            .collect();
+        let mut r = l.clone();
+        for start in (0..total).step_by(256) {
+            let end = (start + 256).min(total);
+            af.process_block(&mut l[start..end], &mut r[start..end], None);
+        }
+        assert!(af.active_notches() >= 1);
+
+        af.set_config(
+            &AntiFeedbackConfig {
+                enabled: true,
+                strength: 0.0,
+                freq_shift_hz: 0.0,
+                echo_cancel: false,
+                low_latency_mic: true,
+            },
+            sr,
+        );
+        let mut zl = vec![0.0f32; 256];
+        let mut zr = vec![0.0f32; 256];
+        for _ in 0..100 {
+            zl.fill(0.0);
+            zr.fill(0.0);
+            af.process_block(&mut zl, &mut zr, None);
+        }
+        assert_eq!(
+            af.active_notches(),
+            0,
+            "active notches must decay cleanly when strength is lowered to 0.0"
+        );
     }
 }

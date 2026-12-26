@@ -6,7 +6,7 @@
 
 use crate::domain::models::{db_to_linear, VoiceEnhancerConfig};
 
-use super::biquad::{sanitize_sample, Biquad, BiquadCoefficients};
+use super::biquad::{fast_db_to_linear, fast_tanh, sanitize_sample, Biquad, BiquadCoefficients};
 
 fn exp_coeff_ms(ms: f32, sr: f32) -> f32 {
     let samples = (ms.max(0.5) / 1000.0 * sr.max(1.0)).max(1.0);
@@ -26,21 +26,22 @@ pub struct VoiceEnhancerProcessor {
     sub_env: f32,
     mid_env: f32,
     plosive_gain: f32,
-    // Breath detector (3.5 kHz band-pass vs broadband RMS)
+    // Breath detector (4.2 kHz band-pass vs broadband envelope)
     breath_bp: [Biquad; 2],
     breath_env: f32,
     broad_env: f32,
     breath_gain: f32,
+    breath_cut_gain: f32,
     // Tone shaping
     warmth_shelf: [Biquad; 2],
     presence_peak: [Biquad; 2],
     air_shelf: [Biquad; 2],
-    tone_active: bool,
     // Envelopes
     fast_att: f32,
     fast_rel: f32,
     breath_att: f32,
     breath_rel: f32,
+    last_config: Option<(VoiceEnhancerConfig, u32)>,
 }
 
 impl Default for VoiceEnhancerProcessor {
@@ -65,20 +66,26 @@ impl VoiceEnhancerProcessor {
             breath_env: 0.0,
             broad_env: 0.0,
             breath_gain: 1.0,
+            breath_cut_gain: 1.0,
             warmth_shelf: [Biquad::new(); 2],
             presence_peak: [Biquad::new(); 2],
             air_shelf: [Biquad::new(); 2],
-            tone_active: false,
             fast_att: 0.9,
             fast_rel: 0.99,
             breath_att: 0.95,
             breath_rel: 0.995,
+            last_config: None,
         };
         p.set_config(&VoiceEnhancerConfig::default(), sample_rate);
         p
     }
 
     pub fn set_config(&mut self, cfg: &VoiceEnhancerConfig, sample_rate: u32) {
+        if self.last_config == Some((*cfg, sample_rate)) {
+            return;
+        }
+        self.last_config = Some((*cfg, sample_rate));
+
         let sr = sample_rate.max(1) as f32;
         let clamp01 = |v: f32| {
             if v.is_finite() {
@@ -92,6 +99,7 @@ impl VoiceEnhancerProcessor {
         self.breath_control = clamp01(cfg.breath_control);
         self.warmth = clamp01(cfg.warmth);
         self.presence = clamp01(cfg.presence);
+        self.breath_cut_gain = db_to_linear(-12.0 * self.breath_control).clamp(0.2, 1.0);
 
         let sub = BiquadCoefficients::low_pass(160.0, 0.707, sr);
         let bp = BiquadCoefficients::band_pass(4_200.0, 0.9, sr);
@@ -105,19 +113,54 @@ impl VoiceEnhancerProcessor {
             self.presence_peak[i].set_coefficients(pres_c);
             self.air_shelf[i].set_coefficients(air_c);
         }
-        self.tone_active = self.warmth > 0.01 || self.presence > 0.01;
         self.fast_att = exp_coeff_ms(2.0, sr);
         self.fast_rel = exp_coeff_ms(65.0, sr);
         self.breath_att = exp_coeff_ms(8.0, sr);
         self.breath_rel = exp_coeff_ms(90.0, sr);
         if !self.enabled {
+            self.reset();
+            return;
+        }
+        if self.plosive_reduction <= 0.005 {
+            self.sub_env = 0.0;
+            self.mid_env = 0.0;
             self.plosive_gain = 1.0;
+            for b in &mut self.sub_lp {
+                b.reset();
+            }
+        }
+        if self.breath_control <= 0.005 {
+            self.breath_env = 0.0;
+            self.broad_env = 0.0;
             self.breath_gain = 1.0;
+            for b in &mut self.breath_bp {
+                b.reset();
+            }
+        }
+        if self.warmth <= 0.005 {
+            for b in &mut self.warmth_shelf {
+                b.reset();
+            }
+        }
+        if self.presence <= 0.005 {
+            for i in 0..2 {
+                self.presence_peak[i].reset();
+                self.air_shelf[i].reset();
+            }
         }
     }
 
     pub fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// True only when enabled with at least one enhancement knob above neutral.
+    pub fn is_active(&self) -> bool {
+        self.enabled
+            && (self.plosive_reduction > 0.005
+                || self.breath_control > 0.005
+                || self.warmth > 0.005
+                || self.presence > 0.005)
     }
 
     pub fn reset(&mut self) {
@@ -140,7 +183,7 @@ impl VoiceEnhancerProcessor {
     pub fn process_sample(&mut self, l: f32, r: f32) -> (f32, f32) {
         let mut l = sanitize_sample(l);
         let mut r = sanitize_sample(r);
-        if !self.enabled {
+        if !self.is_active() {
             return (l, r);
         }
 
@@ -164,13 +207,19 @@ impl VoiceEnhancerProcessor {
             };
             self.mid_env = sanitize_sample(c_mid * self.mid_env + (1.0 - c_mid) * mid_abs);
 
-            let pop_ratio = if self.sub_env > 0.04 {
-                ((self.sub_env - self.mid_env * 1.15) / self.sub_env.max(1e-6)).clamp(0.0, 1.0)
+            let onset = ((self.sub_env - 0.02) / 0.025).clamp(0.0, 1.0);
+            let pop_ratio = if onset > 0.0 {
+                onset
+                    * ((self.sub_env - self.mid_env * 1.15) / self.sub_env.max(1e-6))
+                        .clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            let target_pop_gain =
-                db_to_linear(-16.0 * self.plosive_reduction * pop_ratio).clamp(0.1, 1.0);
+            let target_pop_gain = if pop_ratio <= 0.0 {
+                1.0
+            } else {
+                fast_db_to_linear(-16.0 * self.plosive_reduction * pop_ratio).clamp(0.1, 1.0)
+            };
             let c_pg = if target_pop_gain < self.plosive_gain {
                 self.fast_att
             } else {
@@ -184,7 +233,7 @@ impl VoiceEnhancerProcessor {
             r = (r - sub_r) + sub_r * self.plosive_gain;
         }
 
-        // 2. Breath Control: trims quiet high-frequency unvoiced inhales while leaving loud vowels/speech alone.
+        // 2. Breath Control: smooth proportional attenuation on quiet HF unvoiced inhales.
         if self.breath_control > 0.005 {
             let bp = self.breath_bp[0]
                 .process(l)
@@ -197,18 +246,20 @@ impl VoiceEnhancerProcessor {
                 self.breath_rel
             };
             self.breath_env = sanitize_sample(cb * self.breath_env + (1.0 - cb) * bp);
-            self.broad_env = sanitize_sample(cb * self.broad_env + (1.0 - cb) * br);
-
-            // Breath window: broadband peak between ~ -50 dB (0.003) and ~ -22 dB (0.08),
-            // dominated by HF inhale energy (`breath_env` comparable to `broad_env`).
-            let is_breath_band = self.broad_env > 0.003
-                && self.broad_env < 0.09
-                && self.breath_env > self.broad_env * 0.28;
-            let target_bg = if is_breath_band {
-                db_to_linear(-12.0 * self.breath_control).clamp(0.2, 1.0)
+            let c_broad = if br > self.broad_env {
+                self.breath_att
             } else {
-                1.0
+                self.breath_rel
             };
+            self.broad_env = sanitize_sample(c_broad * self.broad_env + (1.0 - c_broad) * br);
+
+            let lo = ((self.broad_env - 0.002) / 0.003).clamp(0.0, 1.0);
+            let hi = ((0.10 - self.broad_env) / 0.04).clamp(0.0, 1.0);
+            let ratio = self.breath_env / self.broad_env.max(1e-6);
+            let hf = ((ratio - 0.24) / 0.16).clamp(0.0, 1.0);
+            let breath_amt = lo * hi * hf;
+            let target_bg = 1.0 - breath_amt * (1.0 - self.breath_cut_gain);
+
             let cg = if target_bg < self.breath_gain {
                 self.breath_att
             } else {
@@ -225,8 +276,8 @@ impl VoiceEnhancerProcessor {
             l = self.warmth_shelf[0].process(l);
             r = self.warmth_shelf[1].process(r);
             let sat_mix = self.warmth * 0.25;
-            l = l * (1.0 - sat_mix) + (l * 1.4).tanh() * sat_mix;
-            r = r * (1.0 - sat_mix) + (r * 1.4).tanh() * sat_mix;
+            l = l * (1.0 - sat_mix) + fast_tanh(l * 1.4) * sat_mix;
+            r = r * (1.0 - sat_mix) + fast_tanh(r * 1.4) * sat_mix;
         }
         if self.presence > 0.005 {
             l = self.air_shelf[0].process(self.presence_peak[0].process(l));
@@ -240,7 +291,7 @@ impl VoiceEnhancerProcessor {
     }
 
     pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32]) {
-        if !self.enabled {
+        if !self.is_active() {
             return;
         }
         for i in 0..left.len().min(right.len()) {
@@ -322,5 +373,96 @@ mod tests {
         ve.process_block(&mut breath_l, &mut breath_r);
         assert!(breath_l.iter().all(|s| s.is_finite()));
         assert!(rms(&breath_l[2_400..]) < in_rms * 0.85);
+    }
+
+    #[test]
+    fn smooth_breath_quiet_mic_plosive_and_inactive_reset() {
+        let sr = 48_000u32;
+
+        // 1. Smooth breath ramp: below 0.002 untouched, mid-ramp partially cut, full band cut deeply.
+        let breath_cfg = VoiceEnhancerConfig {
+            enabled: true,
+            plosive_reduction: 0.0,
+            breath_control: 1.0,
+            warmth: 0.0,
+            presence: 0.0,
+        };
+        let measure_breath_ratio = |amp: f32| -> f32 {
+            let mut ve = VoiceEnhancerProcessor::new(sr);
+            ve.set_config(&breath_cfg, sr);
+            let mut l: Vec<f32> = (0..24_000)
+                .map(|i| amp * (TAU * 4_200.0 * i as f32 / sr as f32).sin())
+                .collect();
+            let mut r = l.clone();
+            let in_rms = rms(&l[16_000..]);
+            ve.process_block(&mut l, &mut r);
+            rms(&l[16_000..]) / in_rms
+        };
+        let r_below = measure_breath_ratio(0.0015);
+        let r_mid = measure_breath_ratio(0.004);
+        let r_full = measure_breath_ratio(0.025);
+        assert!(r_below > 0.98, "below breath band: {r_below}");
+        assert!(
+            r_mid > 0.40 && r_mid < 0.85,
+            "mid-ramp breath should be smoothly intermediate, got {r_mid}"
+        );
+        assert!(r_full < 0.35, "full breath band should attenuate: {r_full}");
+
+        // 2. Quiet-mic plosive (sub_env < 0.04, above 0.02) still gets suppressed smoothly.
+        let mut quiet_pop = VoiceEnhancerProcessor::new(sr);
+        quiet_pop.set_config(
+            &VoiceEnhancerConfig {
+                enabled: true,
+                plosive_reduction: 1.0,
+                breath_control: 0.0,
+                warmth: 0.0,
+                presence: 0.0,
+            },
+            sr,
+        );
+        let mut ql: Vec<f32> = (0..9_600)
+            .map(|i| 0.042 * (TAU * 55.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let mut qr = ql.clone();
+        let q_in = rms(&ql[4_800..]);
+        quiet_pop.process_block(&mut ql, &mut qr);
+        assert!(
+            rms(&ql[4_800..]) < q_in * 0.80,
+            "quiet-mic 55 Hz plosive should be attenuated: out={} vs in={}",
+            rms(&ql[4_800..]),
+            q_in
+        );
+
+        // 3. Enabled with all 0 knobs is inactive; disabling resets filter state cleanly.
+        let mut ve = VoiceEnhancerProcessor::new(sr);
+        ve.set_config(
+            &VoiceEnhancerConfig {
+                enabled: true,
+                plosive_reduction: 0.0,
+                breath_control: 0.0,
+                warmth: 0.0,
+                presence: 0.0,
+            },
+            sr,
+        );
+        assert!(!ve.is_active());
+
+        let active_cfg = VoiceEnhancerConfig {
+            enabled: true,
+            plosive_reduction: 0.6,
+            breath_control: 0.5,
+            warmth: 0.7,
+            presence: 0.6,
+        };
+        ve.set_config(&active_cfg, sr);
+        assert!(ve.is_active());
+        let mut l = vec![0.4f32; 512];
+        let mut r = vec![-0.4f32; 512];
+        ve.process_block(&mut l, &mut r);
+
+        ve.set_config(&VoiceEnhancerConfig::default(), sr);
+        assert!(!ve.is_active());
+        ve.set_config(&active_cfg, sr);
+        assert_eq!(ve.process_sample(0.0, 0.0), (0.0, 0.0));
     }
 }

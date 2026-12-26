@@ -5,9 +5,11 @@
 //! `noise_floor_db` so room/fan noise never swells during pauses, and smoothly slews gain inside
 //! `[-max_cut_db, +max_boost_db]`.
 
-use crate::domain::models::{db_to_linear, linear_to_db, AutoGainConfig};
+use crate::domain::models::{db_to_linear, AutoGainConfig};
 
-use super::biquad::{sanitize_sample, Biquad, BiquadCoefficients};
+use super::biquad::{
+    fast_db_to_linear, fast_linear_to_db, sanitize_sample, Biquad, BiquadCoefficients,
+};
 
 fn exp_coeff_ms(ms: f32, sample_rate: f32) -> f32 {
     let samples = (ms.max(1.0) / 1000.0 * sample_rate.max(1.0)).max(1.0);
@@ -22,6 +24,7 @@ pub struct AutoGainProcessor {
     max_boost_db: f32,
     max_cut_db: f32,
     noise_floor_db: f32,
+    noise_floor_sq: f32,
     attack_coeff: f32,
     release_coeff: f32,
     rms_coeff: f32,
@@ -50,6 +53,7 @@ impl AutoGainProcessor {
             max_boost_db: 18.0,
             max_cut_db: 12.0,
             noise_floor_db: -52.0,
+            noise_floor_sq: db_to_linear(-52.0).powi(2),
             attack_coeff: 0.99,
             release_coeff: 0.999,
             rms_coeff: 0.999,
@@ -71,10 +75,28 @@ impl AutoGainProcessor {
         let sr = sample_rate.max(1) as f32;
         let was_enabled = self.enabled;
         self.enabled = cfg.enabled;
-        self.target_db = cfg.target_lufs.clamp(-30.0, -6.0);
-        self.max_boost_db = cfg.max_boost_db.clamp(0.0, 30.0);
-        self.max_cut_db = cfg.max_cut_db.clamp(0.0, 24.0);
-        self.noise_floor_db = cfg.noise_floor_db.clamp(-80.0, -25.0);
+        self.target_db = if cfg.target_lufs.is_finite() {
+            cfg.target_lufs.clamp(-30.0, -6.0)
+        } else {
+            -18.0
+        };
+        self.max_boost_db = if cfg.max_boost_db.is_finite() {
+            cfg.max_boost_db.clamp(0.0, 30.0)
+        } else {
+            18.0
+        };
+        self.max_cut_db = if cfg.max_cut_db.is_finite() {
+            cfg.max_cut_db.clamp(0.0, 24.0)
+        } else {
+            12.0
+        };
+        self.noise_floor_db = if cfg.noise_floor_db.is_finite() {
+            cfg.noise_floor_db.clamp(-80.0, -25.0)
+        } else {
+            -52.0
+        };
+        let nf_lin = db_to_linear(self.noise_floor_db);
+        self.noise_floor_sq = nf_lin * nf_lin;
 
         // Higher `speed` tracks phrases faster; slower `speed` acts like a broadcast leveller.
         let sp = if cfg.speed.is_finite() {
@@ -98,8 +120,7 @@ impl AutoGainProcessor {
         self.k_shelf_r.set_coefficients(shelf);
 
         if !self.enabled {
-            self.gain_db = 0.0;
-            self.gain_linear = 1.0;
+            self.reset();
         } else if !was_enabled {
             self.env_sq = 0.0;
             self.fast_env_sq = 0.0;
@@ -151,13 +172,12 @@ impl AutoGainProcessor {
             sanitize_sample(self.rms_coeff * self.env_sq + (1.0 - self.rms_coeff) * inst_sq);
         self.fast_env_sq =
             sanitize_sample(self.fast_coeff * self.fast_env_sq + (1.0 - self.fast_coeff) * inst_sq);
-        let rms_lin = self.env_sq.max(0.0).sqrt();
-        let rms_db = linear_to_db(rms_lin);
-        let fast_db = linear_to_db(self.fast_env_sq.max(0.0).sqrt());
 
         // Freeze immediately when speech stops (fast detector < noise floor) so trailing RMS decay
         // between words never gets mistaken for quiet speech and pumped louder.
-        if fast_db >= self.noise_floor_db && rms_db >= self.noise_floor_db {
+        // Comparing squared envelopes directly avoids all transcendentals below the noise floor.
+        if self.fast_env_sq >= self.noise_floor_sq && self.env_sq >= self.noise_floor_sq {
+            let rms_db = 0.5 * fast_linear_to_db(self.env_sq);
             let desired_db = (self.target_db - rms_db).clamp(-self.max_cut_db, self.max_boost_db);
             let coef = if desired_db < self.gain_db {
                 self.attack_coeff
@@ -166,11 +186,7 @@ impl AutoGainProcessor {
             };
             self.gain_db = (coef * self.gain_db + (1.0 - coef) * desired_db)
                 .clamp(-self.max_cut_db, self.max_boost_db);
-            self.gain_linear = if self.gain_db <= 0.0 {
-                db_to_linear(self.gain_db)
-            } else {
-                10.0_f32.powf(self.gain_db / 20.0)
-            };
+            self.gain_linear = fast_db_to_linear(self.gain_db);
         }
 
         (

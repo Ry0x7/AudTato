@@ -14,6 +14,14 @@ use super::biquad::{sanitize_sample, Biquad, BiquadCoefficients};
 
 pub const FRAME_SIZE: usize = DenoiseState::FRAME_SIZE;
 const PCM_SCALE: f32 = 32_768.0;
+/// Difference threshold (> ~ -96 dBFS in `PCM_SCALE`) so 1-LSB dual-mono mic jitter stays mono.
+const STEREO_DIFF_THRESH: f32 = 0.5;
+/// Consecutive mono frames (~160 ms at 48 kHz) before releasing the right-channel RNNoise pass.
+const MONO_RECOVER_FRAMES: u16 = 16;
+/// Peak threshold (< ~ -110 dBFS in `PCM_SCALE`) for deep-silence RNNoise skip.
+const SILENCE_PEAK_THRESH: f32 = 0.1;
+/// Consecutive deep-silence frames required so overlap-add tail drains before skipping RNNoise.
+const SILENCE_SKIP_STREAK: u8 = 3;
 
 #[derive(Clone)]
 struct NoiseSuppressorBuffers {
@@ -30,9 +38,12 @@ struct NoiseSuppressorBuffers {
     prev_in_lp: [f32; 2],
     prev_wet: [f32; 2],
     half_phase: bool,
-    /// Once true stereo input has been observed, always advance both RNN states so silent gaps
-    /// never desynchronize the right channel's hidden state.
+    /// True while processing independent L/R channels; clears after `MONO_RECOVER_FRAMES` mono frames.
     stereo_seen: bool,
+    mono_streak: u16,
+    silent_frame_streak: u8,
+    st_r_ran: bool,
+    st_r_needs_prime: bool,
 }
 
 impl NoiseSuppressorBuffers {
@@ -57,9 +68,39 @@ impl NoiseSuppressorBuffers {
             prev_wet: [0.0; 2],
             half_phase: false,
             stereo_seen: false,
+            mono_streak: 0,
+            silent_frame_streak: 0,
+            st_r_ran: false,
+            st_r_needs_prime: false,
         });
         buf.prime();
         buf
+    }
+
+    fn clear_realtime(&mut self) {
+        for ch in &mut self.input {
+            ch.fill(0.0);
+        }
+        for ch in &mut self.wet {
+            ch.fill(0.0);
+        }
+        for ch in &mut self.dry {
+            ch.fill(0.0);
+        }
+        self.pos = 0;
+        self.dry_pos = 0;
+        for b in self.lp_in.iter_mut().chain(self.lp_out.iter_mut()) {
+            b.reset();
+        }
+        self.prev_in_lp = [0.0; 2];
+        self.prev_wet = [0.0; 2];
+        self.half_phase = false;
+        self.stereo_seen = false;
+        self.mono_streak = 0;
+        self.silent_frame_streak = 0;
+        self.st_r_ran = false;
+        self.st_r_needs_prime = false;
+        self.prime();
     }
 
     fn prime(&mut self) {
@@ -74,13 +115,64 @@ impl NoiseSuppressorBuffers {
         let [in_l, in_r] = &self.input;
         let [wet_l, wet_r] = &mut self.wet;
         let [st_l, st_r] = &mut self.states;
-        st_l.process_frame(wet_l, in_l);
-        if !self.stereo_seen && in_l == in_r {
-            // Pure mono (or mono-summed mic) stream: skip the second network pass.
-            wet_r.copy_from_slice(wet_l);
+
+        let mut peak = 0.0f32;
+        let mut stereo_diff = false;
+        for (&l, &r) in in_l.iter().zip(in_r) {
+            peak = peak.max(l.abs().max(r.abs()));
+            if (l - r).abs() > STEREO_DIFF_THRESH {
+                stereo_diff = true;
+            }
+        }
+
+        if peak < SILENCE_PEAK_THRESH {
+            self.silent_frame_streak = self.silent_frame_streak.saturating_add(1);
+            if self.silent_frame_streak >= SILENCE_SKIP_STREAK {
+                wet_l.fill(0.0);
+                wet_r.fill(0.0);
+                if self.st_r_ran {
+                    self.st_r_needs_prime = true;
+                }
+                if !stereo_diff {
+                    self.mono_streak = self.mono_streak.saturating_add(1);
+                    if self.mono_streak >= MONO_RECOVER_FRAMES {
+                        self.stereo_seen = false;
+                    }
+                }
+                return;
+            }
         } else {
+            self.silent_frame_streak = 0;
+        }
+
+        let was_stereo = self.stereo_seen;
+        if stereo_diff {
+            self.mono_streak = 0;
             self.stereo_seen = true;
+        } else {
+            self.mono_streak = self.mono_streak.saturating_add(1);
+            if self.mono_streak >= MONO_RECOVER_FRAMES {
+                self.stereo_seen = false;
+            }
+        }
+
+        st_l.process_frame(wet_l, in_l);
+        if self.stereo_seen {
+            if !was_stereo && self.st_r_needs_prime {
+                // Zero-allocation flush of stale right-channel overlap-add state before stereo resumes.
+                let mut scratch = [0.0; FRAME_SIZE];
+                let silence = [0.0; FRAME_SIZE];
+                st_r.process_frame(&mut scratch, &silence);
+                st_r.process_frame(&mut scratch, &silence);
+                self.st_r_needs_prime = false;
+            }
             st_r.process_frame(wet_r, in_r);
+            self.st_r_ran = true;
+        } else {
+            if self.st_r_ran {
+                self.st_r_needs_prime = true;
+            }
+            wet_r.copy_from_slice(wet_l);
         }
     }
 }
@@ -126,13 +218,24 @@ impl NoiseSuppressor {
     }
 
     pub fn set_sample_rate(&mut self, sample_rate: u32) {
-        self.sample_rate_ok = matches!(sample_rate, 48_000 | 96_000);
-        self.ratio_2x = sample_rate == 96_000;
+        let new_ok = matches!(sample_rate, 48_000 | 96_000);
+        let new_2x = sample_rate == 96_000;
+        if new_ok == self.sample_rate_ok && new_2x == self.ratio_2x {
+            return;
+        }
+        self.sample_rate_ok = new_ok;
+        self.ratio_2x = new_2x;
+        if !self.sample_rate_ok {
+            self.buffers = None;
+        } else if self.enabled {
+            self.buffers = Some(NoiseSuppressorBuffers::new_primed());
+        }
     }
 
-    /// Active at 48 kHz (native RNNoise rate) and 96 kHz (via anti-aliased 2:1 resampler).
+    /// Active at 48 kHz (native RNNoise rate) and 96 kHz (via anti-aliased 2:1 resampler)
+    /// whenever enabled with non-zero strength.
     pub fn is_active(&self) -> bool {
-        self.enabled && self.sample_rate_ok
+        self.enabled && self.sample_rate_ok && self.strength > 1e-4
     }
 
     /// Latency in samples while active.
@@ -153,7 +256,7 @@ impl NoiseSuppressor {
         } else {
             0.0
         };
-        if config.enabled {
+        if config.enabled && self.sample_rate_ok {
             if self.buffers.is_none() {
                 self.buffers = Some(NoiseSuppressorBuffers::new_primed());
             }
@@ -162,8 +265,15 @@ impl NoiseSuppressor {
         }
     }
 
+    /// Zero-allocation state clear for real-time idle transitions (preserves allocated buffers).
+    pub fn clear_realtime(&mut self) {
+        if let Some(buf) = self.buffers.as_mut() {
+            buf.clear_realtime();
+        }
+    }
+
     pub fn reset(&mut self) {
-        if self.enabled {
+        if self.enabled && self.sample_rate_ok {
             self.buffers = Some(NoiseSuppressorBuffers::new_primed());
         } else {
             self.buffers = None;
@@ -337,5 +447,121 @@ mod tests {
             atten_db < -8.0,
             "expected 96kHz white noise attenuation, got {atten_db:.1} dB"
         );
+    }
+
+    #[test]
+    fn zero_strength_is_inactive_and_bit_exact_passthrough() {
+        let mut ns = NoiseSuppressor::new(48_000);
+        ns.set_config(&NoiseSuppressionConfig {
+            enabled: true,
+            strength: 0.0,
+        });
+        assert!(!ns.is_active());
+        assert_eq!(ns.latency_samples(), 0);
+        let mut l = vec![0.25f32; FRAME_SIZE];
+        let mut r = vec![-0.15f32; FRAME_SIZE];
+        let orig_l = l.clone();
+        let orig_r = r.clone();
+        ns.process_block(&mut l, &mut r);
+        assert_eq!(l, orig_l);
+        assert_eq!(r, orig_r);
+    }
+
+    #[test]
+    fn stereo_latch_ignores_lsb_jitter_and_recovers_to_mono_after_16_frames() {
+        let mut ns = NoiseSuppressor::new(48_000);
+        ns.set_config(&NoiseSuppressionConfig {
+            enabled: true,
+            strength: 1.0,
+        });
+
+        // Sub -96 dBFS dual-mono jitter (1e-5 ~= 0.33 in PCM_SCALE < 0.5) must NOT trigger stereo.
+        let mut l = vec![0.2f32; FRAME_SIZE];
+        let mut r = vec![0.2f32 + 1e-5; FRAME_SIZE];
+        ns.process_block(&mut l, &mut r);
+        assert!(!ns.buffers.as_ref().unwrap().stereo_seen);
+
+        // True stereo latches stereo_seen = true.
+        let mut sl = vec![0.3f32; FRAME_SIZE];
+        let mut sr = vec![-0.3f32; FRAME_SIZE];
+        ns.process_block(&mut sl, &mut sr);
+        assert!(ns.buffers.as_ref().unwrap().stereo_seen);
+
+        // 15 mono frames keep stereo_seen = true; the 16th clears it back to mono.
+        for frame in 0..16 {
+            let mut ml = vec![0.2f32; FRAME_SIZE];
+            let mut mr = ml.clone();
+            ns.process_block(&mut ml, &mut mr);
+            if frame < 15 {
+                assert!(ns.buffers.as_ref().unwrap().stereo_seen);
+            } else {
+                assert!(!ns.buffers.as_ref().unwrap().stereo_seen);
+            }
+        }
+
+        // Resuming true stereo later stays finite and re-engages right channel cleanly.
+        let mut rl = vec![0.25f32; FRAME_SIZE];
+        let mut rr = vec![-0.25f32; FRAME_SIZE];
+        ns.process_block(&mut rl, &mut rr);
+        assert!(ns.buffers.as_ref().unwrap().stereo_seen);
+        assert!(rl.iter().chain(&rr).all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn deep_silence_skips_rnnoise_after_tail_and_resets_on_signal() {
+        let mut ns = NoiseSuppressor::new(48_000);
+        ns.set_config(&NoiseSuppressionConfig {
+            enabled: true,
+            strength: 1.0,
+        });
+
+        // Feed 4 frames of near-zero noise (< 0.1 in PCM_SCALE = ~3e-6 linear).
+        for _ in 0..4 {
+            let mut l = vec![1e-6f32; FRAME_SIZE];
+            let mut r = vec![1e-6f32; FRAME_SIZE];
+            ns.process_block(&mut l, &mut r);
+        }
+        let buf = ns.buffers.as_ref().unwrap();
+        assert!(buf.silent_frame_streak >= SILENCE_SKIP_STREAK);
+        assert!(buf.wet[0].iter().chain(&buf.wet[1]).all(|&x| x == 0.0));
+
+        // Non-silent frame resets streak immediately.
+        let mut l = vec![0.2f32; FRAME_SIZE];
+        let mut r = vec![0.2f32; FRAME_SIZE];
+        ns.process_block(&mut l, &mut r);
+        assert_eq!(ns.buffers.as_ref().unwrap().silent_frame_streak, 0);
+    }
+
+    #[test]
+    fn sample_rate_switches_reset_or_free_buffers_cleanly() {
+        let mut ns = NoiseSuppressor::new(48_000);
+        ns.set_config(&NoiseSuppressionConfig {
+            enabled: true,
+            strength: 0.85,
+        });
+        let mut l = vec![0.2f32; 100];
+        let mut r = vec![-0.2f32; 100];
+        ns.process_block(&mut l, &mut r);
+        assert_eq!(ns.buffers.as_ref().unwrap().pos, 100);
+
+        // Same rate is a no-op (preserves ring pos).
+        ns.set_sample_rate(48_000);
+        assert_eq!(ns.buffers.as_ref().unwrap().pos, 100);
+
+        // 48 -> 96 kHz resets buffers cleanly (no stale ring/biquad state).
+        ns.set_sample_rate(96_000);
+        assert!(ns.is_active());
+        assert_eq!(ns.buffers.as_ref().unwrap().pos, 0);
+        assert_eq!(ns.buffers.as_ref().unwrap().dry_pos, 0);
+
+        // Unsupported 44.1 kHz frees buffers.
+        ns.set_sample_rate(44_100);
+        assert!(!ns.is_active());
+        assert!(ns.buffers.is_none());
+
+        // Switching back to 48 kHz while enabled reallocates primed buffers.
+        ns.set_sample_rate(48_000);
+        assert!(ns.is_active());
+        assert!(ns.buffers.is_some());
     }
 }

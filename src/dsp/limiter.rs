@@ -44,7 +44,11 @@ impl Limiter {
             sample_rate
         } as f32;
         self.enabled = cfg.enabled;
-        let ceiling = db_to_linear(cfg.ceiling_db);
+        let ceiling = if cfg.ceiling_db.is_finite() {
+            db_to_linear(cfg.ceiling_db.clamp(-60.0, 12.0))
+        } else {
+            1.0
+        };
         self.ceiling_linear = if ceiling > 0.0 { ceiling } else { 1.0 };
         self.release_coeff = time_coeff(cfg.release_ms, sr);
         if !self.enabled {
@@ -91,6 +95,10 @@ impl Limiter {
     }
 
     pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+        if !self.enabled {
+            self.gain = 1.0;
+            return;
+        }
         for i in 0..left.len().min(right.len()) {
             let (l, r) = self.process_sample(left[i], right[i]);
             left[i] = l;
