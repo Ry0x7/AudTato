@@ -1,0 +1,26 @@
+name: Temp pictures of the app
+on:
+  push:
+    branches: [temp/look-check]
+permissions:
+  contents: read
+jobs:
+  look:
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [main]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: tools }
+      - uses: actions/checkout@v4
+        with: { path: app, ref: "${{ matrix.ref }}" }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: app, key: look, save-if: "${{ matrix.ref == 'main' }}" }
+      - run: cargo build -j 4
+        working-directory: app
+      - shell: pwsh
+        run: ./tools/temp/look.ps1
