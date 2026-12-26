@@ -458,6 +458,8 @@ fn run() -> audtato::Result<()> {
         .name("audtato-api".to_owned())
         .spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("audtato-api-worker")
                 .enable_all()
                 .build()
             {

@@ -236,6 +236,7 @@ impl WindowsWindowInner {
                 .set(self.state.callbacks.request_frame.take());
             return Some(0);
         }
+        self.wake_vsync();
 
         let width = lparam.loword().max(1) as i32;
         let height = lparam.hiword().max(1) as i32;
@@ -823,6 +824,7 @@ impl WindowsWindowInner {
         // (especially the Alt key) because Windows doesn't always send key-up events to
         // windows that have lost focus.
         if activated {
+            self.wake_vsync();
             this.state.last_reported_modifiers.set(None);
             this.state.last_reported_capslock.set(None);
 
@@ -1286,7 +1288,16 @@ impl WindowsWindowInner {
         wparam: WPARAM,
     ) -> Option<isize> {
         self.report_visibility();
-        if wparam.0 == 1 {
+        if wparam.0 != 0 {
+            self.wake_vsync();
+            // `WM_SHOWWINDOW` can fire before `WS_VISIBLE` is set; wake again on the next
+            // message-loop turn so `SW_SHOWNOACTIVATE` restores cannot stay parked.
+            let this = self.clone();
+            self.executor
+                .spawn(async move {
+                    this.wake_vsync();
+                })
+                .detach();
             self.draw_window(handle, false);
         }
         None

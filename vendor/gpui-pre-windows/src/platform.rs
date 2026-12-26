@@ -14,7 +14,7 @@ use anyhow::{Context as _, Result, anyhow};
 use futures::channel::oneshot::Receiver;
 use gpui_util::{ResultExt, get_powershell, new_std_command};
 use itertools::Itertools;
-use parking_lot::RwLock;
+use parking_lot::{Condvar, Mutex, RwLock};
 use smallvec::SmallVec;
 use windows::{
     UI::ViewManagement::UISettings,
@@ -39,9 +39,9 @@ use crate::*;
 use gpui::*;
 use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow};
 
-/// How often to look for a window coming back on screen. A window draws once by itself when it is
-/// shown, so this only delays the frames after that one.
-const OFF_SCREEN_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+/// Fallback check interval only while a window is shown & unminimized but DWM-cloaked
+/// (e.g. on another virtual desktop, where Windows sends no uncloak message).
+const CLOAKED_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
 
 struct TrackedWindow {
     handle: SafeHwnd,
@@ -85,6 +85,8 @@ pub struct WindowsPlatform {
 pub(crate) struct WindowsPlatformInner {
     state: WindowsPlatformState,
     raw_window_handles: std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
+    /// Event-driven wake signal for `VSyncProvider` when all windows are hidden/minimized.
+    vsync_wake: Arc<(Mutex<u64>, Condvar)>,
     // The below members will never change throughout the entire lifecycle of the app.
     validation_number: usize,
     main_receiver: PriorityQueueReceiver<RunnableVariant>,
@@ -460,9 +462,10 @@ impl WindowsPlatform {
     /// Stops vsync and releases the graphics session. No window may be open.
     fn detach_gpu(&self) {
         if let Some(stop) = self.vsync_stop.borrow_mut().take() {
-            // Not joined: the thread can be sending this thread a message. It exits after its
-            // next vsync, and drops its reference to the devices then.
+            // Not joined: the thread can be sending this thread a message. Wake it so it exits
+            // immediately if parked off-screen, or after its next vsync otherwise.
             stop.store(true, Ordering::Release);
+            self.inner.wake_vsync();
         }
         self.inner.state.graphics.borrow_mut().take();
     }
@@ -472,35 +475,93 @@ impl WindowsPlatform {
         *self.vsync_stop.borrow_mut() = Some(stop.clone());
         let validation_number = self.inner.validation_number;
         let all_windows = Arc::downgrade(&self.raw_window_handles);
+        let vsync_wake = Arc::clone(&self.inner.vsync_wake);
 
         std::thread::Builder::new()
             .name("VSyncProvider".to_owned())
             .spawn(move || {
                 let vsync_provider = VSyncProvider::new();
-                // AudTato change: with nothing on screen, check a few times a second instead of
-                // on every screen refresh. See README.md in this folder.
+                // AudTato change: park on a condvar while all windows are hidden/minimized
+                // (0 wakes/sec in tray) and fall back to 200 ms only while DWM-cloaked.
+                // See README.md in this folder.
                 let mut on_screen = true;
+                let mut any_cloaked = false;
+                let mut last_generation = *vsync_wake.0.lock();
                 loop {
                     let signal_source = if on_screen {
                         vsync_provider.wait_for_vsync()
                     } else {
-                        std::thread::sleep(OFF_SCREEN_CHECK_INTERVAL);
+                        let (lock, cvar) = &*vsync_wake;
+                        let mut guard = lock.lock();
+                        if !stop.load(Ordering::Acquire) && *guard == last_generation {
+                            if any_cloaked {
+                                cvar.wait_for(&mut guard, CLOAKED_CHECK_INTERVAL);
+                            } else {
+                                cvar.wait(&mut guard);
+                            }
+                        }
                         gpui::FrameRequestSource::LocalSchedule
                     };
-                    let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
                     if stop.load(Ordering::Acquire) {
                         break;
-                    }
-                    if let Err(err) = device_monitor() {
-                        panic!("Device lost: {err}");
                     }
                     let Some(all_windows) = all_windows.upgrade() else {
                         break;
                     };
+
+                    // Snapshot the generation BEFORE inspecting HWNDs so any wake posted during
+                    // the scan prevents a lost-wakeup park on the next iteration.
+                    last_generation = *vsync_wake.0.lock();
+
+                    // Check presentability before touching frame timestamps or D3D11 so
+                    // hidden/minimized/cloaked states execute zero GPU/DWM health work.
+                    let mut scan_on_screen = false;
+                    let mut scan_any_cloaked = false;
+                    {
+                        let windows = all_windows.read();
+                        for hwnd in windows.iter() {
+                            match window_presentability(hwnd.as_raw()) {
+                                WindowPresentability::Presentable => scan_on_screen = true,
+                                WindowPresentability::Cloaked => scan_any_cloaked = true,
+                                WindowPresentability::HiddenOrMinimized => {}
+                            }
+                        }
+                        if !scan_on_screen {
+                            for hwnd in windows.iter() {
+                                if hwnd.presentable.swap(false, Ordering::Relaxed) {
+                                    unsafe {
+                                        PostMessageW(
+                                            Some(hwnd.as_raw()),
+                                            WM_GPUI_PRESENTABILITY_CHANGED,
+                                            WPARAM(validation_number),
+                                            LPARAM(0),
+                                        )
+                                    }
+                                    .log_err();
+                                }
+                                hwnd.frame_signal.take();
+                            }
+                            on_screen = false;
+                            any_cloaked = scan_any_cloaked;
+                            continue;
+                        }
+                    }
+
+                    let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
+                    if let Err(err) = device_monitor() {
+                        panic!("Device lost: {err}");
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+
                     on_screen = false;
+                    any_cloaked = false;
                     for hwnd in all_windows.read().iter() {
-                        let presentable = is_window_presentable(hwnd.as_raw());
+                        let state = window_presentability(hwnd.as_raw());
+                        let presentable = state == WindowPresentability::Presentable;
                         on_screen |= presentable;
+                        any_cloaked |= state == WindowPresentability::Cloaked;
                         if hwnd.presentable.swap(presentable, Ordering::Relaxed) != presentable {
                             unsafe {
                                 PostMessageW(
@@ -801,6 +862,7 @@ impl Platform for WindowsPlatform {
             frame_signal: window.state.frame_signal.clone(),
             presentable: AtomicBool::new(false),
         });
+        self.inner.wake_vsync();
 
         Ok(Box::new(window))
     }
@@ -1203,6 +1265,7 @@ impl WindowsPlatformInner {
         Ok(Rc::new(Self {
             state,
             raw_window_handles: context.raw_window_handles.clone(),
+            vsync_wake: Arc::new((Mutex::new(0), Condvar::new())),
             dispatcher: context
                 .dispatcher
                 .as_ref()
@@ -1214,6 +1277,13 @@ impl WindowsPlatformInner {
                 .take()
                 .context("missing main receiver")?,
         }))
+    }
+
+    pub(crate) fn wake_vsync(&self) {
+        let (lock, cvar) = &*self.vsync_wake;
+        let mut generation = lock.lock();
+        *generation = generation.wrapping_add(1);
+        cvar.notify_all();
     }
 
     fn window_from_hwnd(&self, hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
@@ -1530,6 +1600,7 @@ impl Drop for WindowsPlatform {
     fn drop(&mut self) {
         if let Some(stop) = self.vsync_stop.borrow_mut().take() {
             stop.store(true, Ordering::Release);
+            self.inner.wake_vsync();
         }
         unsafe {
             if let Some(notification) = self.suspend_resume_notification.borrow_mut().take() {

@@ -254,6 +254,24 @@ impl WsEnvelope {
     }
 }
 
+/// Borrowed zero-DOM WebSocket frame matching [`WsEnvelope::meter`] (`{"type":"meter","data":...}`).
+#[derive(Serialize)]
+struct MeterWsFrame<'a> {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    data: &'a MeterSnapshot,
+}
+
+/// Serializes a `meter` WebSocket frame directly to JSON without allocating an intermediate
+/// `serde_json::Value` DOM tree.
+pub fn serialize_meter_ws_frame(snapshot: &MeterSnapshot) -> String {
+    serde_json::to_string(&MeterWsFrame {
+        msg_type: "meter",
+        data: snapshot,
+    })
+    .unwrap_or_else(|_| "{}".to_owned())
+}
+
 /// Builds the `{code, message, field}` object shared by HTTP and WS errors.
 pub fn error_body(error: &AudTatoError) -> Value {
     json!({
@@ -261,4 +279,55 @@ pub fn error_body(error: &AudTatoError) -> Value {
         "message": error.to_string(),
         "field": error.field(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::models::{ChannelMeter, MeterReading, MixMeter, SpectrumData};
+    use uuid::Uuid;
+
+    #[test]
+    fn direct_meter_ws_frame_matches_ws_envelope_meter_schema() {
+        let reading = MeterReading {
+            peak_left_db: -6.5,
+            peak_right_db: -8.25,
+            rms_left_db: -14.0,
+            rms_right_db: -15.5,
+            clipping: false,
+            gate_open: true,
+            comp_gain_reduction_db: -2.5,
+            agc_gain_db: 1.75,
+            duck_gain_reduction_db: -4.0,
+        };
+        let snapshot = MeterSnapshot {
+            timestamp_ms: 123_456,
+            active: true,
+            channels: vec![ChannelMeter {
+                channel_id: ChannelId(Uuid::new_v4()),
+                reading,
+            }],
+            monitor_master: reading,
+            stream_master: MeterReading::default(),
+            custom_mix_meters: vec![MixMeter {
+                mix_id: Uuid::new_v4(),
+                reading,
+            }],
+            master_spectrum: SpectrumData::default(),
+            selected_spectrum: SpectrumData::default(),
+            system_paused: true,
+        };
+
+        let direct_json = serialize_meter_ws_frame(&snapshot);
+        let expected_envelope = WsEnvelope::meter(&snapshot);
+
+        let parsed_envelope: WsEnvelope =
+            serde_json::from_str(&direct_json).expect("direct frame parses as WsEnvelope");
+        assert_eq!(parsed_envelope, expected_envelope);
+
+        let direct_val: Value =
+            serde_json::from_str(&direct_json).expect("direct frame is valid JSON");
+        let expected_val: Value = serde_json::to_value(&expected_envelope).unwrap();
+        assert_eq!(direct_val, expected_val);
+    }
 }
