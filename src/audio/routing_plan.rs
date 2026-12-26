@@ -337,7 +337,8 @@ pub(crate) enum CaptureDecision {
 pub(crate) struct CaptureClaimSet {
     loopback_devices: HashSet<String>,
     system_loopback_claimed: bool,
-    /// Another app plays one of AudTato's outputs back (see `voicemeeter_is_audible`).
+    /// Another app plays one of AudTato's outputs back
+    /// (see `external_mixer_is_audible_for_providers`).
     outputs_replayed: bool,
     app_stems: HashSet<String>,
 }
@@ -479,6 +480,141 @@ pub(crate) fn slot_is_unresolved(
     suppressed_duplicate: bool,
 ) -> bool {
     !has_stream && !suppressed_duplicate && *source != AudioSource::None
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VbCableLane {
+    Base,
+    A,
+    B,
+    C,
+    D,
+    HiFi,
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn vb_cable_capture_lane(lower: &str) -> Option<VbCableLane> {
+    if lower.contains("hi-fi cable output") || lower.contains("hifi cable output") {
+        Some(VbCableLane::HiFi)
+    } else if lower.contains("cable-a output") || lower.contains("cable a output") {
+        Some(VbCableLane::A)
+    } else if lower.contains("cable-b output") || lower.contains("cable b output") {
+        Some(VbCableLane::B)
+    } else if lower.contains("cable-c output") || lower.contains("cable c output") {
+        Some(VbCableLane::C)
+    } else if lower.contains("cable-d output") || lower.contains("cable d output") {
+        Some(VbCableLane::D)
+    } else if lower.contains("cable output") {
+        Some(VbCableLane::Base)
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn vb_cable_render_lane(lower: &str) -> Option<VbCableLane> {
+    if lower.contains("hi-fi cable input") || lower.contains("hifi cable input") {
+        Some(VbCableLane::HiFi)
+    } else if lower.contains("cable-a input")
+        || lower.contains("cable a input")
+        || lower.contains("cable-a in 16")
+    {
+        Some(VbCableLane::A)
+    } else if lower.contains("cable-b input")
+        || lower.contains("cable b input")
+        || lower.contains("cable-b in 16")
+    {
+        Some(VbCableLane::B)
+    } else if lower.contains("cable-c input")
+        || lower.contains("cable c input")
+        || lower.contains("cable-c in 16")
+    {
+        Some(VbCableLane::C)
+    } else if lower.contains("cable-d input")
+        || lower.contains("cable d input")
+        || lower.contains("cable-d in 16")
+    {
+        Some(VbCableLane::D)
+    } else if lower.contains("cable input") || lower.contains("cable in 16") {
+        Some(VbCableLane::Base)
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoicemeeterCaptureKind {
+    VaioLane(u8),
+    BusOut,
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn voicemeeter_capture_kind(lower: &str) -> Option<VoicemeeterCaptureKind> {
+    if !lower.contains("voicemeeter") {
+        return None;
+    }
+    let has_out_word = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == "out" || tok == "output");
+    if !has_out_word {
+        return None;
+    }
+    if lower.contains("voicemeeter vaio3 output") {
+        Some(VoicemeeterCaptureKind::VaioLane(3))
+    } else if lower.contains("voicemeeter aux output") {
+        Some(VoicemeeterCaptureKind::VaioLane(2))
+    } else if lower.contains("voicemeeter output") {
+        Some(VoicemeeterCaptureKind::VaioLane(1))
+    } else if lower.contains("voicemeeter out") {
+        Some(VoicemeeterCaptureKind::BusOut)
+    } else if lower.contains("vaio3") {
+        Some(VoicemeeterCaptureKind::VaioLane(3))
+    } else if lower.contains("aux") {
+        Some(VoicemeeterCaptureKind::VaioLane(2))
+    } else {
+        None
+    }
+}
+
+/// True when capturing `capture_name` would directly feed back one of AudTato's active
+/// render outputs (`output_names`) via a VB-Cable twin, Voicemeeter twin, or sound-card
+/// hardware loopback (`Stereo Mix` / `What U Hear` / `Wave Out Mix`).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn capture_device_feedbacks_output(capture_name: &str, output_names: &[String]) -> bool {
+    if output_names.is_empty() {
+        return false;
+    }
+    let lower = capture_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower.contains("stereo mix")
+        || lower.contains("what u hear")
+        || lower.contains("what you hear")
+        || lower.contains("wave out mix")
+    {
+        return output_names.iter().any(|out| {
+            !out.trim().is_empty() && super::app_routing::classify_virtual_sink_name(out).is_none()
+        });
+    }
+    if let Some(cap_lane) = vb_cable_capture_lane(&lower) {
+        return output_names
+            .iter()
+            .any(|out| vb_cable_render_lane(&out.to_ascii_lowercase()) == Some(cap_lane));
+    }
+    if let Some(vm_cap) = voicemeeter_capture_kind(&lower) {
+        return output_names.iter().any(|out| match vm_cap {
+            VoicemeeterCaptureKind::VaioLane(lane) => {
+                super::app_routing::voicemeeter_vaio_slot(out) == Some(lane)
+            }
+            VoicemeeterCaptureKind::BusOut => {
+                super::app_routing::voicemeeter_vaio_slot(out).is_some()
+            }
+        });
+    }
+    false
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1067,5 +1203,101 @@ mod tests {
         let mut d3 = [Allow, Allow];
         suppress_overlapping_app_trees(&[Some(20388), Some(20388)], &procs, &mut d3);
         assert_eq!(d3, [Allow, SuppressedDuplicate]);
+    }
+
+    #[test]
+    fn capture_device_feedbacks_output_blocks_twins_and_stereo_mix_but_allows_real_mics() {
+        let outputs = |names: &[&str]| names.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+        // VB-Cable base, A/B/C/D, Hi-Fi, and 16ch twins are blocked.
+        assert!(capture_device_feedbacks_output(
+            "CABLE Output (VB-Audio Virtual Cable)",
+            &outputs(&["CABLE Input (VB-Audio Virtual Cable)"])
+        ));
+        assert!(capture_device_feedbacks_output(
+            "CABLE Output (VB-Audio Virtual Cable)",
+            &outputs(&["CABLE In 16ch (VB-Audio Virtual Cable)"])
+        ));
+        assert!(capture_device_feedbacks_output(
+            "CABLE-A Output (VB-Audio Cable A)",
+            &outputs(&["CABLE-A Input (VB-Audio Cable A)"])
+        ));
+        assert!(capture_device_feedbacks_output(
+            "CABLE-B Output (VB-Audio Cable B)",
+            &outputs(&["CABLE-B Input (VB-Audio Cable B)"])
+        ));
+        assert!(capture_device_feedbacks_output(
+            "Hi-Fi Cable Output (VB-Audio Hi-Fi Cable)",
+            &outputs(&["Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)"])
+        ));
+
+        // Unrelated cables stay allowed.
+        assert!(!capture_device_feedbacks_output(
+            "CABLE-B Output (VB-Audio Cable B)",
+            &outputs(&["CABLE-A Input (VB-Audio Cable A)"])
+        ));
+        assert!(!capture_device_feedbacks_output(
+            "Hi-Fi Cable Output (VB-Audio Hi-Fi Cable)",
+            &outputs(&["CABLE Input (VB-Audio Virtual Cable)"])
+        ));
+
+        // Voicemeeter twins (VAIO, Aux, VAIO3, and Out buses) are blocked.
+        assert!(capture_device_feedbacks_output(
+            "VoiceMeeter Output (VB-Audio VoiceMeeter VAIO)",
+            &outputs(&["VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)"])
+        ));
+        assert!(capture_device_feedbacks_output(
+            "VoiceMeeter Aux Output (VB-Audio VoiceMeeter AUX VAIO)",
+            &outputs(&["VoiceMeeter Aux Input (VB-Audio VoiceMeeter AUX VAIO)"])
+        ));
+        assert!(capture_device_feedbacks_output(
+            "VoiceMeeter VAIO3 Output (VB-Audio VoiceMeeter VAIO3)",
+            &outputs(&["VoiceMeeter VAIO3 Input (VB-Audio VoiceMeeter VAIO3)"])
+        ));
+        assert!(capture_device_feedbacks_output(
+            "Voicemeeter Out B1 (VB-Audio Voicemeeter VAIO)",
+            &outputs(&["VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)"])
+        ));
+        assert!(!capture_device_feedbacks_output(
+            "VoiceMeeter Aux Output (VB-Audio VoiceMeeter AUX VAIO)",
+            &outputs(&["VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)"])
+        ));
+
+        // Stereo Mix / What U Hear / Wave Out Mix blocked when any hardware output is active,
+        // allowed when only virtual outputs are active.
+        assert!(capture_device_feedbacks_output(
+            "Stereo Mix (Realtek(R) Audio)",
+            &outputs(&["Speakers (Realtek(R) Audio)"])
+        ));
+        assert!(capture_device_feedbacks_output(
+            "What U Hear (Sound Blaster Z)",
+            &outputs(&["Headphones (USB DAC)"])
+        ));
+        assert!(capture_device_feedbacks_output(
+            "Wave Out Mix (High Definition Audio)",
+            &outputs(&["Speakers (Realtek(R) Audio)"])
+        ));
+        assert!(!capture_device_feedbacks_output(
+            "Stereo Mix (Realtek(R) Audio)",
+            &outputs(&["CABLE Input (VB-Audio Virtual Cable)"])
+        ));
+
+        // Normal USB/XLR/onboard microphones are always allowed.
+        let mixed_outputs = outputs(&[
+            "Speakers (Realtek(R) Audio)",
+            "CABLE Input (VB-Audio Virtual Cable)",
+            "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)",
+        ]);
+        for mic in [
+            "Microphone (FIFINE K669 Microphone)",
+            "Microphone (Shure MV7)",
+            "Microphone (Realtek(R) Audio)",
+            "Microphone (HyperX QuadCast S)",
+        ] {
+            assert!(
+                !capture_device_feedbacks_output(mic, &mixed_outputs),
+                "normal mic `{mic}` must not be blocked"
+            );
+        }
     }
 }
