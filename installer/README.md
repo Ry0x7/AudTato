@@ -5,14 +5,14 @@ itself (only the optional kernel driver does).
 
 ## Setup installer (recommended)
 
-Download **`AudTato-Setup-0.2.9-x64.exe`** from the
-[v0.2.9 release](https://github.com/Ry0x7/AudTato/releases/tag/v0.2.9) (verified against `SHA256SUMS.txt` on the release) and run it.
+Download **`AudTato-Setup-0.3.0-x64.exe`** from the
+[v0.3.0 release](https://github.com/Ry0x7/AudTato/releases/tag/v0.3.0) (verified against `SHA256SUMS.txt` on the release) and run it.
 It installs per-user to `%LOCALAPPDATA%\Programs\AudTato` with no UAC prompt (the
 first page lets you pick an all-users install instead), creates Start Menu and
 optional Desktop shortcuts with the AudTato logo, registers an
 **Apps & Features** entry, and closes a running AudTato cleanly when upgrading.
 
-Once installed, you can optionally turn on **Settings → App Updates** (off by default) to check GitHub Releases once at launch, verify downloads against `SHA256SUMS.txt`, and upgrade silently in place. See the [AudTato website](https://audtato.ry0x7.dev/) for quick downloads and feature highlights.
+Once installed, you can optionally turn on **Settings → Updates** (off by default) to check GitHub Releases once at launch, verify downloads against `SHA256SUMS.txt`, and upgrade silently in place. See the [AudTato website](https://audtato.ry0x7.dev/) for quick downloads and feature highlights.
 
 ## Instant install from a checkout or the portable zip (no Inno Setup needed)
 
@@ -45,7 +45,7 @@ Produces `dist\AudTato-<version>-win64-portable.zip` (version read from `Cargo.t
 + this README; a signed driver package under `drivers\audtato-vad\bin\` is
 bundled into `driver\` when present). If Inno Setup 6 (`ISCC.exe`) is
 installed, it also compiles `AudTatoSetup.iss` into
-`dist\AudTato-Setup-0.2.9-x64.exe` (`ISCC "/DMyAppVersion=<version>"`).
+`dist\AudTato-Setup-0.3.0-x64.exe` (`ISCC "/DMyAppVersion=<version>"`).
 
 `AudTatoSetup.iss` offers: per-user/all-users install to `{autopf}\AudTato`,
 Start Menu shortcut, optional Desktop shortcut, optional
@@ -62,4 +62,4 @@ recordings/profiles.
 | --- | --- |
 | `install-audtato.ps1` / `uninstall-audtato.ps1` | instant per-user installer/uninstaller |
 | `build-installer.ps1` | cargo build + portable zip + optional Inno compile |
-| `AudTatoSetup.iss` | Inno Setup 6 script for `AudTato-Setup-0.2.9-x64.exe` |
+| `AudTatoSetup.iss` | Inno Setup 6 script for `AudTato-Setup-0.3.0-x64.exe` |
