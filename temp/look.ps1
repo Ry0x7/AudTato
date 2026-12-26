@@ -44,23 +44,8 @@ function Blue {
   for ($y = $t - 1; $y -ge 0; $y--) { $c = $b.GetPixel(0, $y); if ($c.R -lt 40 -and $c.G -gt 80 -and $c.B -gt 200) { return ($y - 12) } }
   throw 'no blue button'
 }
-Fresh
-Shot 'wizard-1'
-foreach ($n in 2..4) { Click 905 (Blue) 1500; Shot "wizard-$n" }
-Click 905 (Blue) 3000; Shot 'mixer-wavelink'
-$page = @{ soundboard = 131; recorder = 179; effects = 227; routing = 275; settings = 322 }
-Click 27 131; Shot 'soundboard'
-Click 27 179; Shot 'recorder'
-Click 27 275; Shot 'routing-1'; Scroll 8; Shot 'routing-2'; Scroll 8; Shot 'routing-3'
-Click 27 322; Start-Sleep 1; Shot 'settings-1'
-foreach ($n in 2..7) { Scroll 7; Shot "settings-$n" }
-Click 27 227; Shot 'effects-1'; foreach ($n in 2..5) { Scroll 6; Shot "effects-$n" }
-Key '{F1}'; Shot 'help-1'
-foreach ($x in 544, 650, 750, 842) { Click $x 294; Shot "help-x$x" }
-Key '{ESC}'
-Click 27 83; Click 1090 91 4000; Shot 'mixer-potato'; Click 700 4
-Click 27 275; Shot 'routing-potato'; Click 27 83
-# what Windows itself shows
-Start-Process taskmgr; Start-Sleep 8
-$t = Get-Process taskmgr | Select-Object -First 1; "TASKMGR $($t.MainWindowTitle)"
-Emit 'taskmgr' 0 0 1920 1080
+# same steps on both builds: skip the wizard, stay on the mixer, count CPU seconds
+Fresh; Click 905 (Blue) 1500; Click 905 (Blue) 1500; Click 905 (Blue) 1500; Click 905 (Blue) 3000
+Start-Sleep 10
+foreach ($n in 1..6) { $p = Get-Process audtato; $a = $p.TotalProcessorTime.TotalSeconds; Start-Sleep 10; $p.Refresh(); "NAME cpu $n $([Math]::Round(($p.TotalProcessorTime.TotalSeconds - $a) * 10, 1))% of one core" }
+Shot 'cpu-state'
