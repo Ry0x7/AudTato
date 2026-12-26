@@ -7,6 +7,7 @@
 
 ## Done
 
+- **v0.3.1:** much lower CPU use in the tray, zero hidden window wakeups, cleaner Audio and Voice Enhancers, and DSP/UI fixes.
 - **v0.3.0:** bring whole Voicemeeter and Wave Link 3 setups over with a review and undo, plainer words and look, just "AudTato" in Task Manager, less CPU use while minimized, the app as a demo on the website.
 - **v0.2.9:** no more loud buzz when Voicemeeter plays AudTato back, diagnostic report in Settings, clearer setup wizard with mic plugin chain detection, shortcut conflict warnings and more recordable keys, no more double channels for apps with helper programs.
 - **v0.2.8:** smooth window-wide slider and pad dragging, Mini Mode stays compact when dragged, softer light themes with stronger text and icon contrast.
