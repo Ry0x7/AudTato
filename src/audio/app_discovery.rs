@@ -815,17 +815,91 @@ fn session_pids_in_mta() -> HashSet<u32> {
     pids
 }
 
+/// External mixer providers whose desktop engine can re-play audio sent into their
+/// virtual inputs back out through Windows Shared Mode, where `ExcludeSelfProcessLoopback`
+/// would capture AudTato's own mix and form a digital feedback loop.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn is_external_mixer_provider(
+    provider: super::app_routing::VirtualSinkProvider,
+) -> bool {
+    use super::app_routing::VirtualSinkProvider;
+    matches!(
+        provider,
+        VirtualSinkProvider::Voicemeeter
+            | VirtualSinkProvider::ElgatoWaveLink
+            | VirtualSinkProvider::SteelSeriesSonar
+    )
+}
+
+/// True when `process_name` belongs to the desktop audio engine for `provider`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn process_matches_external_mixer(
+    process_name: &str,
+    provider: super::app_routing::VirtualSinkProvider,
+) -> bool {
+    use super::app_routing::VirtualSinkProvider;
+    let stem = process_stem(process_name);
+    match provider {
+        VirtualSinkProvider::Voicemeeter => stem.starts_with("voicemeeter"),
+        VirtualSinkProvider::ElgatoWaveLink => {
+            stem.contains("wavelink") || stem.starts_with("elgatoaudiocontrol")
+        }
+        VirtualSinkProvider::SteelSeriesSonar => {
+            stem.starts_with("steelseriessonar")
+                || stem == "steelseriesgg"
+                || stem == "steelseriesggclient"
+        }
+        _ => false,
+    }
+}
+
+/// Pure check: true if any process matching one of `providers` holds a live audio session.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn external_mixer_session_active(
+    providers: &[super::app_routing::VirtualSinkProvider],
+    processes: &[ProcessEntry],
+    session_pids: &HashSet<u32>,
+) -> bool {
+    if providers.is_empty() || session_pids.is_empty() {
+        return false;
+    }
+    processes.iter().any(|p| {
+        session_pids.contains(&p.pid)
+            && providers
+                .iter()
+                .any(|&prov| process_matches_external_mixer(&p.exe_name, prov))
+    })
+}
+
+/// True while an external mixer app matching one of `providers` (`Voicemeeter`, Elgato
+/// `Wave Link`, or `SteelSeries Sonar`) plays through a Windows output, where a capture of
+/// "every other app" (`ExcludeSelfProcessLoopback`) hears it. Must run on a COM MTA thread.
+#[cfg(windows)]
+pub(crate) fn external_mixer_is_audible_for_providers(
+    providers: &[super::app_routing::VirtualSinkProvider],
+) -> bool {
+    if providers.is_empty() {
+        return false;
+    }
+    let procs = snapshot_processes();
+    let has_matching_proc = procs.iter().any(|p| {
+        providers
+            .iter()
+            .any(|&prov| process_matches_external_mixer(&p.exe_name, prov))
+    });
+    if !has_matching_proc {
+        return false;
+    }
+    external_mixer_session_active(providers, &procs, &session_pids_in_mta())
+}
+
 /// True while the Voicemeeter app plays through a Windows output, where a capture of "every
 /// other app" hears it. Its ASIO and KS outputs hold no session and can't be captured.
 /// Must run on a COM MTA thread.
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn voicemeeter_is_audible() -> bool {
-    let pids: HashSet<u32> = snapshot_processes()
-        .into_iter()
-        .filter(|p| process_stem(&p.exe_name).starts_with("voicemeeter"))
-        .map(|p| p.pid)
-        .collect();
-    !pids.is_empty() && !session_pids_in_mta().is_disjoint(&pids)
+    external_mixer_is_audible_for_providers(&[super::app_routing::VirtualSinkProvider::Voicemeeter])
 }
 
 /// Lists candidate apps (active audio sessions first). Session enumeration runs on
@@ -1469,5 +1543,85 @@ mod tests {
         assert!(!is_process_descendant(&procs, 20388, 20388));
         assert!(!is_process_descendant(&procs, 9000, 20388));
         assert!(!is_process_descendant(&procs, 50, 20388));
+    }
+
+    #[test]
+    fn external_mixer_session_active_matches_voicemeeter_wavelink_and_sonar_for_fed_providers() {
+        use super::super::app_routing::VirtualSinkProvider;
+
+        let procs = [
+            p(100, 10, "voicemeeter8x64.exe"),
+            p(200, 10, "WaveLink.exe"),
+            p(201, 10, "ElgatoAudioControlServer.exe"),
+            p(300, 10, "SteelSeriesSonar.exe"),
+            p(301, 10, "SteelSeriesGG.exe"),
+            p(400, 10, "Spotify.exe"),
+        ];
+
+        assert!(is_external_mixer_provider(VirtualSinkProvider::Voicemeeter));
+        assert!(is_external_mixer_provider(
+            VirtualSinkProvider::ElgatoWaveLink
+        ));
+        assert!(is_external_mixer_provider(
+            VirtualSinkProvider::SteelSeriesSonar
+        ));
+        assert!(!is_external_mixer_provider(VirtualSinkProvider::VbCable));
+        assert!(!is_external_mixer_provider(VirtualSinkProvider::AudTatoVad));
+
+        // Matches only when a process for the fed provider holds an active audio session.
+        let vm_session = HashSet::from([100]);
+        assert!(external_mixer_session_active(
+            &[VirtualSinkProvider::Voicemeeter],
+            &procs,
+            &vm_session
+        ));
+        assert!(!external_mixer_session_active(
+            &[VirtualSinkProvider::ElgatoWaveLink],
+            &procs,
+            &vm_session
+        ));
+
+        let wl_session = HashSet::from([200]);
+        assert!(external_mixer_session_active(
+            &[VirtualSinkProvider::ElgatoWaveLink],
+            &procs,
+            &wl_session
+        ));
+        let elgato_srv_session = HashSet::from([201]);
+        assert!(external_mixer_session_active(
+            &[VirtualSinkProvider::ElgatoWaveLink],
+            &procs,
+            &elgato_srv_session
+        ));
+
+        let sonar_session = HashSet::from([300]);
+        assert!(external_mixer_session_active(
+            &[VirtualSinkProvider::SteelSeriesSonar],
+            &procs,
+            &sonar_session
+        ));
+        let gg_session = HashSet::from([301]);
+        assert!(external_mixer_session_active(
+            &[VirtualSinkProvider::SteelSeriesSonar],
+            &procs,
+            &gg_session
+        ));
+
+        // Unrelated app session or empty session set never triggers replay guard.
+        let spotify_only = HashSet::from([400]);
+        assert!(!external_mixer_session_active(
+            &[
+                VirtualSinkProvider::Voicemeeter,
+                VirtualSinkProvider::ElgatoWaveLink,
+                VirtualSinkProvider::SteelSeriesSonar,
+            ],
+            &procs,
+            &spotify_only
+        ));
+        assert!(!external_mixer_session_active(
+            &[VirtualSinkProvider::Voicemeeter],
+            &procs,
+            &HashSet::new()
+        ));
     }
 }

@@ -9,6 +9,15 @@ use crate::domain::models::{AudioSource, AuditionTarget, ChannelState};
 
 use super::routing_plan::PrimaryFeed;
 
+#[inline]
+fn finite_or_zero(x: f32) -> f32 {
+    if x.is_finite() {
+        x
+    } else {
+        0.0
+    }
+}
+
 /// Copies `dst.len()` samples from the front of `q` in at most two contiguous `memcpy` calls,
 /// then advances the ring head in O(1). Caller must ensure `q.len() >= dst.len()`.
 #[inline]
@@ -131,8 +140,8 @@ impl JitterQueue {
 
     #[inline]
     fn decay_step(&mut self) -> (f32, f32) {
-        self.last_l *= 0.94;
-        self.last_r *= 0.94;
+        self.last_l = finite_or_zero(self.last_l) * 0.94;
+        self.last_r = finite_or_zero(self.last_r) * 0.94;
         if self.last_l.abs() < 1e-6 {
             self.last_l = 0.0;
         }
@@ -185,17 +194,29 @@ impl JitterQueue {
             .max(eff_target.saturating_mul(3))
             .max(eff_target.saturating_add(n.saturating_mul(4)));
         let mut len = self.l.len().min(self.r.len());
+        if !self.phase.is_finite() || self.phase < 0.0 {
+            self.phase = 0.0;
+        }
+        if !self.avg_len.is_finite() {
+            self.avg_len = len as f32;
+        }
+        self.prev_l = finite_or_zero(self.prev_l);
+        self.prev_r = finite_or_zero(self.prev_r);
+        self.fade_from_l = finite_or_zero(self.fade_from_l);
+        self.fade_from_r = finite_or_zero(self.fade_from_r);
+        self.last_l = finite_or_zero(self.last_l);
+        self.last_r = finite_or_zero(self.last_r);
         if len > eff_limit {
             let drop_count = len - eff_target;
             let xfade = 32usize.min(eff_target).min(drop_count);
             for k in 0..xfade {
                 let t = k as f32 / xfade as f32;
-                let old_l = self.l[k];
-                let old_r = self.r[k];
-                let new_l = self.l[drop_count + k];
-                let new_r = self.r[drop_count + k];
-                self.l[drop_count + k] = old_l * (1.0 - t) + new_l * t;
-                self.r[drop_count + k] = old_r * (1.0 - t) + new_r * t;
+                let old_l = finite_or_zero(self.l[k]);
+                let old_r = finite_or_zero(self.r[k]);
+                let new_l = finite_or_zero(self.l[drop_count + k]);
+                let new_r = finite_or_zero(self.r[drop_count + k]);
+                self.l[drop_count + k] = finite_or_zero(old_l * (1.0 - t) + new_l * t);
+                self.r[drop_count + k] = finite_or_zero(old_r * (1.0 - t) + new_r * t);
             }
             self.l.drain(..drop_count);
             self.r.drain(..drop_count);
@@ -256,6 +277,10 @@ impl JitterQueue {
             if take > 0 {
                 pop_deque_into(&mut self.l, &mut dst_l[..take]);
                 pop_deque_into(&mut self.r, &mut dst_r[..take]);
+                for (sl, sr) in dst_l[..take].iter_mut().zip(&mut dst_r[..take]) {
+                    *sl = finite_or_zero(*sl);
+                    *sr = finite_or_zero(*sr);
+                }
                 self.prev_l = dst_l[take - 1];
                 self.prev_r = dst_r[take - 1];
                 self.last_l = self.prev_l;
@@ -293,8 +318,8 @@ impl JitterQueue {
             while self.phase >= 1.0 {
                 match (self.l.pop_front(), self.r.pop_front()) {
                     (Some(sl), Some(sr)) => {
-                        self.prev_l = sl;
-                        self.prev_r = sr;
+                        self.prev_l = finite_or_zero(sl);
+                        self.prev_r = finite_or_zero(sr);
                         self.phase -= 1.0;
                     }
                     _ => {
@@ -316,6 +341,8 @@ impl JitterQueue {
             let frac = self.phase as f32;
             let (mut ol, mut or) = if frac > 0.0 {
                 if let (Some(&nl), Some(&nr)) = (self.l.front(), self.r.front()) {
+                    let nl = finite_or_zero(nl);
+                    let nr = finite_or_zero(nr);
                     (
                         self.prev_l + (nl - self.prev_l) * frac,
                         self.prev_r + (nr - self.prev_r) * frac,
@@ -333,6 +360,8 @@ impl JitterQueue {
                 or = self.fade_from_r * (1.0 - t) + or * t;
                 self.fade_in_rem -= 1;
             }
+            ol = finite_or_zero(ol);
+            or = finite_or_zero(or);
             self.last_l = ol;
             self.last_r = or;
             *dl = ol;
@@ -597,8 +626,8 @@ impl SecondaryPacer {
 
     /// Triggers a click-free crossfade from the last emitted sample over `frames` samples.
     pub(crate) fn trigger_crossfade(&mut self, frames: u16) {
-        self.fade_from_l = self.last_out_l;
-        self.fade_from_r = self.last_out_r;
+        self.fade_from_l = finite_or_zero(self.last_out_l);
+        self.fade_from_r = finite_or_zero(self.last_out_r);
         self.fade_in_rem = frames;
         self.fade_total = f32::from(frames.max(1));
     }
@@ -607,15 +636,15 @@ impl SecondaryPacer {
     #[inline]
     pub(crate) fn is_crossfading(&self) -> bool {
         self.fade_in_rem > 0
-            || self.last_out_l != 0.0
-            || self.last_out_r != 0.0
-            || self.prev_in_l != 0.0
-            || self.prev_in_r != 0.0
+            || (self.last_out_l.is_finite() && self.last_out_l != 0.0)
+            || (self.last_out_r.is_finite() && self.last_out_r != 0.0)
+            || (self.prev_in_l.is_finite() && self.prev_in_l != 0.0)
+            || (self.prev_in_r.is_finite() && self.prev_in_r != 0.0)
     }
 
     #[inline]
     fn update_clock_step(&mut self, padding: usize, buffer_size: usize, target: usize) {
-        if !self.avg_initialized {
+        if !self.avg_initialized || !self.avg_padding.is_finite() {
             self.avg_padding = padding as f32;
             self.avg_initialized = true;
         } else {
@@ -729,14 +758,20 @@ impl SecondaryPacer {
             self.read_pos = 1.0;
             self.step = 1.0;
         }
+        self.prev_in_l = finite_or_zero(self.prev_in_l);
+        self.prev_in_r = finite_or_zero(self.prev_in_r);
+        self.last_out_l = finite_or_zero(self.last_out_l);
+        self.last_out_r = finite_or_zero(self.last_out_r);
+        self.fade_from_l = finite_or_zero(self.fade_from_l);
+        self.fade_from_r = finite_or_zero(self.fade_from_r);
         let block_len = l.len().min(r.len());
         let available = buffer_size.saturating_sub(padding);
         if block_len == 0 {
             return;
         }
         if available == 0 {
-            self.prev_in_l = l[block_len - 1];
-            self.prev_in_r = r[block_len - 1];
+            self.prev_in_l = finite_or_zero(l[block_len - 1]);
+            self.prev_in_r = finite_or_zero(r[block_len - 1]);
             self.read_pos = 1.0;
             self.trigger_crossfade(32);
             return;
@@ -749,8 +784,8 @@ impl SecondaryPacer {
             let want_prepend = target.saturating_sub(block_len);
             let prepend_decay = want_prepend.min(available.saturating_sub(block_len));
             for _ in 0..prepend_decay {
-                self.last_out_l *= 0.92;
-                self.last_out_r *= 0.92;
+                self.last_out_l = finite_or_zero(self.last_out_l) * 0.92;
+                self.last_out_r = finite_or_zero(self.last_out_r) * 0.92;
                 if self.last_out_l.abs() < 1e-6 {
                     self.last_out_l = 0.0;
                 }
@@ -777,8 +812,13 @@ impl SecondaryPacer {
         {
             out_l.extend_from_slice(&l[..block_len]);
             out_r.extend_from_slice(&r[..block_len]);
-            self.prev_in_l = l[block_len - 1];
-            self.prev_in_r = r[block_len - 1];
+            let start = out_l.len() - block_len;
+            for (sl, sr) in out_l[start..].iter_mut().zip(&mut out_r[start..]) {
+                *sl = finite_or_zero(*sl);
+                *sr = finite_or_zero(*sr);
+            }
+            self.prev_in_l = out_l[out_l.len() - 1];
+            self.prev_in_r = out_r[out_r.len() - 1];
             self.last_out_l = self.prev_in_l;
             self.last_out_r = self.prev_in_r;
             return;
@@ -790,16 +830,19 @@ impl SecondaryPacer {
             let (mut ol, mut or) = if p <= 0.0 {
                 (self.prev_in_l, self.prev_in_r)
             } else if p >= end_pos {
-                (l[block_len - 1], r[block_len - 1])
+                (
+                    finite_or_zero(l[block_len - 1]),
+                    finite_or_zero(r[block_len - 1]),
+                )
             } else {
                 let i0 = p.floor() as usize;
                 let frac = (p - i0 as f64) as f32;
                 let (s0l, s0r) = if i0 == 0 {
                     (self.prev_in_l, self.prev_in_r)
                 } else {
-                    (l[i0 - 1], r[i0 - 1])
+                    (finite_or_zero(l[i0 - 1]), finite_or_zero(r[i0 - 1]))
                 };
-                let (s1l, s1r) = (l[i0], r[i0]);
+                let (s1l, s1r) = (finite_or_zero(l[i0]), finite_or_zero(r[i0]));
                 (s0l + (s1l - s0l) * frac, s0r + (s1r - s0r) * frac)
             };
             if self.fade_in_rem > 0 {
@@ -810,6 +853,8 @@ impl SecondaryPacer {
                 or = self.fade_from_r * (1.0 - t) + or * t;
                 self.fade_in_rem -= 1;
             }
+            ol = finite_or_zero(ol);
+            or = finite_or_zero(or);
             out_l.push(ol);
             out_r.push(or);
             self.last_out_l = ol;
@@ -823,8 +868,8 @@ impl SecondaryPacer {
         } else {
             self.read_pos = (self.read_pos - end_pos).clamp(0.0, 2.0);
         }
-        self.prev_in_l = l[block_len - 1];
-        self.prev_in_r = r[block_len - 1];
+        self.prev_in_l = finite_or_zero(l[block_len - 1]);
+        self.prev_in_r = finite_or_zero(r[block_len - 1]);
     }
 }
 
@@ -1472,5 +1517,61 @@ mod tests {
             assert_eq!(fast_n, out_l.len(), "frame count mismatch at padding={pad}");
             assert!(out_l.iter().all(|&s| s == 0.0));
         }
+    }
+
+    #[test]
+    fn jitter_queue_and_secondary_pacer_recover_cleanly_from_non_finite_state() {
+        let mut q = JitterQueue::with_capacity(256);
+        q.last_l = f32::NAN;
+        q.last_r = f32::INFINITY;
+        q.prev_l = f32::NEG_INFINITY;
+        q.prev_r = f32::NAN;
+        q.fade_from_l = f32::NAN;
+        q.fade_from_r = f32::INFINITY;
+        q.phase = f64::NAN;
+        q.avg_len = f32::INFINITY;
+        let mut out_l = [0.0f32; 32];
+        let mut out_r = [0.0f32; 32];
+        q.pop_into_with_limit(&mut out_l, &mut out_r, 64, 256);
+        assert!(out_l.iter().chain(&out_r).all(|&s| s == 0.0));
+        assert!(q.is_settled_silent());
+
+        // Poisoned samples inside the queue cannot latch `last_l`/`last_r` either.
+        for _ in 0..64 {
+            q.l.push_back(f32::NAN);
+            q.r.push_back(f32::INFINITY);
+        }
+        q.pop_into_with_limit(&mut out_l, &mut out_r, 64, 256);
+        assert!(out_l.iter().chain(&out_r).all(|&s| s == 0.0));
+        assert_eq!(q.last_l, 0.0);
+        assert_eq!(q.last_r, 0.0);
+        // Drain remaining poisoned frames and confirm settled silence.
+        q.pop_into_with_limit(&mut out_l, &mut out_r, 64, 256);
+        q.pop_into_with_limit(&mut out_l, &mut out_r, 64, 256);
+        assert!(q.is_settled_silent());
+
+        let mut pacer = SecondaryPacer::new();
+        pacer.prev_in_l = f32::NAN;
+        pacer.prev_in_r = f32::INFINITY;
+        pacer.last_out_l = f32::NEG_INFINITY;
+        pacer.last_out_r = f32::NAN;
+        pacer.fade_from_l = f32::NAN;
+        pacer.fade_from_r = f32::INFINITY;
+        pacer.avg_padding = f32::NAN;
+        assert!(!pacer.is_crossfading());
+
+        let buf = 2_048;
+        let block = 64;
+        let target = secondary_target_padding(48_000, block, buf);
+        let poisoned = vec![f32::NAN; block];
+        let inf = vec![f32::INFINITY; block];
+        let mut pl = Vec::with_capacity(buf);
+        let mut pr = Vec::with_capacity(buf);
+        pacer.pace_block(&poisoned, &inf, 0, buf, target, true, &mut pl, &mut pr);
+        assert!(pl.iter().chain(&pr).all(|&s| s == 0.0));
+        let zeros = [0.0f32; 64];
+        pacer.pace_block(&zeros, &zeros, target, buf, target, true, &mut pl, &mut pr);
+        assert!(pl.iter().chain(&pr).all(|&s| s == 0.0));
+        assert!(!pacer.is_crossfading());
     }
 }

@@ -6,6 +6,7 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 
 use crate::domain::models::{PluginDescriptor, PluginFormat, PluginParamValue, MAX_PLUGIN_PARAMS};
+use crate::dsp::sanitize_sample;
 use crate::error::Result;
 
 use super::{c_buf_to_string, plugin_error, sanitize_block, PluginEditor, PluginInstance};
@@ -342,6 +343,9 @@ struct EventQueue {
 
 impl EventQueue {
     fn set(&mut self, id: u32, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
         if let Some(e) = self.events[..self.count]
             .iter_mut()
             .find(|e| e.param_id == id)
@@ -626,15 +630,28 @@ impl PluginInstance for ClapPlugin {
             }
         }
         if self.main_in == 1 {
-            for ((d, l), r) in self.audio[IN_L][..n].iter_mut().zip(&*left).zip(&*right) {
-                *d = 0.5 * (l + r);
+            for ((d, &l), &r) in self.audio[IN_L][..n]
+                .iter_mut()
+                .zip(&left[..n])
+                .zip(&right[..n])
+            {
+                *d = sanitize_sample(0.5 * (sanitize_sample(l) + sanitize_sample(r)));
             }
         } else {
-            self.audio[IN_L][..n].copy_from_slice(&left[..n]);
-            self.audio[IN_R][..n].copy_from_slice(&right[..n]);
+            for (d, &s) in self.audio[IN_L][..n].iter_mut().zip(&left[..n]) {
+                *d = sanitize_sample(s);
+            }
+            for (d, &s) in self.audio[IN_R][..n].iter_mut().zip(&right[..n]) {
+                *d = sanitize_sample(s);
+            }
         }
         if self.uses_silence_in {
             self.audio[SILENCE][..n].fill(0.0);
+        }
+        self.audio[OUT_L][..n].fill(0.0);
+        self.audio[OUT_R][..n].fill(0.0);
+        for buf in &mut self.outputs {
+            buf.constant_mask = 0;
         }
         let process = ClapProcess {
             steady_time: -1,
@@ -653,9 +670,23 @@ impl PluginInstance for ClapPlugin {
         if status == 0 {
             return;
         }
-        left[..n].copy_from_slice(&self.audio[OUT_L][..n]);
-        let r = if self.main_out >= 2 { OUT_R } else { OUT_L };
-        right[..n].copy_from_slice(&self.audio[r][..n]);
+        let cm = self.outputs[0].constant_mask;
+        if (cm & 1) != 0 {
+            left[..n].fill(self.audio[OUT_L][0]);
+        } else {
+            left[..n].copy_from_slice(&self.audio[OUT_L][..n]);
+        }
+        if self.main_out >= 2 {
+            if (cm & 2) != 0 {
+                right[..n].fill(self.audio[OUT_R][0]);
+            } else {
+                right[..n].copy_from_slice(&self.audio[OUT_R][..n]);
+            }
+        } else if (cm & 1) != 0 {
+            right[..n].fill(self.audio[OUT_L][0]);
+        } else {
+            right[..n].copy_from_slice(&self.audio[OUT_L][..n]);
+        }
         sanitize_block(&mut left[..n]);
         sanitize_block(&mut right[..n]);
     }

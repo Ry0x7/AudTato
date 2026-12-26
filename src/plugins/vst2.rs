@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
 use crate::domain::models::{PluginDescriptor, PluginFormat, PluginParamValue};
+use crate::dsp::sanitize_sample;
 use crate::error::Result;
 
 use super::{c_buf_to_string, plugin_error, sanitize_block, PluginEditor, PluginInstance};
@@ -345,23 +346,29 @@ impl PluginInstance for Vst2Plugin {
 
     fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         let n = left.len().min(right.len()).min(self.max_block);
+        if n == 0 {
+            return;
+        }
         let Some(process) = (unsafe { (*self.effect).process_replacing }) else {
             return;
         };
         match self.in_bufs.len() {
             0 => {}
             1 => {
-                for (d, (l, r)) in self.in_bufs[0]
+                for (d, (&l, &r)) in self.in_bufs[0][..n]
                     .iter_mut()
-                    .zip(left.iter().zip(right.iter()))
-                    .take(n)
+                    .zip(left[..n].iter().zip(&right[..n]))
                 {
-                    *d = 0.5 * (l + r);
+                    *d = sanitize_sample(0.5 * (sanitize_sample(l) + sanitize_sample(r)));
                 }
             }
             _ => {
-                self.in_bufs[0][..n].copy_from_slice(&left[..n]);
-                self.in_bufs[1][..n].copy_from_slice(&right[..n]);
+                for (d, &s) in self.in_bufs[0][..n].iter_mut().zip(&left[..n]) {
+                    *d = sanitize_sample(s);
+                }
+                for (d, &s) in self.in_bufs[1][..n].iter_mut().zip(&right[..n]) {
+                    *d = sanitize_sample(s);
+                }
                 for b in &mut self.in_bufs[2..] {
                     b[..n].fill(0.0);
                 }

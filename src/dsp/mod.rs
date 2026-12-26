@@ -624,6 +624,10 @@ impl ChannelDspProcessor {
             self.limiter.process_block(&mut left[..n], &mut right[..n]);
         } else {
             self.limiter_release_remaining = 0;
+            for i in 0..n {
+                left[i] = sanitize_sample(left[i]);
+                right[i] = sanitize_sample(right[i]);
+            }
         }
         if input_silent {
             self.silent_tail_frames = self.silent_tail_frames.saturating_add(n);
@@ -943,5 +947,21 @@ mod tests {
         assert!(!p.bands[4].enabled);
         assert_eq!(p.bands[4].left.process(0.0), 0.0);
         assert_eq!(p.bands[4].right.process(0.0), 0.0);
+    }
+
+    #[test]
+    fn chain_sanitizes_output_when_limiter_disabled() {
+        let mut cfg = DspChainConfig::default();
+        cfg.limiter.enabled = false;
+        cfg.eq.enabled = true;
+        cfg.eq.bands[3] = band(Kind::Peak, 1_000.0, 12.0);
+        let mut p = ChannelDspProcessor::with_config(48_000, &cfg);
+        let mut l = vec![f32::NAN, f32::INFINITY, 1e-30, 0.25];
+        let mut r = vec![f32::NEG_INFINITY, f32::NAN, -1e-30, -0.25];
+        p.process_block(&mut l, &mut r);
+        assert!(l
+            .iter()
+            .chain(&r)
+            .all(|&x| x.is_finite() && (x == 0.0 || x.abs() >= 1e-20)));
     }
 }

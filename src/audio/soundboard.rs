@@ -298,29 +298,37 @@ impl SoundboardEngine {
         for slot in audio.voices.iter_mut() {
             let Some(v) = slot else { continue };
             let end = (v.pos + n).min(v.sound.frames());
-            let both_gain = both.as_ref().map(|(_, _, mm, sm)| {
-                let gm = if v.monitor { *mm } else { 0.0 };
-                let gs = if v.stream { *sm } else { 0.0 };
-                gm.max(gs)
-            });
-            for (j, i) in (v.pos..end).enumerate() {
-                let (l, r) = (v.sound.left[i] * v.gain, v.sound.right[i] * v.gain);
-                if v.monitor {
-                    monitor_l[j] += l;
-                    monitor_r[j] += r;
-                }
-                if v.stream {
-                    stream_l[j] += l;
-                    stream_r[j] += r;
-                }
-                if let (Some((bl, br, _, _)), Some(bg)) = (both.as_mut(), both_gain) {
-                    if bg > 0.0 {
-                        bl[j] += l * bg;
-                        br[j] += r * bg;
+            let gain = if v.gain.is_finite() && v.gain > 0.0 {
+                v.gain
+            } else {
+                0.0
+            };
+            if gain > 0.0 {
+                let both_gain = both.as_ref().map(|(_, _, mm, sm)| {
+                    let gm = if v.monitor { sanitize_sample(*mm) } else { 0.0 };
+                    let gs = if v.stream { sanitize_sample(*sm) } else { 0.0 };
+                    gm.max(gs).max(0.0)
+                });
+                for (j, i) in (v.pos..end).enumerate() {
+                    let l = sanitize_sample(v.sound.left[i] * gain);
+                    let r = sanitize_sample(v.sound.right[i] * gain);
+                    if v.monitor {
+                        monitor_l[j] += l;
+                        monitor_r[j] += r;
                     }
-                }
-                for mix_id in v.custom_mixes[..v.custom_count].iter().flatten() {
-                    add_custom(*mix_id, j, l, r);
+                    if v.stream {
+                        stream_l[j] += l;
+                        stream_r[j] += r;
+                    }
+                    if let (Some((bl, br, _, _)), Some(bg)) = (both.as_mut(), both_gain) {
+                        if bg > 0.0 {
+                            bl[j] += sanitize_sample(l * bg);
+                            br[j] += sanitize_sample(r * bg);
+                        }
+                    }
+                    for mix_id in v.custom_mixes[..v.custom_count].iter().flatten() {
+                        add_custom(*mix_id, j, l, r);
+                    }
                 }
             }
             v.pos = end;
@@ -553,7 +561,7 @@ pub fn load_wav(path: &Path, target_sr: u32) -> Result<Sound> {
             (false, 2) => f32::from(i16::from_le_bytes([b[0], b[1]])) / 32_768.0,
             _ => (i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8) as f32 / 8_388_608.0,
         };
-        sanitize_sample(v)
+        sanitize_sample(v).clamp(-4.0, 4.0)
     };
     let (mut left, mut right) = (Vec::new(), Vec::new());
     for frame in data.chunks_exact(bytes * usize::from(f.channels)) {
@@ -684,5 +692,62 @@ mod tests {
         for bad in ["", "..", "../x.wav", "a\\b.wav", "c:x.wav", "x.txt"] {
             assert!(recording_path(dir, bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn load_wav_clamps_corrupt_float_samples_and_mix_skips_non_finite_gain() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hot.wav");
+        let samples: [f32; 4] = [f32::NAN, f32::INFINITY, 1e30, -1e30];
+        let data_len = (samples.len() * 4) as u32;
+        let mut f = File::create(&path).unwrap();
+        f.write_all(b"RIFF").unwrap();
+        f.write_all(&(36 + data_len).to_le_bytes()).unwrap();
+        f.write_all(b"WAVEfmt ").unwrap();
+        f.write_all(&16u32.to_le_bytes()).unwrap();
+        f.write_all(&3u16.to_le_bytes()).unwrap(); // IEEE float
+        f.write_all(&1u16.to_le_bytes()).unwrap(); // mono
+        f.write_all(&48_000u32.to_le_bytes()).unwrap();
+        f.write_all(&(48_000u32 * 4).to_le_bytes()).unwrap();
+        f.write_all(&4u16.to_le_bytes()).unwrap();
+        f.write_all(&32u16.to_le_bytes()).unwrap();
+        f.write_all(b"data").unwrap();
+        f.write_all(&data_len.to_le_bytes()).unwrap();
+        for s in samples {
+            f.write_all(&s.to_le_bytes()).unwrap();
+        }
+        drop(f);
+
+        let sound = load_wav(&path, 48_000).unwrap();
+        assert_eq!(sound.left, vec![0.0, 0.0, 4.0, -4.0]);
+        assert_eq!(sound.right, vec![0.0, 0.0, 4.0, -4.0]);
+
+        let engine = SoundboardEngine::new(48_000);
+        let bad_sound = Arc::new(Sound {
+            left: vec![f32::NAN, 1e30, 0.5, 0.5],
+            right: vec![f32::INFINITY, -1e30, 0.5, 0.5],
+        });
+        engine
+            .push(Arc::clone(&bad_sound), f32::NAN, true, true, &[])
+            .unwrap();
+        let (mut ml, mut mr, mut sl, mut sr) = ([0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4]);
+        engine.mix_into(&mut ml, &mut mr, &mut sl, &mut sr);
+        assert_eq!(ml, [0.0; 4]);
+        assert_eq!(mr, [0.0; 4]);
+        assert_eq!(sl, [0.0; 4]);
+        assert_eq!(sr, [0.0; 4]);
+
+        engine.push(bad_sound, 1.0, true, true, &[]).unwrap();
+        engine.mix_into(&mut ml, &mut mr, &mut sl, &mut sr);
+        assert!(ml
+            .iter()
+            .chain(&mr)
+            .chain(&sl)
+            .chain(&sr)
+            .all(|v| v.is_finite()));
+        assert_eq!(ml[0], 0.0);
+        assert_eq!(mr[0], 0.0);
+        assert_eq!(ml[2], 0.5);
     }
 }
