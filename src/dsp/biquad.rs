@@ -202,7 +202,8 @@ impl BiquadCoefficients {
 
     pub fn peaking(freq_hz: f32, gain_db: f32, q: f32, sample_rate: f32) -> Self {
         let (_w0, alpha, cos) = cookbook(freq_hz, q, sample_rate);
-        let a = 10.0_f32.powf(sanitize_param(gain_db, 0.0) / 40.0);
+        let gain_db = sanitize_param(gain_db, 0.0).clamp(-48.0, 48.0);
+        let a = 10.0_f32.powf(gain_db / 40.0);
         Self::from_raw(
             1.0 + alpha * a,
             -2.0 * cos,
@@ -215,7 +216,8 @@ impl BiquadCoefficients {
 
     pub fn low_shelf(freq_hz: f32, gain_db: f32, q: f32, sample_rate: f32) -> Self {
         let (_w0, alpha, cos) = cookbook(freq_hz, q, sample_rate);
-        let a = 10.0_f32.powf(sanitize_param(gain_db, 0.0) / 40.0);
+        let gain_db = sanitize_param(gain_db, 0.0).clamp(-48.0, 48.0);
+        let a = 10.0_f32.powf(gain_db / 40.0);
         let sq = 2.0 * a.sqrt() * alpha;
         Self::from_raw(
             a * ((a + 1.0) - (a - 1.0) * cos + sq),
@@ -229,7 +231,8 @@ impl BiquadCoefficients {
 
     pub fn high_shelf(freq_hz: f32, gain_db: f32, q: f32, sample_rate: f32) -> Self {
         let (_w0, alpha, cos) = cookbook(freq_hz, q, sample_rate);
-        let a = 10.0_f32.powf(sanitize_param(gain_db, 0.0) / 40.0);
+        let gain_db = sanitize_param(gain_db, 0.0).clamp(-48.0, 48.0);
+        let a = 10.0_f32.powf(gain_db / 40.0);
         let sq = 2.0 * a.sqrt() * alpha;
         Self::from_raw(
             a * ((a + 1.0) + (a - 1.0) * cos + sq),
@@ -244,7 +247,7 @@ impl BiquadCoefficients {
 
 fn cookbook(freq_hz: f32, q: f32, sample_rate: f32) -> (f32, f32, f32) {
     let sr = if sample_rate.is_finite() && sample_rate > 0.0 {
-        sample_rate
+        sample_rate.max(100.0)
     } else {
         48_000.0
     };
@@ -506,5 +509,53 @@ mod tests {
             max_exp_db_err < 0.005,
             "fast_db_to_linear error {max_exp_db_err} dB >= 0.005 dB"
         );
+    }
+
+    #[test]
+    fn cookbook_low_sample_rate_and_extreme_gain_produce_finite_stable_coefficients() {
+        for sr in [10.0f32, 1.0, 0.0, -48_000.0, f32::NAN, f32::INFINITY] {
+            for c in [
+                BiquadCoefficients::high_pass(100.0, 0.707, sr),
+                BiquadCoefficients::low_pass(100.0, 0.707, sr),
+                BiquadCoefficients::band_pass(100.0, 1.0, sr),
+                BiquadCoefficients::peaking(100.0, 6.0, 1.0, sr),
+            ] {
+                assert!(
+                    c.b0.is_finite()
+                        && c.b1.is_finite()
+                        && c.b2.is_finite()
+                        && c.a1.is_finite()
+                        && c.a2.is_finite(),
+                    "non-finite coefficients for sr={sr}: {c:?}"
+                );
+            }
+        }
+
+        for gain_db in [
+            1000.0f32,
+            -1000.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            for c in [
+                BiquadCoefficients::peaking(1000.0, gain_db, 1.0, 48_000.0),
+                BiquadCoefficients::low_shelf(500.0, gain_db, 0.707, 48_000.0),
+                BiquadCoefficients::high_shelf(4000.0, gain_db, 0.707, 48_000.0),
+            ] {
+                assert!(
+                    c.b0.is_finite()
+                        && c.b1.is_finite()
+                        && c.b2.is_finite()
+                        && c.a1.is_finite()
+                        && c.a2.is_finite(),
+                    "non-finite coefficients for gain_db={gain_db}: {c:?}"
+                );
+                assert!(
+                    c.a2.abs() < 1.0 && c.a1.abs() < 1.0 + c.a2,
+                    "unstable poles for gain_db={gain_db}: {c:?}"
+                );
+            }
+        }
     }
 }

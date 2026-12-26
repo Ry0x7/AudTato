@@ -111,16 +111,35 @@ impl NoiseSuppressorBuffers {
         }
     }
 
+    fn recover_if_wet_corrupt(&mut self, check_stereo: bool) -> bool {
+        let wet_limit = 4.0 * PCM_SCALE;
+        let bad_l = self.wet[0]
+            .iter()
+            .any(|&v| !v.is_finite() || v.abs() > wet_limit);
+        let bad_r = check_stereo
+            && self.wet[1]
+                .iter()
+                .any(|&v| !v.is_finite() || v.abs() > wet_limit);
+        if bad_l || bad_r {
+            self.clear_realtime();
+            return true;
+        }
+        false
+    }
+
     fn run_frame(&mut self) {
-        let [in_l, in_r] = &self.input;
+        let [in_l, in_r] = &mut self.input;
         let [wet_l, wet_r] = &mut self.wet;
         let [st_l, st_r] = &mut self.states;
 
         let mut peak = 0.0f32;
         let mut stereo_diff = false;
-        for (&l, &r) in in_l.iter().zip(in_r) {
+        // Sanitize and clamp before nnnoiseless/easyfft, whose unwrap_unchecked() is UB on NaN.
+        for (l, r) in in_l.iter_mut().zip(in_r.iter_mut()) {
+            *l = sanitize_sample(*l).clamp(-PCM_SCALE, PCM_SCALE - 1.0);
+            *r = sanitize_sample(*r).clamp(-PCM_SCALE, PCM_SCALE - 1.0);
             peak = peak.max(l.abs().max(r.abs()));
-            if (l - r).abs() > STEREO_DIFF_THRESH {
+            if (*l - *r).abs() > STEREO_DIFF_THRESH {
                 stereo_diff = true;
             }
         }
@@ -174,6 +193,9 @@ impl NoiseSuppressorBuffers {
             }
             wet_r.copy_from_slice(wet_l);
         }
+
+        let is_stereo = self.stereo_seen;
+        self.recover_if_wet_corrupt(is_stereo);
     }
 }
 
@@ -301,10 +323,10 @@ impl NoiseSuppressor {
                 let dr = buf.dry[1][buf.dry_pos];
                 buf.dry[0][buf.dry_pos] = l;
                 buf.dry[1][buf.dry_pos] = r;
-                let wl = buf.wet[0][buf.pos] / PCM_SCALE;
-                let wr = buf.wet[1][buf.pos] / PCM_SCALE;
-                left[i] = dl * (1.0 - s) + wl * s;
-                right[i] = dr * (1.0 - s) + wr * s;
+                let wl = sanitize_sample(buf.wet[0][buf.pos] / PCM_SCALE).clamp(-2.0, 2.0);
+                let wr = sanitize_sample(buf.wet[1][buf.pos] / PCM_SCALE).clamp(-2.0, 2.0);
+                left[i] = sanitize_sample(dl * (1.0 - s) + wl * s);
+                right[i] = sanitize_sample(dr * (1.0 - s) + wr * s);
 
                 buf.dry_pos = (buf.dry_pos + 1) % dry_len;
                 buf.pos += 1;
@@ -329,8 +351,8 @@ impl NoiseSuppressor {
             buf.dry[1][buf.dry_pos] = r;
             buf.dry_pos = (buf.dry_pos + 1) % dry_len;
 
-            let cur_wet_l = buf.wet[0][buf.pos] / PCM_SCALE;
-            let cur_wet_r = buf.wet[1][buf.pos] / PCM_SCALE;
+            let cur_wet_l = sanitize_sample(buf.wet[0][buf.pos] / PCM_SCALE).clamp(-2.0, 2.0);
+            let cur_wet_r = sanitize_sample(buf.wet[1][buf.pos] / PCM_SCALE).clamp(-2.0, 2.0);
 
             let (wl_raw, wr_raw) = if !buf.half_phase {
                 buf.prev_in_lp = [fl, fr];
@@ -563,5 +585,76 @@ mod tests {
         ns.set_sample_rate(48_000);
         assert!(ns.is_active());
         assert!(ns.buffers.is_some());
+    }
+
+    #[test]
+    fn corrupted_wet_is_sanitized_at_48khz_and_run_frame_self_recovers() {
+        let mut ns = NoiseSuppressor::new(48_000);
+        ns.set_config(&NoiseSuppressionConfig {
+            enabled: true,
+            strength: 1.0,
+        });
+        {
+            let buf = ns.buffers.as_mut().unwrap();
+            for ch in &mut buf.wet {
+                ch[0] = f32::NAN;
+                ch[1] = f32::INFINITY;
+                ch[2] = f32::NEG_INFINITY;
+                ch[3] = 1e9 * PCM_SCALE;
+                ch[4] = -1e9 * PCM_SCALE;
+            }
+        }
+        let mut l = vec![0.2f32; FRAME_SIZE];
+        let mut r = vec![-0.2f32; FRAME_SIZE];
+        ns.process_block(&mut l, &mut r);
+        assert_eq!(l[..5], [0.0, 0.0, 0.0, 2.0, -2.0]);
+        assert_eq!(r[..5], [0.0, 0.0, 0.0, 2.0, -2.0]);
+        assert!(l.iter().chain(&r).all(|&x| x.is_finite() && x.abs() <= 2.0));
+
+        // Subsequent normal 48 kHz blocks stay clean and bounded.
+        for _ in 0..3 {
+            l.fill(0.15);
+            r.fill(0.15);
+            ns.process_block(&mut l, &mut r);
+            assert!(l.iter().chain(&r).all(|&x| x.is_finite() && x.abs() <= 2.0));
+        }
+
+        // (b) NaN input to run_frame is sanitized before nnnoiseless/easyfft (no crash/UB)
+        // and yields finite, bounded output.
+        let mut stereo_ns = NoiseSuppressor::new(48_000);
+        stereo_ns.set_config(&NoiseSuppressionConfig {
+            enabled: true,
+            strength: 1.0,
+        });
+        {
+            let buf = stereo_ns.buffers.as_mut().unwrap();
+            buf.dry[0][0] = 0.5;
+            buf.pos = 42;
+            buf.input[0].fill(0.2 * PCM_SCALE);
+            buf.input[1].fill(0.2 * PCM_SCALE);
+            buf.input[1][0] = -0.2 * PCM_SCALE;
+            buf.input[1][1] = f32::NAN;
+            buf.run_frame();
+            assert!(buf.stereo_seen);
+            assert!(buf.wet[0]
+                .iter()
+                .chain(&buf.wet[1])
+                .all(|&v| v.is_finite() && v.abs() <= 4.0 * PCM_SCALE));
+
+            // (c) Corrupt wet output triggers clear_realtime() via recover_if_wet_corrupt().
+            buf.wet[1][0] = f32::NAN;
+            assert!(buf.recover_if_wet_corrupt(true));
+            assert!(buf.wet[0].iter().chain(&buf.wet[1]).all(|&v| v == 0.0));
+            assert_eq!(buf.dry[0][0], 0.0);
+            assert_eq!(buf.pos, 0);
+            assert!(!buf.stereo_seen);
+        }
+        let mut post_l = vec![0.1f32; FRAME_SIZE];
+        let mut post_r = vec![0.1f32; FRAME_SIZE];
+        stereo_ns.process_block(&mut post_l, &mut post_r);
+        assert!(post_l
+            .iter()
+            .chain(&post_r)
+            .all(|&x| x.is_finite() && x.abs() <= 2.0));
     }
 }

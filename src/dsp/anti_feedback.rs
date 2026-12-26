@@ -216,11 +216,8 @@ struct EchoCancellerState {
     w_l_im: [[f32; AEC_BINS]; AEC_PARTITIONS],
     w_r_re: [[f32; AEC_BINS]; AEC_PARTITIONS],
     w_r_im: [[f32; AEC_BINS]; AEC_PARTITIONS],
-    /// Incrementally maintained raw sum of `|X|^2` across all `P` partitions.
-    raw_power_sum: [f32; AEC_BINS],
     /// Smoothed total far-end spectral power across all `P` partitions.
     total_power: [f32; AEC_BINS],
-    power_resync_ctr: u16,
     far_energy_avg: f32,
     constrain_cursor: usize,
     constrain_cursor_r: usize,
@@ -255,9 +252,7 @@ impl EchoCancellerState {
             w_l_im: [[0.0; AEC_BINS]; AEC_PARTITIONS],
             w_r_re: [[0.0; AEC_BINS]; AEC_PARTITIONS],
             w_r_im: [[0.0; AEC_BINS]; AEC_PARTITIONS],
-            raw_power_sum: [0.0; AEC_BINS],
             total_power: [0.0; AEC_BINS],
-            power_resync_ctr: 0,
             far_energy_avg: 0.0,
             constrain_cursor: 0,
             constrain_cursor_r: 0,
@@ -289,9 +284,7 @@ impl EchoCancellerState {
             self.w_r_im[p].fill(0.0);
         }
         self.x_head = 0;
-        self.raw_power_sum.fill(0.0);
         self.total_power.fill(0.0);
-        self.power_resync_ctr = 0;
         self.far_energy_avg = 0.0;
         self.constrain_cursor = 0;
         self.constrain_cursor_r = 0;
@@ -301,6 +294,9 @@ impl EchoCancellerState {
     /// Processes one stereo mic sample against one mono speaker-reference sample (0-sample latency).
     #[inline]
     fn process_sample(&mut self, l: f32, r: f32, ref_s: f32, strength: f32) -> (f32, f32) {
+        let l = sanitize_sample(l).clamp(-4.0, 4.0);
+        let r = sanitize_sample(r).clamp(-4.0, 4.0);
+        let ref_s = sanitize_sample(ref_s).clamp(-4.0, 4.0);
         let pos = self.frame_pos;
         if (l - r).abs() > 1e-6 {
             self.stereo_diff = true;
@@ -339,41 +335,63 @@ impl EchoCancellerState {
 
         let mic_l_e: f32 = self.mic_l.iter().map(|&v| v * v).sum();
         let err_l_e: f32 = self.err_l.iter().map(|&v| v * v).sum();
-        let (err_e, diverged) = if self.stereo_diff {
+        let (err_e, diverged, severe_diverge) = if self.stereo_diff {
             let mic_r_e: f32 = self.mic_r.iter().map(|&v| v * v).sum();
             let err_r_e: f32 = self.err_r.iter().map(|&v| v * v).sum();
-            (
-                err_l_e.max(err_r_e),
-                err_l_e > 4.0 * mic_l_e + 1e-5 || err_r_e > 4.0 * mic_r_e + 1e-5,
-            )
+            let non_finite = !mic_l_e.is_finite()
+                || !err_l_e.is_finite()
+                || !mic_r_e.is_finite()
+                || !err_r_e.is_finite();
+            let severe =
+                non_finite || err_l_e > 16.0 * mic_l_e + 1e-4 || err_r_e > 16.0 * mic_r_e + 1e-4;
+            let div = severe || err_l_e > 4.0 * mic_l_e + 1e-5 || err_r_e > 4.0 * mic_r_e + 1e-5;
+            (err_l_e.max(err_r_e), div, severe)
         } else {
-            (err_l_e, err_l_e > 4.0 * mic_l_e + 1e-5)
+            let non_finite = !mic_l_e.is_finite() || !err_l_e.is_finite();
+            let severe = non_finite || err_l_e > 16.0 * mic_l_e + 1e-4;
+            let div = severe || err_l_e > 4.0 * mic_l_e + 1e-5;
+            (err_l_e, div, severe)
         };
         let ref_e: f32 = self.ref_cur.iter().map(|&v| v * v).sum();
 
         // Update smoothed far-end energy across recent frames (tracks room tail).
         self.far_energy_avg = 0.85 * self.far_energy_avg + 0.15 * ref_e;
+        if !self.far_energy_avg.is_finite() {
+            self.far_energy_avg = 0.0;
+        }
 
-        // Stability guard: if error energy stays wildly above mic energy, damp weights smoothly.
+        // Stability guard: freeze adaptation on diverged frames; damp on streak >= 2;
+        // zero all weights and echo estimates on streak >= 4 or severe divergence.
+        let mut hard_reset = false;
         if diverged {
             self.diverge_streak = self.diverge_streak.saturating_add(1);
-            if self.diverge_streak >= 4 {
+            if self.diverge_streak >= 4 || severe_diverge {
+                for p in 0..AEC_PARTITIONS {
+                    self.w_l_re[p].fill(0.0);
+                    self.w_l_im[p].fill(0.0);
+                    self.w_r_re[p].fill(0.0);
+                    self.w_r_im[p].fill(0.0);
+                }
+                self.echo_est_l.fill(0.0);
+                self.echo_est_r.fill(0.0);
+                self.diverge_streak = 0;
+                hard_reset = true;
+            } else if self.diverge_streak >= 2 {
                 for p in 0..AEC_PARTITIONS {
                     for f in 0..AEC_BINS {
-                        self.w_l_re[p][f] *= 0.5;
-                        self.w_l_im[p][f] *= 0.5;
-                        self.w_r_re[p][f] *= 0.5;
-                        self.w_r_im[p][f] *= 0.5;
+                        self.w_l_re[p][f] *= 0.25;
+                        self.w_l_im[p][f] *= 0.25;
+                        self.w_r_re[p][f] *= 0.25;
+                        self.w_r_im[p][f] *= 0.25;
                     }
                 }
-                self.diverge_streak = 0;
             }
         } else {
             self.diverge_streak = 0;
         }
 
         // 1. Adapt weights against the past reference spectra `x_hist` that generated `echo_est`.
-        if self.far_energy_avg > 1e-8 {
+        if !diverged && self.far_energy_avg > 1e-8 {
             // Double-talk detector: attenuate adaptation when near-end vocal dominates error.
             let dtd = (self.far_energy_avg / (self.far_energy_avg + 2.0 * err_e)).clamp(0.04, 1.0);
             let mu = AEC_MU_BASE * (0.4 + 0.6 * strength) * dtd;
@@ -404,58 +422,34 @@ impl EchoCancellerState {
         self.ref_prev.copy_from_slice(&self.ref_cur);
 
         self.x_head = (self.x_head + AEC_PARTITIONS - 1) % AEC_PARTITIONS;
-        self.power_resync_ctr = self.power_resync_ctr.wrapping_add(1);
-        if self.power_resync_ctr & 255 == 0 {
-            self.x_hist_re[self.x_head].copy_from_slice(&self.fft_re[..AEC_BINS]);
-            self.x_hist_im[self.x_head].copy_from_slice(&self.fft_im[..AEC_BINS]);
-            for f in 0..AEC_BINS {
-                let mut sum_p = 0.0f32;
-                for p in 0..AEC_PARTITIONS {
-                    let xr = self.x_hist_re[p][f];
-                    let xi = self.x_hist_im[p][f];
-                    sum_p += xr * xr + xi * xi;
+        for f in 0..AEC_BINS {
+            self.x_hist_re[self.x_head][f] = sanitize_sample(self.fft_re[f]);
+            self.x_hist_im[self.x_head][f] = sanitize_sample(self.fft_im[f]);
+            let mut sum_p = 0.0f32;
+            for p in 0..AEC_PARTITIONS {
+                let xr = self.x_hist_re[p][f];
+                let xi = self.x_hist_im[p][f];
+                sum_p += xr * xr + xi * xi;
+            }
+            self.total_power[f] = if !self.total_power[f].is_finite() || !sum_p.is_finite() {
+                if sum_p.is_finite() {
+                    sum_p
+                } else {
+                    0.0
                 }
-                self.raw_power_sum[f] = sum_p;
-                self.total_power[f] = if !self.total_power[f].is_finite() || !sum_p.is_finite() {
-                    if sum_p.is_finite() {
-                        sum_p
-                    } else {
-                        0.0
-                    }
-                } else {
-                    0.7 * self.total_power[f] + 0.3 * sum_p
-                };
-            }
-        } else {
-            for f in 0..AEC_BINS {
-                let old_r = self.x_hist_re[self.x_head][f];
-                let old_i = self.x_hist_im[self.x_head][f];
-                let new_r = self.fft_re[f];
-                let new_i = self.fft_im[f];
-                self.x_hist_re[self.x_head][f] = new_r;
-                self.x_hist_im[self.x_head][f] = new_i;
-                let old_p = old_r * old_r + old_i * old_i;
-                let new_p = new_r * new_r + new_i * new_i;
-                let sum_p = (self.raw_power_sum[f] - old_p + new_p).max(0.0);
-                self.raw_power_sum[f] = sum_p;
-                self.total_power[f] = if !self.total_power[f].is_finite() || !sum_p.is_finite() {
-                    if sum_p.is_finite() {
-                        sum_p
-                    } else {
-                        0.0
-                    }
-                } else {
-                    0.7 * self.total_power[f] + 0.3 * sum_p
-                };
-            }
+            } else {
+                0.7 * self.total_power[f] + 0.3 * sum_p
+            };
         }
 
         // 3. Precompute `echo_est` for the NEXT 128-sample frame (strictly causal, 0 added latency).
-        self.predict_echo_l();
-        if self.stereo_diff {
-            self.predict_echo_r();
-        } else {
-            self.echo_est_r.copy_from_slice(&self.echo_est_l);
+        if !hard_reset {
+            self.predict_echo_l();
+            if self.stereo_diff {
+                self.predict_echo_r();
+            } else {
+                self.echo_est_r.copy_from_slice(&self.echo_est_l);
+            }
         }
     }
 
@@ -483,8 +477,10 @@ impl EchoCancellerState {
                 // conj(X) * E = (xr - j xi)(er + j ei) = (xr*er + xi*ei) + j(xr*ei - xi*er)
                 let gr = (xr * er + xi * ei) * step;
                 let gi = (xr * ei - xi * er) * step;
-                self.w_l_re[p][f] = sanitize_sample(self.w_l_re[p][f] * AEC_LEAKAGE + gr);
-                self.w_l_im[p][f] = sanitize_sample(self.w_l_im[p][f] * AEC_LEAKAGE + gi);
+                self.w_l_re[p][f] =
+                    sanitize_sample(self.w_l_re[p][f] * AEC_LEAKAGE + gr).clamp(-4.0, 4.0);
+                self.w_l_im[p][f] =
+                    sanitize_sample(self.w_l_im[p][f] * AEC_LEAKAGE + gi).clamp(-4.0, 4.0);
             }
         }
 
@@ -519,8 +515,10 @@ impl EchoCancellerState {
                 let ei = self.err_im[f];
                 let gr = (xr * er + xi * ei) * step;
                 let gi = (xr * ei - xi * er) * step;
-                self.w_r_re[p][f] = sanitize_sample(self.w_r_re[p][f] * AEC_LEAKAGE + gr);
-                self.w_r_im[p][f] = sanitize_sample(self.w_r_im[p][f] * AEC_LEAKAGE + gi);
+                self.w_r_re[p][f] =
+                    sanitize_sample(self.w_r_re[p][f] * AEC_LEAKAGE + gr).clamp(-4.0, 4.0);
+                self.w_r_im[p][f] =
+                    sanitize_sample(self.w_r_im[p][f] * AEC_LEAKAGE + gi).clamp(-4.0, 4.0);
             }
         }
         for _ in 0..AEC_CONSTRAIN_PER_FRAME {
@@ -551,8 +549,10 @@ impl EchoCancellerState {
             &self.cos_tw,
             &self.sin_tw,
         );
-        self.w_l_re[p].copy_from_slice(&self.fft_re[..AEC_BINS]);
-        self.w_l_im[p].copy_from_slice(&self.fft_im[..AEC_BINS]);
+        for f in 0..AEC_BINS {
+            self.w_l_re[p][f] = sanitize_sample(self.fft_re[f]).clamp(-4.0, 4.0);
+            self.w_l_im[p][f] = sanitize_sample(self.fft_im[f]).clamp(-4.0, 4.0);
+        }
     }
 
     fn constrain_partition_r(&mut self, p: usize) {
@@ -576,8 +576,10 @@ impl EchoCancellerState {
             &self.cos_tw,
             &self.sin_tw,
         );
-        self.w_r_re[p].copy_from_slice(&self.fft_re[..AEC_BINS]);
-        self.w_r_im[p].copy_from_slice(&self.fft_im[..AEC_BINS]);
+        for f in 0..AEC_BINS {
+            self.w_r_re[p][f] = sanitize_sample(self.fft_re[f]).clamp(-4.0, 4.0);
+            self.w_r_im[p][f] = sanitize_sample(self.fft_im[f]).clamp(-4.0, 4.0);
+        }
     }
 
     fn predict_echo_l(&mut self) {
@@ -607,7 +609,7 @@ impl EchoCancellerState {
             &self.sin_tw,
         );
         for (dst, &src) in self.echo_est_l.iter_mut().zip(&self.fft_re[AEC_BLOCK..]) {
-            *dst = sanitize_sample(src.clamp(-4.0, 4.0));
+            *dst = sanitize_sample(src).clamp(-1.5, 1.5);
         }
     }
 
@@ -638,7 +640,7 @@ impl EchoCancellerState {
             &self.sin_tw,
         );
         for (dst, &src) in self.echo_est_r.iter_mut().zip(&self.fft_re[AEC_BLOCK..]) {
-            *dst = sanitize_sample(src.clamp(-4.0, 4.0));
+            *dst = sanitize_sample(src).clamp(-1.5, 1.5);
         }
     }
 }
@@ -816,8 +818,13 @@ impl NotchBankState {
         for bin in (min_bin - 9)..=(max_bin + 9) {
             let re = self.fft_re[bin];
             let im = self.fft_im[bin];
-            let mag = (re * re + im * im).sqrt() * scale;
-            self.bin_db[bin] = if mag > 1e-6 {
+            let mag2 = re * re + im * im;
+            let mag = if mag2.is_finite() {
+                mag2.sqrt() * scale
+            } else {
+                0.0
+            };
+            self.bin_db[bin] = if mag.is_finite() && mag > 1e-6 {
                 20.0 * mag.log10()
             } else {
                 -120.0
@@ -1086,8 +1093,8 @@ impl AntiFeedbackProcessor {
         let d_sin = self.osc_step_sin;
 
         for i in 0..n {
-            let mut l = sanitize_sample(left[i]);
-            let mut r = sanitize_sample(right[i]);
+            let mut l = sanitize_sample(left[i]).clamp(-4.0, 4.0);
+            let mut r = sanitize_sample(right[i]).clamp(-4.0, 4.0);
 
             // 1. 85 Hz sub-bass / desk rumble guard.
             l = self.hpf_l.process(l);
@@ -1098,7 +1105,7 @@ impl AntiFeedbackProcessor {
                 if let Some(aec) = self.aec.as_mut() {
                     let ref_s = speaker_ref
                         .and_then(|buf| buf.get(i).copied())
-                        .map_or(0.0, sanitize_sample);
+                        .map_or(0.0, |v| sanitize_sample(v).clamp(-4.0, 4.0));
                     let (el, er) = aec.process_sample(l, r, ref_s, strength);
                     l = el;
                     r = er;
@@ -1590,5 +1597,113 @@ mod tests {
             0,
             "active notches must decay cleanly when strength is lowered to 0.0"
         );
+    }
+
+    #[test]
+    fn aec_impulse_spike_and_silence_stays_bounded_without_static() {
+        let mut aec = EchoCancellerState::new();
+        let mut seed = 0x55AA_1234u32;
+
+        // Block 0: extreme 1e20 spikes on mic and speaker_ref.
+        for i in 0..AEC_BLOCK {
+            let spike = if i & 1 == 0 { 1e20 } else { -1e20 };
+            let (el, er) = aec.process_sample(spike, -spike, spike, 1.0);
+            assert!(el.is_finite() && el.abs() <= 4.0);
+            assert!(er.is_finite() && er.abs() <= 4.0);
+        }
+        assert!(aec.far_energy_avg.is_finite());
+
+        // Blocks 1..17: loud broadband speaker transient while mic is silent.
+        for _ in 0..16 {
+            for _ in 0..AEC_BLOCK {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let ref_s = ((seed >> 8) as f32 / 16_777_216.0) * 2.0 - 1.0;
+                let (el, er) = aec.process_sample(0.0, 0.0, ref_s, 1.0);
+                assert!(el.is_finite() && el.abs() <= 1.5);
+                assert!(er.is_finite() && er.abs() <= 1.5);
+            }
+        }
+
+        // Blocks 17..52: pure silence must drain cleanly with zero static.
+        let mut tail_peak = 0.0f32;
+        for blk in 0..35 {
+            for _ in 0..AEC_BLOCK {
+                let (el, er) = aec.process_sample(0.0, 0.0, 0.0, 1.0);
+                assert!(el.is_finite() && el.abs() <= 1.5);
+                assert!(er.is_finite() && er.abs() <= 1.5);
+                if blk == 34 {
+                    tail_peak = tail_peak.max(el.abs()).max(er.abs());
+                }
+            }
+        }
+        assert!(
+            tail_peak < 1e-6,
+            "expected silent tail after spike+transient, got {tail_peak}"
+        );
+        assert!(aec.far_energy_avg.is_finite());
+        assert!(aec.total_power.iter().all(|&p| p.is_finite() && p >= 0.0));
+        for p in 0..AEC_PARTITIONS {
+            assert!(aec.w_l_re[p]
+                .iter()
+                .chain(&aec.w_l_im[p])
+                .chain(&aec.w_r_re[p])
+                .chain(&aec.w_r_im[p])
+                .all(|&w| w.is_finite() && w.abs() <= 4.0));
+        }
+    }
+
+    #[test]
+    fn aec_forced_divergence_freezes_adaptation_and_zeros_weights() {
+        let mut aec = EchoCancellerState::new();
+        aec.far_energy_avg = f32::INFINITY;
+        aec.x_hist_re[0].fill(1.0);
+        aec.total_power.fill(1.0);
+        aec.w_l_re[0].fill(2.0);
+        aec.w_r_re[0].fill(2.0);
+        aec.echo_est_l.fill(1.0);
+        aec.echo_est_r.fill(1.0);
+
+        // Severe divergence (err_e = 128 >> 16 * 0 + 1e-4) must immediately zero weights & echo_est.
+        for _ in 0..AEC_BLOCK {
+            let (el, er) = aec.process_sample(0.0, 0.0, 0.5, 1.0);
+            assert!(el.is_finite() && er.is_finite());
+        }
+        assert!(aec.far_energy_avg.is_finite());
+        assert_eq!(aec.diverge_streak, 0);
+        assert!(aec
+            .echo_est_l
+            .iter()
+            .chain(&aec.echo_est_r)
+            .all(|&v| v == 0.0));
+        for p in 0..AEC_PARTITIONS {
+            assert!(aec.w_l_re[p]
+                .iter()
+                .chain(&aec.w_l_im[p])
+                .chain(&aec.w_r_re[p])
+                .chain(&aec.w_r_im[p])
+                .all(|&w| w == 0.0));
+        }
+
+        // Moderate divergence (4*mic_e < err_e <= 16*mic_e): freeze on 1, damp 0.25 on 2-3, zero on 4.
+        aec.far_energy_avg = 1.0;
+        aec.x_hist_re[0].fill(1.0);
+        aec.total_power.fill(1.0);
+        aec.w_l_re[0].fill(1.0);
+        aec.w_r_re[0].fill(1.0);
+        let expected = [(1u8, 1.0f32), (2, 0.25), (3, 0.0625), (0, 0.0)];
+        for (exp_streak, exp_w) in expected {
+            aec.echo_est_l.fill(-0.2);
+            aec.echo_est_r.fill(-0.2);
+            for _ in 0..AEC_BLOCK {
+                let _ = aec.process_sample(0.1, 0.1, 0.0, 1.0);
+            }
+            assert_eq!(aec.diverge_streak, exp_streak);
+            assert_eq!(aec.w_l_re[0][0], exp_w);
+        }
+        assert!(aec
+            .echo_est_l
+            .iter()
+            .chain(&aec.echo_est_r)
+            .all(|&v| v == 0.0));
     }
 }

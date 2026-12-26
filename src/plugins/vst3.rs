@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use parking_lot::Mutex;
 
 use crate::domain::models::{PluginDescriptor, PluginFormat, PluginParamValue, MAX_PLUGIN_PARAMS};
+use crate::dsp::sanitize_sample;
 use crate::error::Result;
 
 use super::{
@@ -550,6 +551,9 @@ impl ParamChanges {
     }
 
     fn set(&mut self, id: u32, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
         let value = value.clamp(0.0, 1.0);
         if let Some(q) = self.queues[..self.count].iter_mut().find(|q| q.id == id) {
             q.value = value;
@@ -1078,15 +1082,31 @@ impl PluginInstance for Vst3Plugin {
             return;
         }
         if self.main_in == 1 {
-            for ((d, l), r) in self.audio[IN_L][..n].iter_mut().zip(&*left).zip(&*right) {
-                *d = 0.5 * (l + r);
+            for ((d, &l), &r) in self.audio[IN_L][..n]
+                .iter_mut()
+                .zip(&left[..n])
+                .zip(&right[..n])
+            {
+                *d = sanitize_sample(0.5 * (sanitize_sample(l) + sanitize_sample(r)));
             }
         } else {
-            self.audio[IN_L][..n].copy_from_slice(&left[..n]);
-            self.audio[IN_R][..n].copy_from_slice(&right[..n]);
+            for (d, &s) in self.audio[IN_L][..n].iter_mut().zip(&left[..n]) {
+                *d = sanitize_sample(s);
+            }
+            for (d, &s) in self.audio[IN_R][..n].iter_mut().zip(&right[..n]) {
+                *d = sanitize_sample(s);
+            }
         }
         if self.uses_silence_in {
             self.audio[SILENCE][..n].fill(0.0);
+        }
+        self.audio[OUT_L][..n].fill(0.0);
+        self.audio[OUT_R][..n].fill(0.0);
+        for bus in &mut self.inputs {
+            bus.silence_flags = 0;
+        }
+        for bus in &mut self.outputs {
+            bus.silence_flags = 0;
         }
         while let Ok((id, value)) = self.edits.pop() {
             self.changes.set(id, value);
@@ -1114,9 +1134,23 @@ impl PluginInstance for Vst3Plugin {
         if !ok {
             return;
         }
-        left[..n].copy_from_slice(&self.audio[OUT_L][..n]);
-        let r = if self.main_out >= 2 { OUT_R } else { OUT_L };
-        right[..n].copy_from_slice(&self.audio[r][..n]);
+        let sf = self.outputs[0].silence_flags;
+        if (sf & 1) != 0 {
+            left[..n].fill(0.0);
+        } else {
+            left[..n].copy_from_slice(&self.audio[OUT_L][..n]);
+        }
+        if self.main_out >= 2 {
+            if (sf & 2) != 0 {
+                right[..n].fill(0.0);
+            } else {
+                right[..n].copy_from_slice(&self.audio[OUT_R][..n]);
+            }
+        } else if (sf & 1) != 0 {
+            right[..n].fill(0.0);
+        } else {
+            right[..n].copy_from_slice(&self.audio[OUT_L][..n]);
+        }
         sanitize_block(&mut left[..n]);
         sanitize_block(&mut right[..n]);
     }
@@ -1337,6 +1371,23 @@ mod tests {
         }
         assert_eq!(c.count, MAX_CHANGES);
         assert!(c.queues.iter().all(|q| q.value <= 1.0));
+    }
+
+    #[test]
+    fn param_changes_ignores_non_finite_values() {
+        let mut c = ParamChanges::new();
+        c.set(1, f64::NAN);
+        c.set(2, f64::INFINITY);
+        c.set(3, f64::NEG_INFINITY);
+        assert_eq!(c.count, 0);
+
+        c.set(7, 0.4);
+        c.set(7, f64::NAN);
+        c.set(7, f64::INFINITY);
+        c.set(7, f64::NEG_INFINITY);
+        assert_eq!(c.count, 1);
+        assert_eq!(c.queues[0].id, 7);
+        assert_eq!(c.queues[0].value, 0.4);
     }
 
     #[test]
