@@ -9,17 +9,14 @@ use gpui::{
 
 use crate::domain::models::{MixColumnId, RecordingFileInfo, RecordingSource, WavBitDepth};
 use crate::ui::components::controls::{button, danger_icon_button, segmented, ViewAction};
-use crate::ui::design::icons::{
-    icon, FOLDER, PLAY, RECORD_DOT, REFRESH, STOP_SQUARE, TAPE_REEL, TRASH,
-};
+use crate::ui::design::icons::{icon, FOLDER, PLAY, RECORD_DOT, REFRESH, STOP_SQUARE, TRASH};
 use crate::ui::design::theme::{alpha, ink_on, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
 use crate::ui::design::typography::{
-    tabular_nums, MONO_FONT_FAMILY, TEXT_BODY, TEXT_CAPTION, TEXT_CONTROL, TEXT_PAGE_TITLE,
-    TEXT_SECTION,
+    tabular_nums, MONO_FONT_FAMILY, TEXT_BODY, TEXT_CAPTION, TEXT_CONTROL, TEXT_SECTION,
 };
 use crate::ui::model::{format_bytes, format_duration_ms};
-use crate::ui::pages::{page_column, page_scaffold};
+use crate::ui::pages::{page_column, page_scaffold, page_title};
 use crate::ui::state::MixerView;
 
 impl MixerView {
@@ -104,44 +101,7 @@ impl MixerView {
             .items_center()
             .justify_between()
             .gap(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .size(px(38.0))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(RADIUS_CARD))
-                            .bg(alpha(if rec { p.danger } else { p.accent }, 0.16))
-                            .child(icon(TAPE_REEL, 20.0, if rec { p.danger } else { p.accent })),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_PAGE_TITLE))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Studio Recorder"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_CONTROL))
-                                    .text_color(p.text_secondary)
-                                    .child(format!(
-                                        "Lossless {} WAV tape deck with lock-free capture from any active mix",
-                                        bit_depth.label()
-                                    )),
-                            ),
-                    ),
-            )
+            .child(page_title("Recorder"))
             .child(
                 div()
                     .flex()
@@ -193,10 +153,10 @@ impl MixerView {
             self.recorder
                 .active_file
                 .clone()
-                .unwrap_or_else(|| "Recording in progress...".to_owned())
+                .unwrap_or_else(|| "Recording…".to_owned())
         } else {
             format!(
-                "{} Hz · {} stereo · Saving to {}",
+                "{} Hz · {} · Saves to {}",
                 self.engine_status.sample_rate,
                 bit_depth.label(),
                 self.recordings_dir().display()
@@ -264,7 +224,7 @@ impl MixerView {
                     .text_size(px(TEXT_CAPTION))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.text_muted)
-                    .child("Source Mix"),
+                    .child("Mix"),
             )
             .child(source_pills);
 
@@ -350,7 +310,7 @@ impl MixerView {
                                     .text_size(px(TEXT_CAPTION))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.text_muted)
-                                    .child("WAV Bit Depth"),
+                                    .child("Bit Depth"),
                             )
                             .child(segmented(
                                 "recp-bit-depth",
@@ -379,7 +339,7 @@ impl MixerView {
                                 div()
                                     .text_size(px(TEXT_CAPTION))
                                     .text_color(p.text_muted)
-                                    .child(format!("{source_label} Input Level")),
+                                    .child(format!("{source_label} Level")),
                             )
                             .child(
                                 div()
@@ -468,7 +428,7 @@ impl MixerView {
                         div()
                             .text_size(px(TEXT_CAPTION))
                             .text_color(p.text_muted)
-                            .child("Press Start Recording above to capture a WAV track."),
+                            .child("Press Start Recording to make one."),
                     ),
             );
         } else {

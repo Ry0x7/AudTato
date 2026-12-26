@@ -133,7 +133,7 @@ impl MixerView {
                                 div()
                                     .text_size(px(TEXT_CAPTION - 1.5))
                                     .text_color(p.text_muted)
-                                    .child("Saved Profile"),
+                                    .child("Profile"),
                             )
                         }),
                 )
@@ -178,7 +178,7 @@ impl MixerView {
                 rail_tile(
                     "sb-help",
                     icon(HELP_CIRCLE, 20.0, p.text_secondary).into_any_element(),
-                    "Help & Guide",
+                    "Guide",
                     collapsed,
                     &p,
                 )

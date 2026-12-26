@@ -92,10 +92,10 @@ impl MixerView {
         let any_non_unity = strip_sessions.iter().any(|s| (s.volume - 1.0).abs() > 0.01);
         let source_label = source_display_name(&ch.source, &self.devices);
         let subtitle = if count == 0 {
-            format!("{source_label} · No active audio sessions")
+            format!("{source_label} · nothing playing")
         } else {
             format!(
-                "{source_label} · {count} active app{}",
+                "{source_label} · {count} app{}",
                 if count == 1 { "" } else { "s" }
             )
         };
@@ -183,7 +183,7 @@ impl MixerView {
                         .text_size(px(TEXT_BODY))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text_secondary)
-                        .child("No active apps on this strip"),
+                        .child("Nothing playing here"),
                 )
                 .child(
                     div()
@@ -191,10 +191,10 @@ impl MixerView {
                         .text_center()
                         .text_size(px(TEXT_CAPTION))
                         .text_color(p.text_muted)
-                        .child("Apps playing audio to this input appear here automatically with individual volume and mute controls."),
+                        .child("Apps show up here when they play through this channel."),
                 )
                 .child(
-                    button("apps-modal-empty-refresh", Some(REFRESH), "Refresh Sessions", &p)
+                    button("apps-modal-empty-refresh", Some(REFRESH), "Refresh", &p)
                         .mt(px(4.0))
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.refresh_endpoint_sessions(cx);

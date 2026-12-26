@@ -50,7 +50,7 @@ pub const THEME_GROUPS: [(&str, &[ThemeId]); 3] = [
         ],
     ),
     (
-        "Iconic Palettes",
+        "Popular",
         &[
             ThemeId::TokyoNight,
             ThemeId::Nord,
@@ -61,7 +61,7 @@ pub const THEME_GROUPS: [(&str, &[ThemeId]); 3] = [
         ],
     ),
     (
-        "Studio Classics",
+        "AudTato",
         &[
             ThemeId::WaveCharcoal,
             ThemeId::ObsidianPro,

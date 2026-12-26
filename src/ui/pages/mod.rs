@@ -9,7 +9,9 @@ pub mod routing;
 pub mod settings;
 pub mod soundboard;
 
-use gpui::{div, prelude::*, px, Div, Stateful};
+use gpui::{div, prelude::*, px, Div, FontWeight, SharedString, Stateful};
+
+use crate::ui::design::typography::TEXT_PAGE_TITLE;
 
 /// Shown on the Mixer and Routing pages while `MeterSnapshot::system_paused` is set.
 pub(crate) const SYSTEM_PAUSED_MESSAGE: &str = "System Audio is off while Voicemeeter is open, because Voicemeeter plays AudTato's sound back and it builds up into a loud buzz. Close Voicemeeter (also in the tray) to hear it again.";
@@ -37,4 +39,12 @@ pub(crate) fn page_column() -> Div {
         .flex()
         .flex_col()
         .gap(px(22.0))
+}
+
+pub(crate) fn page_title(title: impl Into<SharedString>) -> Div {
+    div()
+        .flex_none()
+        .text_size(px(TEXT_PAGE_TITLE))
+        .font_weight(FontWeight::BOLD)
+        .child(title.into())
 }

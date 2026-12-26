@@ -36,20 +36,18 @@ use crate::ui::components::controls::{
     switch, text_input, toggle_pill, ActivePointerDrag, DragPluginSlot, TextFieldId, ViewAction,
 };
 use crate::ui::design::icons::{
-    icon, EQ_BANDS, FOLDER, GLOBE, GRIP_VERTICAL, MICROPHONE, PLUG, PLUS, REFRESH, SEARCH, SLIDERS,
-    TRASH,
+    icon, FOLDER, GLOBE, GRIP_VERTICAL, MICROPHONE, PLUG, PLUS, REFRESH, SEARCH, SLIDERS, TRASH,
 };
 use crate::ui::design::theme::{alpha, ink_on, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
 use crate::ui::design::typography::{
-    tabular_nums, MONO_FONT_FAMILY, TEXT_BODY, TEXT_CAPTION, TEXT_CONTROL, TEXT_PAGE_TITLE,
-    TEXT_SECTION,
+    tabular_nums, MONO_FONT_FAMILY, TEXT_BODY, TEXT_CAPTION, TEXT_CONTROL, TEXT_SECTION,
 };
 use crate::ui::model::{
     format_db, format_hz, format_ratio, hz_to_ratio, range_to_ratio, ratio_to_hz,
 };
 use crate::ui::overlays::fx_sheet::{next_hz, next_linear, param_slider_row};
-use crate::ui::pages::{page_column, page_scaffold};
+use crate::ui::pages::{page_column, page_scaffold, page_title};
 use crate::ui::state::{clamp_scroll_y, MixerView};
 
 const EQ_MIN_DB: f32 = -18.0;
@@ -416,7 +414,7 @@ pub(crate) fn render_input_mode_selector(
                             div()
                                 .text_size(px(TEXT_CONTROL))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child("Input Channel"),
+                                .child("Mic Input"),
                         ),
                 )
                 .child(segmented(
@@ -451,7 +449,7 @@ pub(crate) fn render_input_mode_selector(
             div()
                 .text_size(px(TEXT_CAPTION))
                 .text_color(p.text_muted)
-                .child("Most headset, laptop, and USB mics use Stereo. For 2-channel XLR audio interfaces, pick Left (Ch 1) or Right (Ch 2) to mute the unused input."),
+                .child("Most mics use Stereo. If your audio interface plays in one ear, pick the side your mic is plugged into."),
         )
 }
 
@@ -485,7 +483,7 @@ impl MixerView {
                 .items_center()
                 .justify_center()
                 .text_color(p.text_secondary)
-                .child("Create a channel in Mixer to configure Effects & Plugins.");
+                .child("Add a channel in the Mixer first.");
         };
 
         let id = ch.id;
@@ -497,41 +495,7 @@ impl MixerView {
             .items_center()
             .justify_between()
             .gap(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .size(px(38.0))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(RADIUS_CARD))
-                            .bg(p.accent_subtle)
-                            .child(icon(EQ_BANDS, 20.0, p.accent)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_PAGE_TITLE))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(format!("Effects & Plugins · {}", ch.name)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_CONTROL))
-                                    .text_color(p.text_secondary)
-                                    .child("8-band parametric EQ, RNNoise, dynamics, Intellipan, and native VST3/VST2/CLAP rack"),
-                            ),
-                    ),
-            )
+            .child(page_title(format!("Effects · {}", ch.name)))
             .child(
                 div()
                     .flex()
@@ -542,7 +506,7 @@ impl MixerView {
                             .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if fx_on { p.text_primary } else { p.text_muted })
-                            .child(if fx_on { "DSP Active" } else { "DSP Bypassed" }),
+                            .child(if fx_on { "On" } else { "Off" }),
                     )
                     .child(switch(
                         "eff-master-sw",
@@ -1062,7 +1026,7 @@ impl MixerView {
                                 div()
                                     .text_size(px(TEXT_CONTROL))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(format!("Band {} Controls", sel_band + 1)),
+                                    .child(format!("Band {}", sel_band + 1)),
                             )
                             .child(kind_pills),
                     )
@@ -1213,7 +1177,7 @@ impl MixerView {
                         div()
                             .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::MEDIUM)
-                            .child("High-Pass Rumble Filter"),
+                            .child("Low Cut"),
                     ),
             )
             .child(div().flex_1().child(param_slider_row(
@@ -1257,7 +1221,7 @@ impl MixerView {
                                 div()
                                     .text_size(px(TEXT_SECTION))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("8-Band Visual Equalizer"),
+                                    .child("Equalizer"),
                             )
                             .child(switch(
                                 "eq-master-sw",
@@ -1361,14 +1325,14 @@ impl MixerView {
                                 div()
                                     .text_size(px(TEXT_SECTION))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Voice Chain Presets"),
+                                    .child("Voice Presets"),
                             ),
                     )
                     .child(
                         div()
                             .text_size(px(TEXT_CAPTION))
                             .text_color(p.text_muted)
-                            .child("One-click studio vocal chains (EQ + Dynamics + RNNoise)"),
+                            .child("Each one sets EQ, noise removal and levels"),
                     ),
             )
             .child(preset_pills);
@@ -1396,7 +1360,7 @@ impl MixerView {
                                         div()
                                             .text_size(px(TEXT_CONTROL))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child("Speaker Anti-Feedback (Karaoke Shield)"),
+                                            .child("Speaker Anti-Feedback"),
                                     )
                                     .when(af.enabled, |d| {
                                         d.child(
@@ -1409,7 +1373,7 @@ impl MixerView {
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(p.success)
                                                 .child(if af.low_latency_mic {
-                                                    "Live · Low-Latency"
+                                                    "Low delay"
                                                 } else {
                                                     "Live"
                                                 }),
@@ -1420,7 +1384,7 @@ impl MixerView {
                                 div()
                                     .text_size(px(TEXT_CAPTION))
                                     .text_color(p.text_muted)
-                                    .child("Adaptive 8-notch howl killer, subtle phase-break shift & non-mic speaker echo cancel"),
+                                    .child("Stops howling and echo when your mic hears your speakers"),
                             ),
                     )
                     .child(switch(
@@ -1512,7 +1476,7 @@ impl MixerView {
                     .child(
                         toggle_pill(
                             "eff-af-aec",
-                            "Speaker Echo Cancel",
+                            "Remove Speaker Echo",
                             af.echo_cancel,
                             p.accent,
                             p,
@@ -1530,7 +1494,7 @@ impl MixerView {
                     .child(
                         toggle_pill(
                             "eff-af-lowlat",
-                            "Low-Latency Mic Path",
+                            "Less Mic Delay",
                             af.low_latency_mic,
                             p.success,
                             p,
@@ -1553,7 +1517,7 @@ impl MixerView {
                             div()
                                 .text_size(px(TEXT_CAPTION))
                                 .text_color(p.warn)
-                                .child("Tip: Turn off RNNoise while singing karaoke for natural vocals and lowest lag"),
+                                .child("For karaoke, turn off Noise Removal. Your voice sounds more natural, with less delay"),
                         )
                     }),
             );
@@ -1577,13 +1541,13 @@ impl MixerView {
                                 div()
                                     .text_size(px(TEXT_CONTROL))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("RNNoise Neural Suppression"),
+                                    .child("Noise Removal"),
                             )
                             .child(
                                 div()
                                     .text_size(px(TEXT_CAPTION))
                                     .text_color(p.text_muted)
-                                    .child("Real-time AI removal of fans, AC, and keyboard noise"),
+                                    .child("Removes fans, AC and keyboards"),
                             ),
                     )
                     .child(switch(
@@ -1645,15 +1609,13 @@ impl MixerView {
                                 div()
                                     .text_size(px(TEXT_CONTROL))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("De-Esser (4:1 Split-Band)"),
+                                    .child("De-Esser"),
                             )
                             .child(
                                 div()
                                     .text_size(px(TEXT_CAPTION))
                                     .text_color(p.text_muted)
-                                    .child(
-                                        "Tames harsh S / T sibilance without dulling voice body",
-                                    ),
+                                    .child("Softens sharp S and T sounds"),
                             ),
                     )
                     .child(switch(
@@ -1901,7 +1863,7 @@ impl MixerView {
                         div()
                             .text_size(px(TEXT_CAPTION))
                             .text_color(p.text_muted)
-                            .child("120 Hz Sidechain HPF"),
+                            .child("Ignore Bass"),
                     )
                     .child(switch(
                         "eff-gate-hpf",
@@ -2079,7 +2041,7 @@ impl MixerView {
                         div()
                             .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Brickwall Limiter"),
+                            .child("Limiter"),
                     )
                     .child(switch(
                         "eff-lim-sw",
@@ -2144,15 +2106,13 @@ impl MixerView {
                                 div()
                                     .text_size(px(TEXT_CONTROL))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Auto-Gain (AGC)"),
+                                    .child("Auto Gain"),
                             )
                             .child(
                                 div()
                                     .text_size(px(TEXT_CAPTION))
                                     .text_color(p.text_muted)
-                                    .child(
-                                    "Keeps quiet/loud speech steady without boosting room noise",
-                                ),
+                                    .child("Evens out quiet and loud speech"),
                             ),
                     )
                     .child(switch(
@@ -2314,9 +2274,7 @@ impl MixerView {
                                 div()
                                     .text_size(px(TEXT_CAPTION))
                                     .text_color(p.text_muted)
-                                    .child(
-                                        "Plosive pop shield, breath softening, chest warmth & air",
-                                    ),
+                                    .child("Softens pops and breaths, adds warmth"),
                             ),
                     )
                     .child(switch(
@@ -2466,7 +2424,7 @@ impl MixerView {
                                 div()
                                     .text_size(px(TEXT_CAPTION))
                                     .text_color(p.text_muted)
-                                    .child("Bass-mono stereo widener, clarity exciter, night mode & footsteps"),
+                                    .child("Wider stereo, more clarity, night mode and footsteps"),
                             ),
                     )
                     .child(switch(
@@ -2524,14 +2482,8 @@ impl MixerView {
                     view.mutate_channel_dsp(
                         id,
                         |d| {
-                            d.audio_enhancer.clarity = next_linear(
-                                input,
-                                d.audio_enhancer.clarity,
-                                0.0,
-                                1.0,
-                                0.05,
-                                0.30,
-                            );
+                            d.audio_enhancer.clarity =
+                                next_linear(input, d.audio_enhancer.clarity, 0.0, 1.0, 0.05, 0.30);
                             d.audio_enhancer.preset = AudioEnhancerPreset::Custom;
                             d.audio_enhancer.enabled = true;
                         },
@@ -2640,13 +2592,13 @@ impl MixerView {
                                     div()
                                         .text_size(px(TEXT_CONTROL))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .child("Mic Auto-Ducking"),
+                                        .child("Duck Under Mic"),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(TEXT_CAPTION))
                                         .text_color(p.text_muted)
-                                        .child("Smoothly lowers this channel while you speak into your mic"),
+                                        .child("Turns this channel down while you talk"),
                                 ),
                         )
                         .child(switch(
@@ -2899,7 +2851,7 @@ impl MixerView {
                         div()
                             .text_size(px(TEXT_BODY))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Spatial Audio & 8D Audio"),
+                            .child("3D and 8D Sound"),
                     )
                     .child(
                         div()
@@ -2940,12 +2892,12 @@ impl MixerView {
                         make_mode(SpatialMode::Off),
                     ),
                     (
-                        "Spatial 3D".into(),
+                        "3D".into(),
                         mode == SpatialMode::Spatial3D,
                         make_mode(SpatialMode::Spatial3D),
                     ),
                     (
-                        "8D Orbit".into(),
+                        "8D".into(),
                         mode == SpatialMode::Orbit8D,
                         make_mode(SpatialMode::Orbit8D),
                     ),
@@ -3540,9 +3492,9 @@ impl MixerView {
                         .child(radar)
                         .child(div().text_size(px(10.5)).text_color(p.text_muted).child(
                             if mode == SpatialMode::Orbit8D {
-                                "Click ring to adjust room depth"
+                                "Click the ring to change room size"
                             } else {
-                                "Drag radar to place 3D source · Double-click resets"
+                                "Drag to place the sound. Double-click to reset"
                             },
                         )),
                 )
@@ -3574,7 +3526,7 @@ impl MixerView {
                         div()
                             .text_size(px(TEXT_BODY))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Native VST3 / VST2 / CLAP Plugin Rack"),
+                            .child("Plugins"),
                     )
                     .child(
                         div()
@@ -3635,7 +3587,7 @@ impl MixerView {
                     )
                     .child({
                         let ch_id = ch.id;
-                        button("eff-import-chain", Some(FOLDER), "Import VST Chain…", p).on_click(
+                        button("eff-import-chain", Some(FOLDER), "Import Chain…", p).on_click(
                             cx.listener(move |view, _, _, cx| {
                                 view.pick_and_import_vst_chain(ch_id, cx)
                             }),
@@ -3652,7 +3604,7 @@ impl MixerView {
                 .bg(p.bg_inset)
                 .text_size(px(TEXT_CONTROL))
                 .text_color(p.text_muted)
-                .child("No audio plugins loaded on this channel. Click + Add Plugin to insert VST3, VST2, or CLAP effects. Import VST Chain... accepts Wave Link (.json), Cantabile (.cantabileRack / .cantabileSong), and Light Host (.settings / .xml).")
+                .child("No plugins on this channel yet. Add a VST3, VST2 or CLAP plugin, or import a chain from Wave Link, Cantabile or Light Host.")
                 .into_any_element()
         } else {
             let mut rows = div().flex().flex_col().gap(px(6.0));
@@ -3672,7 +3624,7 @@ impl MixerView {
                     div()
                         .text_size(px(TEXT_CAPTION))
                         .text_color(p.text_secondary)
-                        .child("Scanning VST3, VST2, and CLAP folders in background..."),
+                        .child("Looking for plugins…"),
                 )
                 .child(gated_skeleton_rows("vst", 4, self.scan_nonce, p))
         });
@@ -3844,7 +3796,7 @@ impl MixerView {
                     .text_size(px(TEXT_CONTROL))
                     .text_color(p.text_muted)
                     .child(if catalog.is_empty() {
-                        "No VST3, VST2, or CLAP plugins found. Add custom folders in Settings and click Scan Plugins."
+                        "No plugins found. Add their folder in Settings, then click Scan Plugins."
                     } else {
                         "No plugins match your search."
                     }),
@@ -3908,7 +3860,7 @@ impl MixerView {
                         "eff-plug-search",
                         TextFieldId::PluginSearch,
                         &self.plugin_search,
-                        "Search installed plugins by name or vendor (Elgato, MuseFX, ReaPlugs...)",
+                        "Search by plugin or maker",
                         Some(SEARCH),
                         self.focused_field == Some(TextFieldId::PluginSearch),
                         p,

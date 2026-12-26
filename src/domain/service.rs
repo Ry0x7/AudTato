@@ -1802,7 +1802,7 @@ impl MixerService {
                 direct_discord_passthrough: false,
                 voice_channels_protected: 0,
                 system_overlap_resolved: false,
-                notes: vec!["Discord Stream Safe protection turned off.".into()],
+                notes: vec!["Discord Safe is off.".into()],
             });
         }
 
@@ -1881,17 +1881,17 @@ impl MixerService {
             let system_overlap_resolved = guard_unisolated_system_overlap(state, &devices);
             let mut notes = Vec::new();
             if exclusive_active {
-                notes.push("Exclusive Monitor is active: Discord peer voices stay private in your headset during whole-screen shares.".into());
+                notes.push("Friends don't hear their own voices when you share your whole screen.".into());
             } else {
-                notes.push("Shared-only audio device detected: enabled direct Discord passthrough so Discord's own exclusion hides peer voices on full-screen shares.".into());
+                notes.push("Discord plays straight into your Windows default device, so screen shares leave out friends' voices.".into());
             }
             if voice_protected > 0 {
                 notes.push(format!(
-                    "Protected {voice_protected} voice channel(s) against stream feedback."
+                    "Voice channels kept out of your stream: {voice_protected}."
                 ));
             }
             if system_overlap_resolved {
-                notes.push("Muted overlapping System loopback routes so games don't double into Discord/Stream.".into());
+                notes.push("System Audio no longer doubles your games in the stream.".into());
             }
 
             Ok(DiscordStreamSafeSummary {

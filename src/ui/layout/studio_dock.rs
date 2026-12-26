@@ -585,7 +585,7 @@ impl MixerView {
                 .justify_center()
                 .text_size(px(TEXT_CAPTION))
                 .text_color(p.text_muted)
-                .child("No sound pads configured")
+                .child("No sound pads")
         } else {
             let mut rows = div().flex_1().w_full().flex().flex_col().gap(px(6.0));
             for chunk in pads.chunks(3) {
@@ -785,7 +785,7 @@ impl MixerView {
             .as_deref()
             .and_then(|f| Path::new(f).file_name().and_then(|n| n.to_str()))
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("{} saved take(s)", self.recordings.len()));
+            .unwrap_or_else(|| format!("{} saved", self.recordings.len()));
 
         let action_row = div()
             .flex_1()

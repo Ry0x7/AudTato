@@ -223,7 +223,7 @@ pub(crate) fn potato_source_placeholder(is_hardware: bool) -> &'static str {
     if is_hardware {
         "+ Select Input"
     } else {
-        "+ Assign App / Sink"
+        "+ Pick App or Device"
     }
 }
 
@@ -3589,7 +3589,7 @@ mod tests {
     #[test]
     fn potato_source_placeholder_distinguishes_hardware_and_virtual_strips() {
         assert_eq!(potato_source_placeholder(true), "+ Select Input");
-        assert_eq!(potato_source_placeholder(false), "+ Assign App / Sink");
+        assert_eq!(potato_source_placeholder(false), "+ Pick App or Device");
     }
 
     #[test]

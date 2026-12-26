@@ -8,8 +8,8 @@ use gpui::{
 
 use crate::ui::components::controls::button_raw;
 use crate::ui::design::icons::{
-    brand_mark, icon, ARROW_DOWN, EYE, HEART, HELP_CIRCLE, MENU, MINI_WINDOW, MOON, PLUS, SUN,
-    WIN_CLOSE, WIN_MAX, WIN_MIN, WIN_RESTORE,
+    brand_mark, icon, ARROW_DOWN, EYE, MENU, MINI_WINDOW, MOON, PLUS, SUN, WIN_CLOSE, WIN_MAX,
+    WIN_MIN, WIN_RESTORE,
 };
 use crate::ui::design::theme::{alpha, ink_on};
 use crate::ui::design::tokens::{
@@ -27,6 +27,7 @@ impl MixerView {
         let p = self.palette();
         let running = self.engine_status.running;
         let hidden = self.hidden_count();
+        let pro = self.is_pro();
 
         let brand = div()
             .flex()
@@ -43,11 +44,14 @@ impl MixerView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("AudTato"),
             )
-            .child(div().size(px(8.0)).rounded(px(RADIUS_PILL)).bg(if running {
-                p.success
-            } else {
-                p.text_muted
-            }));
+            // Outside Pro mode the center pill already says whether audio runs.
+            .when(pro, |d| {
+                d.child(div().size(px(8.0)).rounded(px(RADIUS_PILL)).bg(if running {
+                    p.success
+                } else {
+                    p.text_muted
+                }))
+            });
 
         let sr_khz = f64::from(self.engine_status.sample_rate) / 1000.0;
         let lat_ms = f64::from(self.engine_status.buffer_frames) * 1000.0
@@ -58,7 +62,6 @@ impl MixerView {
             "SHRD"
         };
         let xruns = self.engine_status.xrun_count;
-        let pro = self.is_pro();
         let (pill_label, status_color) = if pro {
             let color = if xruns > 0 {
                 p.warn
@@ -78,7 +81,7 @@ impl MixerView {
         } else if self.state.master.discord_stream_safe {
             ("Discord Safe".to_owned(), p.success)
         } else if self.state.engine.safe_buffer_mode {
-            ("Safe Mode".to_owned(), p.accent)
+            ("Anti-Stutter".to_owned(), p.accent)
         } else {
             ("Live".to_owned(), p.success)
         };
@@ -139,30 +142,12 @@ impl MixerView {
                 .child(icon(name, 18.0, p.text_secondary))
         };
 
-        // Match `tool_btn` geometry without pre-binding `on_mouse_down`, since `popover_opener` owns it.
-        let support_btn = div()
-            .id("tb-support")
-            .flex_none()
-            .size(px(CONTROL_MD_PX))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(RADIUS_CONTROL))
-            .cursor_pointer()
-            .hover(|s| s.bg(p.bg_hover))
-            .child(icon(HEART, 18.0, p.text_secondary));
-
         let actions = div()
             .flex()
             .flex_none()
             .items_center()
             .gap(px(SPACE_1))
             .pr(px(SPACE_2))
-            .child(Self::popover_opener(support_btn, PopoverKind::Support, cx))
-            .child(
-                tool_btn("tb-help", HELP_CIRCLE)
-                    .on_click(cx.listener(|view, _, _, cx| view.toggle_help(cx))),
-            )
             .when(self.active_page == NavPage::Mixer, |d| {
                 d.child(Self::popover_opener(
                     button_raw("tb-add", Some(PLUS), "Add Channel", &p)

@@ -4,10 +4,10 @@ use gpui::{div, prelude::*, px, Context, Div, FontWeight, MouseButton, Stateful}
 
 use crate::system::settings::SupportPromptAction;
 use crate::ui::components::controls::{button, icon_button, primary_button};
-use crate::ui::design::icons::{icon, COFFEE, HEART, WIN_CLOSE};
+use crate::ui::design::icons::{COFFEE, WIN_CLOSE};
 use crate::ui::design::theme::{modal_shadows, opaque, specular_top_rim};
 use crate::ui::design::tokens::RADIUS_CARD;
-use crate::ui::design::typography::{MONO_FONT_FAMILY, TEXT_CAPTION, TEXT_CONTROL, TEXT_SECTION};
+use crate::ui::design::typography::{TEXT_CAPTION, TEXT_CONTROL, TEXT_SECTION};
 use crate::ui::state::MixerView;
 
 impl MixerView {
@@ -33,18 +33,10 @@ impl MixerView {
             .gap(px(8.0))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(icon(HEART, 14.0, p.accent))
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .font_family(MONO_FONT_FAMILY)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_muted)
-                            .child(format!("SUPPORT AUDTATO · v{}", env!("CARGO_PKG_VERSION"))),
-                    ),
+                    .text_size(px(TEXT_SECTION))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_primary)
+                    .child("Enjoying AudTato?"),
             )
             .child(
                 icon_button("support-banner-close", WIN_CLOSE, p.text_muted, &p).on_click(
@@ -125,18 +117,12 @@ impl MixerView {
                         .flex_col()
                         .gap(px(8.0))
                         .child(header)
-                        .child(
-                            div()
-                                .text_size(px(TEXT_SECTION))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_primary)
-                                .child("Enjoying AudTato?"),
-                        )
+
                         .child(
                             div()
                                 .text_size(px(TEXT_CONTROL))
                                 .text_color(p.text_secondary)
-                                .child("AudTato is free, MIT open source, and built solo. Support ongoing updates on GitHub Sponsors or Ko-fi."),
+                                .child("It's free, open source and made by one person. If it helps you, you can chip in."),
                         )
                         .child(ctas)
                         .child(footer),

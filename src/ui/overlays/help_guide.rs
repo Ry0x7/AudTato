@@ -5,18 +5,13 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui::assets::IconName;
 use gpui::{
     div, ease_out_quint, prelude::*, px, Animation, AnimationExt, Context, Div, ElementId,
     FontWeight, IntoElement, MouseButton,
 };
 
 use crate::ui::components::controls::{button, primary_button, segmented, ViewAction};
-use crate::ui::design::icons::{
-    brand_mark, icon, AUDIOPHILE_WAVE, EQ_BANDS, FOLDER, GEAR, GLOBE, HEADPHONES, LAYOUT_MATRIX,
-    MICROPHONE, MIXER, PAD_GRID, PLUG, PLUS, ROUTING, SHIELD_CHECK, SLIDERS, SPEAKERS_DUAL,
-    SPECTRUM_BARS, SUN, TAPE_REEL, WAVE, WAVEFORM,
-};
+use crate::ui::design::icons::{brand_mark, GEAR, ROUTING, WAVE};
 use crate::ui::design::theme::{modal_shadows, opaque, specular_top_rim, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL};
 use crate::ui::design::typography::{TEXT_CAPTION, TEXT_CONTROL, TEXT_PAGE_TITLE};
@@ -34,64 +29,80 @@ pub enum HelpTab {
     Shortcuts,
 }
 
-/// One feature card: glyph, title, plain-English body.
+/// One guide entry: title and body.
 pub struct HelpCard {
-    pub icon: IconName,
     pub title: &'static str,
     pub body: &'static str,
 }
 
-const fn card(icon: IconName, title: &'static str, body: &'static str) -> HelpCard {
-    HelpCard { icon, title, body }
+const fn card(title: &'static str, body: &'static str) -> HelpCard {
+    HelpCard { title, body }
 }
 
 const QUICK_START: [HelpCard; 8] = [
-    card(WAVE, "Run the Setup Wizard", "Coming from Wave Link, Voicemeeter or starting fresh? Pick your path, outputs, mic and Discord MicFX in four steps. Reopen it anytime with Setup Wizard below."),
-    card(SLIDERS, "My Mix vs Stream Mix", "Every channel has two faders: My Mix is what you hear, Stream Mix is what your audience and recordings hear. Link them to move both together."),
-    card(LAYOUT_MATRIX, "Wave Link & Potato", "Switch between the calm Wave Link routing matrix and the Voicemeeter Potato studio console right from the Mixer header. Each workspace keeps its own strips, routing and settings."),
-    card(HEADPHONES, "Hearing", "The Hearing switch picks what reaches your ears: My Mix, Stream, or Both. Press Space to cycle from anywhere in the console."),
-    card(PLUS, "Add a channel", "Click + Create channel or Routing -> Auto-Separate Apps to give a running app, mic, or device its own fader. Real app logos show which program is which."),
-    card(MIXER, "Per-App Sub-Mixer", "Virtual strips in Potato show live per-app sliders inline or as a compact Apps pill. Click Open to manage all routed apps in the roomy Apps Modal."),
-    card(SUN, "17 Themes", "From Obsidian Pro and Wave Charcoal to Catppuccin, Nord and Dracula, plus custom accent colors. Pick one under Settings."),
-    card(SHIELD_CHECK, "Saved State & Updates", "Channels, routing and FX are saved atomically and restored on launch. Update checks stay off until you opt in under Settings."),
+    card("Setup Wizard", "It sets up your headphones, mic and Discord in four steps. The button below opens it again."),
+    card("My Mix and Stream Mix", "Every channel has two faders. My Mix is what you hear. Stream Mix is what your stream and recordings get. Link them to move both at once."),
+    card("Wave Link and Potato", "Two mixer layouts, switched at the top of the Mixer. Each one keeps its own channels, routing and settings."),
+    card("Hearing", "Picks what you listen to: My Mix, Stream or Both. Space switches between them."),
+    card("Add a channel", "Click Create channel to give an app, mic or device its own fader. Auto-Separate Apps does it for every app that's playing."),
+    card("Apps inside a channel", "In Potato, virtual channels show a slider for each app they carry. Open shows them all in a bigger window."),
+    card("Themes", "Pick a theme and accent color in Settings."),
+    card("Saving and updates", "Your setup saves by itself. AudTato checks for updates only if you turn that on in Settings."),
 ];
 
 const MIXER_AUDIO: [HelpCard; 6] = [
-    card(SPEAKERS_DUAL, "Dual Output", "Play My Mix on a headset or IEMs and desktop speakers at once. Switch between IEM, Speakers or Both with Ctrl+Shift+O or in Settings."),
-    card(AUDIOPHILE_WAVE, "Audiophile Mode", "Bit-transparent 0 dB listening: skips coloration on music channels and prefers 48/96 kHz low-jitter playback with optional Exclusive WASAPI."),
-    card(ROUTING, "Custom Output Mixes", "Create up to 8 independent hardware or virtual mixes (e.g. MicFX, OBS VOD, Headphones), each with its own output device, fader, mute and per-channel trims."),
-    card(FOLDER, "Move From Another App", "AudTato finds your Voicemeeter or Wave Link 3 setup and shows what comes over before anything changes. Your current mixer is saved first, and one press undoes it. Start in Setup Wizard or Settings."),
-    card(PAD_GRID, "Soundboard", "Trigger clips from pads, send each one to My Mix, Stream or both, and fire them with global hotkeys."),
-    card(TAPE_REEL, "Recorder", "Record any mix straight to WAV, then play takes back or open their folder from the Recorder page."),
+    card("Second output", "Play My Mix on your headset, your speakers or both. Ctrl+Shift+O switches between them."),
+    card("Audiophile Mode", "Plays music channels without effects, at 48 or 96 kHz where your device allows it."),
+    card("More mixes", "Add up to 8 mixes of your own, each with its own device, volume and mute."),
+    card("Move from another app", "AudTato finds your Voicemeeter or Wave Link 3 setup and shows what comes over before anything changes. You can undo it. Start in Setup Wizard or Settings."),
+    card("Soundboard", "Play clips from pads or global shortcuts, to My Mix, Stream or both."),
+    card("Recorder", "Records any mix to a WAV file. Play it back or open its folder on the Recorder page."),
 ];
 
 const FX_SPATIAL: [HelpCard; 7] = [
-    card(EQ_BANDS, "8-Band EQ", "A high-pass filter plus an 8-band visual EQ with a live response curve."),
-    card(SPECTRUM_BARS, "32-Band FFT", "A real-time 32-band spectrum analyzer shows what the selected channel is doing."),
-    card(SHIELD_CHECK, "Noise Removal", "RNNoise neural suppression removes fans, keyboards and room hum from your mic."),
-    card(MICROPHONE, "De-Esser & Dynamics", "Split-band de-essing tames harsh S sounds; gate, compressor and limiter keep levels steady."),
-    card(WAVEFORM, "Tone / Pan Pad", "Drag one point to warm or brighten a source and place it left or right."),
-    card(GLOBE, "3D / 8D Spatial", "Intellipan places a source around your head; the 8D presets orbit it slowly or spin it club-style."),
-    card(PLUG, "VST3, VST2 & CLAP", "Plugins scan and load in the background so the console never freezes. Safe-Boot recovers from a crashing plugin on the next launch."),
+    card(
+        "EQ",
+        "Eight bands plus a low-cut filter. Drag the points on the curve.",
+    ),
+    card(
+        "Spectrum",
+        "Shows which frequencies the selected channel is playing.",
+    ),
+    card(
+        "Noise removal",
+        "Removes fans, keyboards and room hum from your mic.",
+    ),
+    card(
+        "De-esser, gate, compressor and limiter",
+        "The de-esser softens sharp S sounds. The other three keep your volume steady.",
+    ),
+    card(
+        "Tone and pan pad",
+        "Drag one point to make a channel warmer, brighter, or move it left or right.",
+    ),
+    card(
+        "3D and 8D sound",
+        "Places a channel around your head. The 8D presets move it in a circle.",
+    ),
+    card(
+        "VST3, VST2 and CLAP plugins",
+        "If a plugin crashes AudTato, the next start skips it.",
+    ),
 ];
 
 const VIRTUAL_SINKS: [HelpCard; 4] = [
-    card(ROUTING, "Per-App Capture", "Windows Process Loopback captures a single app's audio with no driver install, so it is anti-cheat safe."),
-    card(SHIELD_CHECK, "Existing Sinks, Auto-Detected", "Do not uninstall Wave Link, Voicemeeter, or Sonar. Just close them and disable auto-start so AudTato can reuse their virtual audio devices for clean app separation."),
-    card(MICROPHONE, "Discord & OBS MicFX", "The Setup Wizard builds a MicFX mix that carries only your processed mic into a virtual cable. Pick that cable as the input in Discord or OBS."),
-    card(PLUG, "One VB-Cable Is Enough", "Playback apps use Windows Process Loopback, so a single free VB-Cable covers Discord and OBS MicFX. No extra drivers needed."),
+    card("Capturing apps", "AudTato uses Windows' own app capture, so it doesn't need a driver."),
+    card("Keep Wave Link, Voicemeeter or Sonar installed", "Close them and turn off their start with Windows. AudTato uses their virtual audio devices to keep apps apart."),
+    card("Your mic in Discord and OBS", "The Setup Wizard makes a mix called MicFX with only your mic and its effects, and sends it to a virtual cable. Pick that cable as the microphone in Discord or OBS."),
+    card("One VB-Cable is enough", "The free VB-Cable covers Discord and OBS together."),
 ];
 
 const SHORTCUT_CARDS: [HelpCard; 2] = [
-    card(
-        GEAR,
-        "Global Hotkeys",
-        "Mic mute, Hearing, Dual Output, recording, Mini Mode, show/hide and sound pads work from any app. Rebind them under Settings.",
+    card("Global shortcuts",
+        "Mic mute, recording, Mini Mode, sound pads and more also work while you're in another app. Change them in Settings.",
     ),
-    card(
-        SLIDERS,
-        "Shift + Scroll Fine-Adjust",
-        "Click or drag any fader or slider, double-click to reset, and hold Shift + Scroll to fine-adjust without hijacking page scroll.",
+    card("Faders and sliders",
+        "Double-click to reset. Shift + scroll for small steps.",
     ),
 ];
 
@@ -102,7 +113,7 @@ pub const SHORTCUTS: [(&str, &str, bool, &str); 10] = [
         "Space",
         "space",
         false,
-        "Cycle Hearing: My Mix → Stream → Both",
+        "Switch what you hear: My Mix, Stream or Both",
     ),
     ("M", "m", false, "Mute the selected channel in My Mix"),
     (
@@ -113,15 +124,15 @@ pub const SHORTCUTS: [(&str, &str, bool, &str); 10] = [
     ),
     ("S", "s", false, "Solo the selected channel"),
     ("L", "l", false, "Link My Mix and Stream faders"),
-    ("B", "b", false, "Bypass the selected channel's FX"),
-    ("↑ / ↓", "up", false, "Nudge My Mix volume ±1.5 dB"),
-    ("← / →", "left", false, "Select the previous / next channel"),
     (
-        "Esc",
-        "escape",
+        "B",
+        "b",
         false,
-        "Close popovers, sheets and this Guide",
+        "Turn the selected channel's effects on or off",
     ),
+    ("↑ / ↓", "up", false, "My Mix volume up or down by 1.5 dB"),
+    ("← / →", "left", false, "Select the previous / next channel"),
+    ("Esc", "escape", false, "Close menus, panels and this Guide"),
 ];
 
 impl HelpTab {
@@ -136,9 +147,9 @@ impl HelpTab {
     pub const fn label(self) -> &'static str {
         match self {
             Self::QuickStart => "Quick Start",
-            Self::MixerAudio => "Mixer & Audio",
-            Self::FxSpatial => "FX & Spatial",
-            Self::VirtualSinks => "Virtual Sinks",
+            Self::MixerAudio => "Mixer",
+            Self::FxSpatial => "Effects",
+            Self::VirtualSinks => "Virtual devices",
             Self::Shortcuts => "Shortcuts",
         }
     }
@@ -203,22 +214,12 @@ impl MixerView {
             .gap(px(14.0))
             .child(brand_mark(48.0, &p))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_size(px(TEXT_PAGE_TITLE))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("AudTato Guide"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(TEXT_CONTROL))
-                            .text_color(p.text_secondary)
-                            .child("Everything AudTato does, in plain English. Press F1 anytime."),
-                    ),
+                div().flex().flex_col().gap(px(2.0)).child(
+                    div()
+                        .text_size(px(TEXT_PAGE_TITLE))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Guide"),
+                ),
             );
 
         let tabs = segmented(
@@ -234,18 +235,12 @@ impl MixerView {
             cx,
         );
 
-        // Explicit 2-column rows so cards always span the full modal width; a lone last card
-        // gets an invisible flex_1 spacer to keep both columns balanced.
-        let grid = tab.cards().chunks(2).fold(
-            div().w_full().flex_none().flex().flex_col().gap(px(10.0)),
-            |grid, pair| {
-                let row = pair.iter().fold(
-                    div().w_full().flex_none().flex().flex_row().gap(px(10.0)),
-                    |row, c| row.child(help_card(c, &p)),
-                );
-                grid.child(row.when(pair.len() == 1, |r| r.child(div().flex_1())))
-            },
-        );
+        let list = tab
+            .cards()
+            .iter()
+            .fold(div().w_full().flex_none().flex().flex_col(), |list, c| {
+                list.child(help_row(c, &p))
+            });
         let body = div()
             .id("help-scroll")
             .w_full()
@@ -261,7 +256,7 @@ impl MixerView {
             .flex_col()
             .gap(px(12.0))
             .when(tab == HelpTab::Shortcuts, |d| d.child(shortcut_table(&p)))
-            .child(grid);
+            .child(list);
 
         let footer = div()
             .flex_none()
@@ -385,48 +380,31 @@ impl MixerView {
     }
 }
 
-/// Half-row feature card: 38px tinted icon badge, title, wrapped body.
-fn help_card(c: &HelpCard, p: &Palette) -> Div {
+/// Title on the left, what it does on the right.
+fn help_row(c: &HelpCard, p: &Palette) -> Div {
     div()
-        .flex_1()
-        .min_w(px(0.0))
-        .p(px(14.0))
+        .w_full()
+        .flex_none()
+        .px(px(14.0))
+        .py(px(10.0))
         .flex()
-        .items_start()
-        .gap(px(12.0))
-        .rounded(px(RADIUS_CARD))
-        .bg(p.bg_inset)
+        .gap(px(20.0))
+        .border_b_1()
+        .border_color(p.border_subtle)
+        .text_size(px(TEXT_CONTROL))
         .child(
             div()
+                .w(px(180.0))
                 .flex_none()
-                .size(px(38.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(RADIUS_CARD))
-                .bg(p.accent_subtle)
-                .child(icon(c.icon, 20.0, p.accent)),
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(c.title),
         )
         .child(
             div()
                 .flex_1()
                 .min_w(px(0.0))
-                .flex()
-                .flex_col()
-                .gap(px(3.0))
-                .child(
-                    div()
-                        .text_size(px(TEXT_CONTROL))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(c.title),
-                )
-                .child(
-                    div()
-                        .text_size(px(TEXT_CAPTION))
-                        .line_height(px(16.0))
-                        .text_color(p.text_secondary)
-                        .child(c.body),
-                ),
+                .text_color(p.text_secondary)
+                .child(c.body),
         )
 }
 

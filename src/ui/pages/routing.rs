@@ -27,13 +27,13 @@ use crate::ui::design::icons::{
 use crate::ui::design::theme::{alpha, ink_on, parse_hex_color, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
 use crate::ui::design::typography::{
-    tabular_nums, MONO_FONT_FAMILY, TEXT_CAPTION, TEXT_CONTROL, TEXT_PAGE_TITLE, TEXT_SECTION,
+    tabular_nums, MONO_FONT_FAMILY, TEXT_CAPTION, TEXT_CONTROL, TEXT_SECTION,
 };
 use crate::ui::model::{
     device_display_name, format_db, format_percent, gain_db_to_ratio, ratio_to_gain_db,
 };
 use crate::ui::overlays::popovers::PopoverKind;
-use crate::ui::pages::{page_column, page_scaffold, SYSTEM_PAUSED_MESSAGE};
+use crate::ui::pages::{page_column, page_scaffold, page_title, SYSTEM_PAUSED_MESSAGE};
 use crate::ui::state::{MixKindFilter, MixerView};
 
 pub(crate) fn builtin_mix_is_virtual(bus: BananaBus, device_is_virtual: bool) -> bool {
@@ -53,49 +53,7 @@ impl MixerView {
             .items_center()
             .justify_between()
             .gap(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .size(px(38.0))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(RADIUS_CARD))
-                            .bg(p.accent_subtle)
-                            .child(icon(ROUTING, 20.0, p.accent)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_PAGE_TITLE))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(if vm {
-                                        "Bus Routing & Virtual Sinks"
-                                    } else {
-                                        "Routing & Custom Mixes"
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_CONTROL))
-                                    .text_color(p.text_secondary)
-                                    .child(if vm {
-                                        "Manage A1–A5 hardware buses, B1–B3 virtual outputs, and channel routing matrix"
-                                    } else {
-                                        "Route any channel to built-in buses or dynamic custom output mixes"
-                                    }),
-                            ),
-                    ),
-            )
+            .child(page_title("Routing"))
             .child(
                 div()
                     .flex_none()
@@ -104,23 +62,13 @@ impl MixerView {
                     .gap(px(8.0))
                     .child({
                         let safe = self.state.master.discord_stream_safe;
-                        toggle_pill(
-                            "rt-discord-safe",
-                            if safe {
-                                "Discord Safe: ON"
-                            } else {
-                                "Discord Safe"
-                            },
-                            safe,
-                            p.success,
-                            &p,
-                        )
-                        .h(px(28.0))
-                        .px(px(10.0))
-                        .text_size(px(TEXT_CAPTION))
-                        .on_click(
-                            cx.listener(|view, _, _, cx| view.toggle_discord_stream_safe(cx)),
-                        )
+                        toggle_pill("rt-discord-safe", "Discord Safe", safe, p.success, &p)
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .text_size(px(TEXT_CAPTION))
+                            .on_click(
+                                cx.listener(|view, _, _, cx| view.toggle_discord_stream_safe(cx)),
+                            )
                     })
                     .when(!vm, |d| {
                         d.child(
@@ -140,7 +88,7 @@ impl MixerView {
                         )
                     })
                     .child(
-                        button("rt-refresh-dev", Some(REFRESH), "Refresh Devices", &p)
+                        button("rt-refresh-dev", Some(REFRESH), "Refresh", &p)
                             .on_click(cx.listener(|view, _, _, cx| view.refresh_devices(cx))),
                     ),
             );
@@ -189,36 +137,37 @@ impl MixerView {
             ("System Audio Is Paused", SYSTEM_PAUSED_MESSAGE.to_owned())
         } else if has_conflicts {
             (
-                "Routing Overlap Detected",
+                "Some Sound Plays Twice",
                 format!(
-                    "{dup_count} duplicate loopback channel(s) and {out_count} output feedback conflict(s) found."
+                    "Channels capturing the same device: {dup_count}. Channels capturing an output: {out_count}."
                 ),
             )
         } else if diag.system_overlap_warning {
             (
                 "System Audio Overlaps App Channels",
-                "Un-isolated System Audio shares an active output bus with per-app channels, which can double audio.".to_owned(),
+                "System Audio also carries apps that have their own channel, so you can hear them twice.".to_owned(),
             )
         } else if diag.discord_feedback_risk && diag.discord_screenshare_voice_leak_risk {
             (
-                "Discord Feedback & Screen-Share Voice Leak Risk",
-                "Isolated games sharing a Discord sink or whole-screen shares can echo game/voice audio back into calls.".to_owned(),
+                "Discord Friends May Hear Themselves",
+                "A game shares Discord's audio device, or a whole-screen share picks up voices. Discord Safe stops both.".to_owned(),
             )
         } else if diag.discord_feedback_risk {
             (
-                "Discord Stream Feedback Risk",
-                "An isolated app overlaps an active output route. Enable Discord Safe to keep calls and game streams clean.".to_owned(),
+                "Discord Friends May Hear an Echo",
+                "An app plays into the device that feeds your call. Discord Safe stops it."
+                    .to_owned(),
             )
         } else if diag.discord_screenshare_voice_leak_risk {
             (
-                "Discord Whole-Screen Share Captures Voice",
-                "Shared-mode headphones/speakers fold Discord voices into whole-screen capture. Enable Discord Safe to isolate Discord to Exclusive headphones.".to_owned(),
+                "Screen Shares Pick Up Voices",
+                "When you share your whole screen, friends hear their own voices. Discord Safe stops it.".to_owned(),
             )
         } else {
             (
-                "Single-Interface Echo-Safe Mode",
+                "No Virtual Audio Device",
                 format!(
-                    "{} app channel(s) run via Process Loopback off A1 (0 virtual sinks detected).",
+                    "App channels that go only to your stream, so you don't hear them twice: {}.",
                     diag.unisolated_app_channels.len()
                 ),
             )
@@ -227,7 +176,7 @@ impl MixerView {
         let mut actions = div().flex().flex_wrap().items_center().gap(px(8.0));
         if discord_risk && !self.state.master.discord_stream_safe {
             actions = actions.child(
-                primary_button("rt-diag-discord-safe", "Enable Discord Safe", p)
+                primary_button("rt-diag-discord-safe", "Turn On Discord Safe", p)
                     .h(px(28.0))
                     .on_click(cx.listener(|view, _, _, cx| view.toggle_discord_stream_safe(cx))),
             );
@@ -237,7 +186,7 @@ impl MixerView {
                 diag.recommended_system_sink_id,
                 diag.recommended_system_sink_name,
             ) {
-                let label = format!("Isolate System -> {sink_name}");
+                let label = format!("Move System Audio to {sink_name}");
                 actions = actions.child(
                     primary_button("rt-diag-isolate", label, p)
                         .h(px(28.0))
@@ -287,17 +236,7 @@ impl MixerView {
                         .flex()
                         .items_center()
                         .gap(px(10.0))
-                        .child(
-                            div()
-                                .size(px(30.0))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(RADIUS_CONTROL))
-                                .bg(alpha(tone, 0.14))
-                                .child(icon(ALERT_TRIANGLE, 15.0, tone)),
-                        )
+                        .child(icon(ALERT_TRIANGLE, 16.0, tone))
                         .child(
                             div()
                                 .flex_1()
@@ -348,7 +287,7 @@ impl MixerView {
                 "rt-new-mix-name",
                 TextFieldId::NewMixName,
                 &self.new_mix_name_draft,
-                "New custom mix name (e.g. Headphone Cue, OBS VOD)",
+                "New mix name",
                 Some(PLUS),
                 self.focused_field == Some(TextFieldId::NewMixName),
                 p,
@@ -626,13 +565,11 @@ impl MixerView {
         }
         if shown_count == 0 {
             let empty_msg = match filter {
-                MixKindFilter::Hardware => {
-                    "No hardware mixes match this filter. Switch to All or assign a physical output."
-                }
+                MixKindFilter::Hardware => "No hardware mixes yet.",
                 MixKindFilter::Virtual => {
-                    "No virtual mixes yet. Pick Virtual above and click + Add Mix (e.g. MicFX)."
+                    "No virtual mixes yet. Pick Virtual above and click Add Mix."
                 }
-                MixKindFilter::All => "No active output mixes.",
+                MixKindFilter::All => "No mixes yet.",
             };
             ordered_rows = ordered_rows.child(
                 div()
@@ -680,7 +617,7 @@ impl MixerView {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.success)
                 .child(icon(SHIELD_CHECK, 12.0, p.success))
-                .child("Virtual Mic Screen-Share Shielded")
+                .child("Kept out of screen shares")
         });
 
         div()
@@ -707,7 +644,7 @@ impl MixerView {
                                 div()
                                     .text_size(px(TEXT_SECTION))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Output Mixes"),
+                                    .child("Mixes"),
                             )
                             .children(shield_badge),
                     )
@@ -724,7 +661,7 @@ impl MixerView {
                                     .font_features(tabular_nums())
                                     .text_color(p.text_muted)
                                     .child(format!(
-                                        "{} / {} custom",
+                                        "{} of {} added",
                                         self.state.custom_mixes.len(),
                                         MAX_CUSTOM_MIXES
                                     )),
@@ -738,9 +675,9 @@ impl MixerView {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.text_muted)
                     .child(if show_reorder {
-                        "Active Mix Order (drag rows to reorder across Matrix & Routing)"
+                        "Drag to reorder"
                     } else {
-                        "Filtered view (switch filter back to All to drag-reorder columns)"
+                        "Pick All to reorder"
                     }),
             )
             .child(ordered_rows)
@@ -1170,7 +1107,7 @@ impl MixerView {
                 div()
                     .text_size(px(TEXT_SECTION))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Channel × Mix Routing Matrix"),
+                    .child("Which Channels Go Where"),
             )
             .child(
                 div()
@@ -1187,17 +1124,16 @@ impl MixerView {
         let summary = detect_virtual_sink_summary(&self.devices);
         let providers = summary.provider_counts();
         let has_sinks = !providers.is_empty();
-        let accent = if has_sinks { p.success } else { p.warn };
 
         let mut provider_pills = div().flex().flex_wrap().gap(px(6.0));
         if providers.is_empty() {
             provider_pills = provider_pills.child(sink_provider_pill(
-                "Zero-Driver Loopback Mode".to_owned(),
+                "No virtual audio device found".to_owned(),
                 p.warn,
             ));
         } else {
             for (provider, count) in providers {
-                let unit = if count == 1 { "sink" } else { "sinks" };
+                let unit = if count == 1 { "device" } else { "devices" };
                 let label = format!("{} · {count} {unit}", provider.label());
                 let color = match provider {
                     VirtualSinkProvider::AudTatoVad => p.success,
@@ -1232,12 +1168,12 @@ impl MixerView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.success)
                     .child(icon(CHECK, 13.0, p.success))
-                    .child(format!("Stream Mix → {}", sink.name))
+                    .child(format!("Stream Mix goes to {}", sink.name))
                     .into_any_element()
             } else {
                 primary_button(
                     "rt-route-stream-virtual",
-                    format!("Route Stream Mix → {}", sink.name),
+                    format!("Send Stream Mix to {}", sink.name),
                     p,
                 )
                 .h(px(28.0))
@@ -1277,7 +1213,7 @@ impl MixerView {
                                 .text_size(px(TEXT_CONTROL))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text_primary)
-                                .child("Discord & OBS Processed-Mic Routing"),
+                                .child("Discord and OBS"),
                         )
                         .child(action),
                 )
@@ -1286,7 +1222,7 @@ impl MixerView {
                         .text_size(px(TEXT_CAPTION))
                         .text_color(p.text_secondary)
                         .child(format!(
-                            "Then select \"{capture_hint}\" as your Input Device in Discord or OBS to send your RNNoise + EQ + VST3 voice live."
+                            "Pick {capture_hint} as the microphone in Discord or OBS, and your voice arrives with its effects."
                         )),
                 )
         } else {
@@ -1295,11 +1231,11 @@ impl MixerView {
                 .iter()
                 .any(|(_, prov)| *prov == VirtualSinkProvider::ElgatoWaveLink);
             let msg = if has_elgato {
-                "Elgato Virtual Audio supports per-app isolation, but requires a bidirectional virtual cable like free VB-Cable (CABLE Input -> CABLE Output) to feed processed MicFX into Discord/OBS without Wave Link running."
+                "Wave Link's devices can keep apps apart. To send your mic with effects to Discord or OBS, you also need the free VB-Cable."
             } else if has_sinks {
-                "Detected virtual sinks support per-app isolation, but require a bidirectional virtual cable like free VB-Cable (CABLE Input -> CABLE Output) to feed processed MicFX into Discord/OBS."
+                "These devices can keep apps apart. To send your mic with effects to Discord or OBS, you also need the free VB-Cable."
             } else {
-                "AudTato works right now in Zero-Driver mode (100% anti-cheat safe via Windows Process Loopback). Install free WHQL-signed VB-Cable to unlock full per-app isolation and 1-click Discord/OBS MicFX in 30 seconds for $0."
+                "AudTato works without one. With the free VB-Cable, each app gets its own headphone volume, and Discord and OBS can hear your mic with its effects."
             };
             div()
                 .p(px(12.0))
@@ -1321,14 +1257,14 @@ impl MixerView {
                         .items_center()
                         .gap(px(8.0))
                         .child(
-                            primary_button("rt-get-vbcable", "Get VB-Cable (Free)", p)
+                            primary_button("rt-get-vbcable", "Get VB-Cable", p)
                                 .h(px(28.0))
                                 .on_click(
                                     cx.listener(|view, _, _, cx| view.open_vb_cable_page(cx)),
                                 ),
                         )
                         .child(
-                            button("rt-vad-refresh", Some(REFRESH), "Refresh Devices", p)
+                            button("rt-vad-refresh", Some(REFRESH), "Refresh", p)
                                 .on_click(cx.listener(|view, _, _, cx| view.refresh_devices(cx))),
                         ),
                 )
@@ -1341,9 +1277,9 @@ impl MixerView {
             )
         });
         let keep_note = if has_host_virtuals {
-            "Keep Wave Link / Voicemeeter installed (just close the app and turn off its auto-start). AudTato reuses these virtual devices for clean per-app separation."
+            "Keep Wave Link or Voicemeeter installed, but closed. AudTato uses their audio devices."
         } else {
-            "Using Wave Link or Voicemeeter? Do not uninstall them. Just close the app and click Refresh Devices so AudTato can reuse their virtual audio sinks, or install free VB-Cable below."
+            "If you have Wave Link or Voicemeeter, keep it installed but closed. AudTato can use its audio devices."
         };
 
         div()
@@ -1363,48 +1299,16 @@ impl MixerView {
                     .gap(px(12.0))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .size(px(30.0))
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(RADIUS_CONTROL))
-                                    .bg(alpha(accent, 0.16))
-                                    .child(icon(SPEAKER, 15.0, accent)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_CONTROL))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("Virtual Audio Sinks & Discord/OBS Routing"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_CAPTION))
-                                            .text_color(p.text_secondary)
-                                            .child(if has_sinks {
-                                                "Auto-detected WHQL virtual sinks for per-app AudioPolicyConfig isolation and Discord/OBS MicFX."
-                                            } else {
-                                                "Zero-Driver WASAPI Process Loopback active. Add optional WHQL virtual cables anytime."
-                                            }),
-                                    ),
-                            ),
+                            .text_size(px(TEXT_SECTION))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Virtual Audio Devices"),
                     )
                     .child(
-                        button("vad-open-dir", Some(FOLDER), "Driver Folder", p)
-                            .on_click(cx.listener(|view, _, _, cx| {
+                        button("vad-open-dir", Some(FOLDER), "Driver Folder", p).on_click(
+                            cx.listener(|view, _, _, cx| {
                                 view.open_driver_folder(cx);
-                            })),
+                            }),
+                        ),
                     ),
             )
             .child(provider_pills)
@@ -1458,11 +1362,11 @@ impl MixerView {
                 .devices
                 .iter()
                 .find(|d| d.direction == AudioDirection::Output && d.is_default)
-                .map_or("a virtual sink", |d| d.name.as_str());
+                .map_or("a virtual device", |d| d.name.as_str());
             (
-                format!("Windows default output is {default}, so System Audio captures only apps playing there. Isolated apps like Discord never echo."),
+                format!("Windows plays into {default}. System Audio carries only the apps that play there, so nothing doubles."),
                 Some(
-                    button("rt-sys-restore", Some(SPEAKER), "Restore Physical Default", p)
+                    button("rt-sys-restore", Some(SPEAKER), "Switch Back", p)
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.restore_physical_windows_default(cx);
                         }))
@@ -1472,14 +1376,14 @@ impl MixerView {
         } else if let Some(sink) = recommended {
             let (id, name) = (sink.id.clone(), sink.name.clone());
             let lead = if echo_risk {
-                "Echo risk: System Audio re-captures every app, including ones isolated to their own channels (Discord, games)."
+                "System Audio carries every app, also the ones with their own channel, so you can hear them twice."
             } else {
-                "System Audio captures all apps (unisolated)."
+                "System Audio carries every app."
             };
             (
-                format!("{lead} Isolating makes {} the Windows default; My Mix stays on your headphones.", sink.name),
+                format!("{lead} Moving it makes {} the Windows default. My Mix stays on your headphones.", sink.name),
                 Some(
-                    primary_button("rt-sys-isolate", format!("Isolate System → {}", sink.name), p)
+                    primary_button("rt-sys-isolate", format!("Move to {}", sink.name), p)
                         .h(px(28.0))
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.isolate_system_audio(id.clone(), name.clone(), cx);
@@ -1489,7 +1393,7 @@ impl MixerView {
             )
         } else {
             (
-                "System Audio captures all apps (unisolated). Add a virtual sink such as free VB-Cable to isolate it from per-app channels.".to_owned(),
+                "System Audio carries every app. With a virtual device like the free VB-Cable, it can leave out apps that have their own channel.".to_owned(),
                 None,
             )
         };
@@ -1511,7 +1415,7 @@ impl MixerView {
                             .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
-                            .child("System Audio Isolation (Zero-Echo)"),
+                            .child("System Audio"),
                     ),
             );
         if let Some(action) = action {

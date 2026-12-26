@@ -33,7 +33,7 @@ Want portable? Get the [zip](https://github.com/Ry0x7/AudTato/releases/download/
 
 ### Virtual audio and Discord or OBS
 
-Do not uninstall Wave Link, Voicemeeter, or Sonar. Just close them and turn off auto-start so AudTato can reuse their virtual audio devices for clean per-app separation and routing. Otherwise install the free [VB-Cable](https://vb-audio.com/Cable/), click **Refresh Devices** on the Routing page, then **Route Stream Mix**.
+Do not uninstall Wave Link, Voicemeeter, or Sonar. Just close them and turn off auto-start so AudTato can reuse their virtual audio devices for clean per-app separation and routing. Otherwise install the free [VB-Cable](https://vb-audio.com/Cable/), click **Refresh** on the Routing page, then **Send Stream Mix**.
 
 ## Compared
 
