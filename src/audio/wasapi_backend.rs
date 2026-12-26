@@ -157,6 +157,8 @@ impl EngineTelemetry {
 #[cfg(any(windows, test))]
 const HUNG_CLOCK_TIMEOUT_LIMIT: u32 = 15;
 #[cfg(any(windows, test))]
+const EXCLUSIVE_HUNG_TIMEOUT_LIMIT: u32 = 2;
+#[cfg(any(windows, test))]
 const INITIAL_RECONNECT_BACKOFF_MS: u64 = 250;
 #[cfg(any(windows, test))]
 const MAX_RECONNECT_BACKOFF_MS: u64 = 2_000;
@@ -184,6 +186,42 @@ fn next_reconnect_backoff_ms(current_ms: u64) -> u64 {
 #[cfg(any(windows, test))]
 fn should_restart_after_clock_jump(elapsed: std::time::Duration) -> bool {
     elapsed >= CLOCK_JUMP_RESTART_THRESHOLD
+}
+
+/// Minimum elapsed time between `EventsExclusive` writes that proves the 2-period hardware DMA
+/// ring was overrun (at least 4 full periods and >= 80 ms so steady audio never false-triggers).
+#[cfg(any(windows, test))]
+fn exclusive_overrun_threshold(buffer_size_frames: usize, sample_rate: u32) -> std::time::Duration {
+    let period_ms =
+        (buffer_size_frames as u64).saturating_mul(1_000) / u64::from(sample_rate.max(1));
+    std::time::Duration::from_millis(period_ms.saturating_mul(4).max(80))
+}
+
+/// Prefer the endpoint's default Exclusive period (typically 10.0 ms integer USB frame cadence)
+/// whenever Exclusive was enabled implicitly by Discord Safe or targets a USB/laptop/combo codec.
+#[cfg(any(windows, test))]
+fn prefer_default_exclusive_period(render_name: &str, explicit_exclusive: bool) -> bool {
+    !explicit_exclusive
+        || is_combo_headset_or_laptop_codec(render_name, None)
+        || render_name.to_ascii_lowercase().contains("usb")
+}
+
+/// Deduplicated Exclusive-mode period attempt order: tries `def_period.max(min_period)` first
+/// when `prefer_default_period` is set, otherwise keeps the low-latency `aligned` period first.
+#[cfg(any(windows, test))]
+fn exclusive_period_try_order(
+    def_period: i64,
+    min_period: i64,
+    aligned: i64,
+    prefer_default_period: bool,
+) -> [Option<i64>; 2] {
+    let default_period = def_period.max(min_period);
+    let (first, second) = if prefer_default_period {
+        (default_period, aligned)
+    } else {
+        (aligned, default_period)
+    };
+    [Some(first), (second != first).then_some(second)]
 }
 
 /// Tracks consecutive short-lived Exclusive-mode failures so a broken Exclusive driver
@@ -1298,6 +1336,7 @@ impl RenderStream {
         sample_rate: u32,
         desired_hns: i64,
         event_driven: bool,
+        prefer_default_period: bool,
     ) -> std::result::Result<Self, String> {
         use wasapi::{Direction, StreamMode, WasapiError, WaveFormat};
         use windows::Win32::Media::Audio::AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED;
@@ -1343,16 +1382,20 @@ impl RenderStream {
             let (def_period, min_period) = probe
                 .get_device_period()
                 .unwrap_or((desired_hns.max(10_000), desired_hns.max(10_000)));
-            let aligned = probe
-                .calculate_aligned_period_near(desired_hns.max(min_period), Some(128), &negotiated)
-                .unwrap_or(def_period);
-
-            let try_periods = if aligned == def_period {
-                vec![aligned]
+            let target_hns = if prefer_default_period {
+                desired_hns.max(def_period).max(100_000).max(min_period)
             } else {
-                vec![aligned, def_period]
+                desired_hns.max(min_period)
             };
-            for period_hns in try_periods {
+            let aligned = probe
+                .calculate_aligned_period_near(target_hns, Some(128), &negotiated)
+                .unwrap_or(def_period.max(min_period));
+
+            for period_hns in
+                exclusive_period_try_order(def_period, min_period, aligned, prefer_default_period)
+                    .into_iter()
+                    .flatten()
+            {
                 let mut client = match device.get_iaudioclient() {
                     Ok(c) => c,
                     Err(e) => {
@@ -1430,6 +1473,7 @@ impl RenderStream {
                             period_hns = used_period_hns,
                             buffer_size_frames,
                             event_driven,
+                            prefer_default_period,
                             "WASAPI Exclusive render stream initialized"
                         );
                         return Ok(Self {
@@ -2043,7 +2087,15 @@ fn open_primary(
     };
 
     let (stream, is_combo_laptop) = if prefer_exclusive {
-        match RenderStream::open_exclusive(&device, config.sample_rate, buffer_hns, true) {
+        let prefer_default_period =
+            prefer_default_exclusive_period(&render_name, config.exclusive_mode);
+        match RenderStream::open_exclusive(
+            &device,
+            config.sample_rate,
+            buffer_hns,
+            true,
+            prefer_default_period,
+        ) {
             Ok(s) => (s, is_combo_headset_or_laptop_codec(&render_name, None)),
             Err(err) => {
                 tracing::warn!(
@@ -2082,7 +2134,7 @@ fn open_output(
     // virtual cable's Capture side (`CABLE Output`) still feeds Discord Voice Input cleanly!
     if isolate_exclusive && device_is_virtual {
         if let Ok(mut stream) =
-            RenderStream::open_exclusive(&device, ctx.sample_rate, ctx.buffer_hns, false)
+            RenderStream::open_exclusive(&device, ctx.sample_rate, ctx.buffer_hns, false, true)
         {
             let target_pad =
                 secondary_target_padding(ctx.sample_rate, ctx.frames, stream.buffer_size_frames);
@@ -2777,6 +2829,7 @@ fn run_stream(
     let mut publish_samples = 0usize;
     let mut consecutive_timeouts: u32 = 0;
     let mut started = false;
+    let mut last_primary_write: Option<std::time::Instant> = None;
     let mut primary_crossfader = PrimaryCrossfader::new();
 
     let install_primary = |mut p: RenderStream,
@@ -2787,6 +2840,7 @@ fn run_stream(
                            primary_byte_buf: &mut Vec<u8>,
                            consecutive_timeouts: &mut u32,
                            started: &mut bool,
+                           last_primary_write: &mut Option<std::time::Instant>,
                            primary_crossfader: &mut PrimaryCrossfader| {
         ctx.primary_id = p.device_id.clone();
         if let Ok(mut id) = shared_primary_id.lock() {
@@ -2803,6 +2857,7 @@ fn run_stream(
         *event = e;
         *consecutive_timeouts = 0;
         *started = false;
+        *last_primary_write = None;
         *primary_crossfader = PrimaryCrossfader::new();
     };
 
@@ -2892,6 +2947,7 @@ fn run_stream(
                             &mut primary_byte_buf,
                             &mut consecutive_timeouts,
                             &mut started,
+                            &mut last_primary_write,
                             &mut primary_crossfader,
                         );
                     }
@@ -3018,6 +3074,7 @@ fn run_stream(
                         &mut primary_byte_buf,
                         &mut consecutive_timeouts,
                         &mut started,
+                        &mut last_primary_write,
                         &mut primary_crossfader,
                     );
                     ctx.set_outputs(collect_all_output_device_ids(state, &ctx.primary_id));
@@ -3085,12 +3142,29 @@ fn run_stream(
             Ok(()) => {
                 consecutive_timeouts = 0;
                 let elapsed = last_loop_at.elapsed();
-                if should_restart_after_clock_jump(elapsed) {
+                let write_elapsed = last_primary_write.map(|t| t.elapsed());
+                if should_restart_after_clock_jump(elapsed)
+                    || write_elapsed.is_some_and(should_restart_after_clock_jump)
+                {
+                    let jump_ms = write_elapsed.unwrap_or(elapsed).max(elapsed).as_millis() as u64;
                     tracing::warn!(
-                        elapsed_ms = elapsed.as_millis() as u64,
+                        elapsed_ms = jump_ms,
                         "WASAPI render loop resumed after sleep or long stall; rebuilding streams"
                     );
                     return Err(SLEEP_RESUME_RESTART_ERR.to_owned());
+                }
+                if let Some(overrun) = write_elapsed.filter(|&overrun| {
+                    primary.exclusive
+                        && started
+                        && overrun >= exclusive_overrun_threshold(primary.buffer_size_frames, sr)
+                }) {
+                    xrun.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        elapsed_ms = overrun.as_millis() as u64,
+                        buffer_frames = primary.buffer_size_frames,
+                        "WASAPI Exclusive stream overran hardware period; resyncing stream"
+                    );
+                    return Err("WASAPI Exclusive buffer overrun; resyncing stream".to_owned());
                 }
             }
             Err(wasapi::WasapiError::EventTimeout) => {
@@ -3101,16 +3175,25 @@ fn run_stream(
                     return Err("WASAPI primary endpoint or format changed".to_owned());
                 }
                 let elapsed = last_loop_at.elapsed();
-                if should_restart_after_clock_jump(elapsed) {
+                let write_elapsed = last_primary_write.map(|t| t.elapsed());
+                if should_restart_after_clock_jump(elapsed)
+                    || write_elapsed.is_some_and(should_restart_after_clock_jump)
+                {
+                    let jump_ms = write_elapsed.unwrap_or(elapsed).max(elapsed).as_millis() as u64;
                     tracing::warn!(
-                        elapsed_ms = elapsed.as_millis() as u64,
+                        elapsed_ms = jump_ms,
                         "WASAPI render loop resumed after sleep or long stall; rebuilding streams"
                     );
                     return Err(SLEEP_RESUME_RESTART_ERR.to_owned());
                 }
                 xrun.fetch_add(1, Ordering::Relaxed);
                 consecutive_timeouts = consecutive_timeouts.saturating_add(1);
-                if consecutive_timeouts >= HUNG_CLOCK_TIMEOUT_LIMIT {
+                let limit = if primary.exclusive {
+                    EXCLUSIVE_HUNG_TIMEOUT_LIMIT
+                } else {
+                    HUNG_CLOCK_TIMEOUT_LIMIT
+                };
+                if consecutive_timeouts >= limit {
                     return Err("WASAPI render clock stalled".to_owned());
                 }
                 continue;
@@ -3405,6 +3488,7 @@ fn run_stream(
                 .render
                 .write_to_device(&primary_byte_buf, None)
                 .map_err(|e| e.to_string())?;
+            last_primary_write = Some(std::time::Instant::now());
         }
         if monitor_spec_dirty {
             if let Some(mon) = bg_monitor.as_ref() {
@@ -3659,6 +3743,69 @@ mod tests {
         )));
         assert!(should_restart_after_clock_jump(Duration::from_secs(3)));
         assert!(should_restart_after_clock_jump(Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn prefer_default_exclusive_period_covers_usb_codecs_and_implicit_discord_safe() {
+        assert!(prefer_default_exclusive_period(
+            "Speakers (Realtek USB Audio)",
+            true
+        ));
+        assert!(prefer_default_exclusive_period(
+            "Speakers (USB Audio Device)",
+            true
+        ));
+        assert!(prefer_default_exclusive_period(
+            "Focusrite Scarlett 2i2",
+            false
+        ));
+        assert!(!prefer_default_exclusive_period(
+            "Focusrite Scarlett 2i2",
+            true
+        ));
+    }
+
+    #[test]
+    fn exclusive_period_try_order_prioritizes_default_when_preferred_and_dedups() {
+        assert_eq!(
+            exclusive_period_try_order(100_000, 30_000, 106_667, true),
+            [Some(100_000), Some(106_667)]
+        );
+        assert_eq!(
+            exclusive_period_try_order(100_000, 30_000, 100_000, true),
+            [Some(100_000), None]
+        );
+        assert_eq!(
+            exclusive_period_try_order(20_000, 30_000, 100_000, true),
+            [Some(30_000), Some(100_000)]
+        );
+        assert_eq!(
+            exclusive_period_try_order(100_000, 30_000, 53_333, false),
+            [Some(53_333), Some(100_000)]
+        );
+        assert_eq!(
+            exclusive_period_try_order(100_000, 30_000, 100_000, false),
+            [Some(100_000), None]
+        );
+    }
+
+    #[test]
+    fn exclusive_overrun_threshold_enforces_floor_and_scales_with_period() {
+        use std::time::Duration;
+
+        assert_eq!(EXCLUSIVE_HUNG_TIMEOUT_LIMIT, 2);
+        assert_eq!(
+            exclusive_overrun_threshold(256, 48_000),
+            Duration::from_millis(80)
+        );
+        assert_eq!(
+            exclusive_overrun_threshold(480, 48_000),
+            Duration::from_millis(80)
+        );
+        assert_eq!(
+            exclusive_overrun_threshold(2_048, 48_000),
+            Duration::from_millis(168)
+        );
     }
 
     #[test]
