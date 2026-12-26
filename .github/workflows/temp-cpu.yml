@@ -6,12 +6,13 @@ permissions:
   contents: read
 jobs:
   released:
+    strategy: { fail-fast: false, matrix: { set: [hide, setups, engine] } }
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - shell: pwsh
         env: { GH_TOKEN: '${{ github.token }}' }
         run: |
           gh release download v0.2.9 -R Ry0x7/AudTato -p audtato.exe -D app
-          ./temp/cpu.ps1 app/audtato.exe
+          ./temp/cpu.ps1 app/audtato.exe ${{ matrix.set }}

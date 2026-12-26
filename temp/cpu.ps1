@@ -1,4 +1,4 @@
-param($exe)
+param($exe, $set = 'hide')
 $ErrorActionPreference = 'Stop'
 $app = (Get-Item $exe).FullName; $data = "$env:LOCALAPPDATA\AudTato"
 Add-Type @'
@@ -15,7 +15,11 @@ public class T {
   [DllImport("user32")] public static extern bool ShowWindow(IntPtr h, int c);
   [DllImport("user32")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr h);
-  public static string Name(int id) { IntPtr h = OpenThread(0x1000, false, (uint)id); if (h == IntPtr.Zero) return "?"; IntPtr s; GetThreadDescription(h, out s); string n = Marshal.PtrToStringUni(s); CloseHandle(h); return n; }
+  [StructLayout(LayoutKind.Sequential)] public struct R { public int L, T, Rr, B; }
+  [DllImport("user32")] public static extern bool GetWindowRect(IntPtr h, out R r);
+  [DllImport("user32")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32")] public static extern void mouse_event(uint f, int x, int y, int d, IntPtr e);
+  public static string Name(int id) { IntPtr h = OpenThread(0x0800, false, (uint)id); if (h == IntPtr.Zero) return "?"; IntPtr s; GetThreadDescription(h, out s); string n = Marshal.PtrToStringUni(s); CloseHandle(h); return n; }
   // Instruction pointer plus every stack word that points into a module: enough to name the loop.
   public static List<ulong[]> Sample(int pid, int tid, int count) {
     var o = new List<ulong[]>(); IntPtr h = OpenThread(0x000A, false, (uint)tid); IntPtr raw = Marshal.AllocHGlobal(1300); IntPtr c = new IntPtr((raw.ToInt64() + 15) & ~15L); var p = Process.GetProcessById(pid); var buf = new byte[8192];
@@ -70,8 +74,49 @@ function Launch($more = @{}, $argv = @()) {
 }
 function Tray { [void][T]::PostMessageW($script:hwnd, 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 4 }
 function Show { [void][T]::ShowWindow($script:hwnd, 5); [void][T]::SetForegroundWindow($script:hwnd); Start-Sleep 4 }
-Launch; Gauge 'open, silent'; Tray; Gauge 'tray, silent'; Tone $true; Gauge 'tray, sound started in tray'
-Show; Gauge 'open, sound'; Tray; Gauge 'tray, sound'; Tone $false; Gauge 'tray, sound stopped'
-[void][T]::ShowWindow($hwnd, 6); Start-Sleep 3; Gauge 'minimized, silent'; Tone $true; Gauge 'minimized, sound'; Tone $false
-Launch @{} @('--minimized'); Gauge 'started in tray, silent'; Tone $true; Gauge 'started in tray, sound'; Tone $false
+
+function Click($fromRight, $y) { $r = New-Object T+R; [void][T]::GetWindowRect($script:hwnd, [ref]$r); [void][T]::SetForegroundWindow($script:hwnd); $x = if ($fromRight -gt 0) { $r.Rr - $fromRight } else { $r.L - $fromRight }; [void][T]::SetCursorPos($x, $r.T + $y); Start-Sleep -Milliseconds 300; [T]::mouse_event(2, 0, 0, 0, [IntPtr]::Zero); Start-Sleep -Milliseconds 80; [T]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero); Start-Sleep 3 }
+$api = 'http://127.0.0.1:1824/api/v1'
+function Api($method, $path, $body) { try { Invoke-RestMethod "$api$path" -Method $method -ContentType 'application/json' -Body ($body | ConvertTo-Json -Depth 20) -TimeoutSec 20 } catch { "API $method $path failed: $($_.ErrorDetails.Message) $_" | Out-Host } }
+function Both($what) { Show; Gauge "$what, open"; Tray; Gauge "$what, tray" }
+if ($set -eq 'hide') {
+  Launch; Tone $true; Gauge 'sound, open'; Click 24 22; Gauge 'sound, closed with the X button'
+  Show; Gauge 'sound, shown again'; Click 24 22; Gauge 'sound, X button again'
+  Start-Sleep 40; Gauge 'sound, a minute later'
+  Launch @{ minimize_to_tray = $true }; Click 116 22; Gauge 'sound, minimize button to tray'; Show; Click 116 22; Gauge 'sound, minimize button again'
+  Tone $false; Gauge 'silent after that'
+  Launch @{ mini_mode = $true }; Tone $true; Gauge 'mini, sound, open'; Tray; Gauge 'mini, sound, tray'
+}
+if ($set -eq 'setups') {
+  Launch; Tone $true
+  $devs = Api GET '/devices'; $outs = @($devs | Where-Object direction -eq 'output'); $ins = @($devs | Where-Object direction -eq 'input')
+  $devs | ForEach-Object { "DEV $($_.direction) default=$($_.is_default) $($_.name)" }
+  $def = $outs | Where-Object is_default; $other = @($outs | Where-Object { -not $_.is_default })
+  # Like someone who moved over from Wave Link: several mixes on virtual devices, apps on their own channels, some not running, and devices that are gone.
+  $mix = @(); foreach ($k in 0..3) { $mix += Api POST '/mixes' @{ name = "Mix $k"; kind = $(if ($k % 2) { 'virtual' } else { 'hardware' }); output_device_id = $other[$k].id } }
+  Both 'four mixes on real devices'
+  $ch = Api GET '/channels'
+  $src = @{ type = 'application'; process_name = 'pwsh.exe' }, @{ type = 'application'; process_name = 'Spotify.exe' }, @{ type = 'application'; process_name = 'Discord.exe' }
+  foreach ($k in 0..2) { [void](Api PUT "/channels/$($ch[$k + 1].id)/source" $src[$k]) }
+  Both 'plus app channels'
+  [void](Api PUT "/channels/$($ch[1].id)/source" @{ type = 'application'; process_name = 'pwsh.exe'; isolated_device_id = $other[4].id; isolated_device_name = $other[4].name })
+  Both 'plus one app sent to its own device'
+  [void](Api PUT "/channels/$($ch[4].id)/source" @{ type = 'loopback_device'; device_id = '{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}' })
+  Both 'plus a source device that is gone'
+  [void](Api POST '/mixes' @{ name = 'Gone'; kind = 'virtual'; output_device_id = '{0.0.0.00000000}.{11111111-2222-3333-4444-666666666666}' })
+  Both 'plus a mix device that is gone'
+  [void](Api POST '/presets/discord-stream-safe' @{ enabled = $true }); Start-Sleep 5
+  Both 'plus Discord Stream Safe'
+}
+if ($set -eq 'engine') {
+  Launch; Tone $true
+  foreach ($c in @(64, $false, $false), @(128, $true, $false), @(64, $true, $false), @(256, $false, $true)) {
+    [void](Api PUT '/engine/config' @{ sample_rate = 48000; buffer_frames = $c[0]; exclusive_mode = $c[1]; safe_buffer_mode = $c[2] }); Start-Sleep 4
+    Both "buffer $($c[0]) exclusive $($c[1]) safe $($c[2])"
+  }
+  [void](Api PUT '/engine/config' @{ sample_rate = 48000; buffer_frames = 256; exclusive_mode = $false; safe_buffer_mode = $false })
+  [void](Api POST '/presets/voicemeeter-potato' @{}); Start-Sleep 5; Both 'Voicemeeter layout'
+}
+try { Api GET '/diagnostics/routing' | ConvertTo-Json -Depth 6 -Compress } catch {}
+Get-Content "$data\*.log" -Tail 25 -ErrorAction SilentlyContinue
 Stop-Process $script:proc -Force
