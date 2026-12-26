@@ -1,11 +1,31 @@
 //! Lock-free, zero-allocation audio timing, adaptive jitter buffering, laptop/IEM
 //! anti-stutter heuristics, and click-free fractional ASRC drift pacers.
 
+#![cfg_attr(not(any(windows, test)), allow(dead_code))]
+
 use std::collections::VecDeque;
 
 use crate::domain::models::{AudioSource, AuditionTarget, ChannelState};
 
 use super::routing_plan::PrimaryFeed;
+
+/// Copies `dst.len()` samples from the front of `q` in at most two contiguous `memcpy` calls,
+/// then advances the ring head in O(1). Caller must ensure `q.len() >= dst.len()`.
+#[inline]
+fn pop_deque_into(q: &mut VecDeque<f32>, dst: &mut [f32]) {
+    let take = dst.len();
+    if take == 0 {
+        return;
+    }
+    let (a, b) = q.as_slices();
+    let first = a.len().min(take);
+    dst[..first].copy_from_slice(&a[..first]);
+    let rem = take - first;
+    if rem > 0 {
+        dst[first..take].copy_from_slice(&b[..rem]);
+    }
+    q.drain(..take);
+}
 
 /// Jitter-buffer pre-fill, adaptive burst-stutter cushion, & click-free fractional ASRC drift
 /// controller for asynchronous USB/IEM capture & software loopback clocks.
@@ -231,29 +251,25 @@ impl JitterQueue {
 
         // Fast bit-exact unity path when clocks match within deadband.
         if (step - 1.0).abs() < 1e-9 && self.phase == 0.0 && self.fade_in_rem == 0 {
-            let mut block_underran = false;
-            for (dl, dr) in dst_l[..n].iter_mut().zip(&mut dst_r[..n]) {
-                match (self.l.pop_front(), self.r.pop_front()) {
-                    (Some(sl), Some(sr)) => {
-                        self.prev_l = sl;
-                        self.prev_r = sr;
-                        self.last_l = sl;
-                        self.last_r = sr;
-                        *dl = sl;
-                        *dr = sr;
-                    }
-                    _ => {
-                        if !block_underran {
-                            self.record_underrun(base_target);
-                            block_underran = true;
-                        }
-                        let (l, r) = self.decay_step();
-                        *dl = l;
-                        *dr = r;
-                    }
-                }
+            let avail = self.l.len().min(self.r.len());
+            let take = n.min(avail);
+            if take > 0 {
+                pop_deque_into(&mut self.l, &mut dst_l[..take]);
+                pop_deque_into(&mut self.r, &mut dst_r[..take]);
+                self.prev_l = dst_l[take - 1];
+                self.prev_r = dst_r[take - 1];
+                self.last_l = self.prev_l;
+                self.last_r = self.prev_r;
             }
-            if !block_underran && self.adaptive_extra_frames > 0 {
+            let block_underran = take < n;
+            if block_underran {
+                self.record_underrun(base_target);
+                for (dl, dr) in dst_l[take..n].iter_mut().zip(&mut dst_r[take..n]) {
+                    let (l, r) = self.decay_step();
+                    *dl = l;
+                    *dr = r;
+                }
+            } else if self.adaptive_extra_frames > 0 {
                 self.stable_blocks = self.stable_blocks.saturating_add(1);
                 if self.stable_blocks >= 3_000 {
                     self.stable_blocks = 0;
@@ -587,6 +603,113 @@ impl SecondaryPacer {
         self.fade_total = f32::from(frames.max(1));
     }
 
+    /// True while a crossfade ramp or tail sample could still emit non-zero output on silent input.
+    #[inline]
+    pub(crate) fn is_crossfading(&self) -> bool {
+        self.fade_in_rem > 0
+            || self.last_out_l != 0.0
+            || self.last_out_r != 0.0
+            || self.prev_in_l != 0.0
+            || self.prev_in_r != 0.0
+    }
+
+    #[inline]
+    fn update_clock_step(&mut self, padding: usize, buffer_size: usize, target: usize) {
+        if !self.avg_initialized {
+            self.avg_padding = padding as f32;
+            self.avg_initialized = true;
+        } else {
+            self.avg_padding = self.avg_padding * 0.88 + (padding as f32) * 0.12;
+        }
+        let deadband = (target / 3).max(128) as f32;
+        let err = self.avg_padding - target as f32;
+        let urgent_low = target / 3;
+        let urgent_high = (buffer_size.saturating_mul(3)) / 4;
+        let target_step: f64 = if padding < urgent_low {
+            0.992
+        } else if padding > urgent_high {
+            1.015
+        } else if err > deadband {
+            (1.0 + f64::from(err - deadband) * 0.000_012).clamp(1.000_05, 1.005)
+        } else if err < -deadband {
+            (1.0 - f64::from(-deadband - err) * 0.000_012).clamp(0.995, 0.999_95)
+        } else {
+            1.0
+        };
+        self.step = self.step * 0.75 + target_step * 0.25;
+        if target_step == 1.0 && (self.step - 1.0).abs() < 5e-5 {
+            self.step = 1.0;
+            if (self.read_pos - 1.0).abs() < 1e-4 {
+                self.read_pos = 1.0;
+            }
+        }
+    }
+
+    /// Silent fast-path: tracks clock drift identically to `pace_block` and returns the exact
+    /// number of zero frames to emit without touching sample buffers or running interpolation.
+    /// Caller must ensure `!self.is_crossfading()`.
+    pub(crate) fn pace_silent_frames(
+        &mut self,
+        block_len: usize,
+        padding: usize,
+        buffer_size: usize,
+        target_pad: usize,
+        update_clock: bool,
+    ) -> usize {
+        if !self.read_pos.is_finite() || !self.step.is_finite() {
+            self.read_pos = 1.0;
+            self.step = 1.0;
+        }
+        let available = buffer_size.saturating_sub(padding);
+        if block_len == 0 {
+            return 0;
+        }
+        if available == 0 {
+            self.read_pos = 1.0;
+            return 0;
+        }
+        let target = target_pad.clamp(32.min(buffer_size), (buffer_size / 2).max(1));
+        let mut prepend = 0usize;
+        if padding == 0 {
+            let want_prepend = target.saturating_sub(block_len);
+            prepend = want_prepend.min(available.saturating_sub(block_len));
+            self.read_pos = 1.0;
+            self.step = 1.0;
+            self.avg_padding = target as f32;
+            self.avg_initialized = true;
+        } else if update_clock {
+            self.update_clock_step(padding, buffer_size, target);
+        }
+        let remaining_avail = available.saturating_sub(prepend);
+        if (self.step - 1.0).abs() < 1e-9
+            && (self.read_pos - 1.0).abs() < 1e-9
+            && remaining_avail >= block_len
+        {
+            return prepend + block_len;
+        }
+        let end_pos = block_len as f64;
+        let mut produced = 0usize;
+        if self.read_pos <= end_pos && remaining_avail > 0 && self.step > 0.0 {
+            let mut steps = (((end_pos - self.read_pos) / self.step).floor() as usize)
+                .saturating_add(1)
+                .min(remaining_avail);
+            while steps > 0 && self.read_pos + ((steps - 1) as f64) * self.step > end_pos {
+                steps -= 1;
+            }
+            while steps < remaining_avail && self.read_pos + (steps as f64) * self.step <= end_pos {
+                steps += 1;
+            }
+            produced = steps;
+            self.read_pos += (steps as f64) * self.step;
+        }
+        if self.read_pos <= end_pos {
+            self.read_pos = 1.0;
+        } else {
+            self.read_pos = (self.read_pos - end_pos).clamp(0.0, 2.0);
+        }
+        prepend + produced
+    }
+
     /// Resamples/paces one stereo block into `out_l`/`out_r` without heap allocation (once primed).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn pace_block(
@@ -643,34 +766,7 @@ impl SecondaryPacer {
             self.avg_initialized = true;
             self.trigger_crossfade(32);
         } else if update_clock {
-            if !self.avg_initialized {
-                self.avg_padding = padding as f32;
-                self.avg_initialized = true;
-            } else {
-                self.avg_padding = self.avg_padding * 0.88 + (padding as f32) * 0.12;
-            }
-            let deadband = (target / 3).max(128) as f32;
-            let err = self.avg_padding - target as f32;
-            let urgent_low = target / 3;
-            let urgent_high = (buffer_size.saturating_mul(3)) / 4;
-            let target_step: f64 = if padding < urgent_low {
-                0.992
-            } else if padding > urgent_high {
-                1.015
-            } else if err > deadband {
-                (1.0 + f64::from(err - deadband) * 0.000_012).clamp(1.000_05, 1.005)
-            } else if err < -deadband {
-                (1.0 - f64::from(-deadband - err) * 0.000_012).clamp(0.995, 0.999_95)
-            } else {
-                1.0
-            };
-            self.step = self.step * 0.75 + target_step * 0.25;
-            if target_step == 1.0 && (self.step - 1.0).abs() < 5e-5 {
-                self.step = 1.0;
-                if (self.read_pos - 1.0).abs() < 1e-4 {
-                    self.read_pos = 1.0;
-                }
-            }
+            self.update_clock_step(padding, buffer_size, target);
         }
 
         let remaining_avail = available.saturating_sub(out_l.len());
@@ -758,6 +854,24 @@ impl PrimaryCrossfader {
             last_l: 0.0,
             last_r: 0.0,
         }
+    }
+
+    /// True when a feed/target crossfade ramp is active or would start on `(feed, target)`.
+    #[inline]
+    pub(crate) fn is_active(&self, feed: PrimaryFeed, target: AuditionTarget) -> bool {
+        self.rem > 0
+            || ((self.prev_feed != feed || self.prev_target != target)
+                && (self.last_l != 0.0 || self.last_r != 0.0))
+    }
+
+    /// Advances crossfader metadata across a pure-silence block without touching sample buffers.
+    /// Caller must ensure `!self.is_active(feed, target)`.
+    #[inline]
+    pub(crate) fn advance_silent(&mut self, feed: PrimaryFeed, target: AuditionTarget) {
+        self.prev_feed = feed;
+        self.prev_target = target;
+        self.last_l = 0.0;
+        self.last_r = 0.0;
     }
 
     pub(crate) fn apply_in_place(
@@ -1260,5 +1374,103 @@ mod tests {
         assert_eq!(q.l.capacity(), 0);
         assert_eq!(q.r.capacity(), 0);
         assert!(q.is_settled_silent());
+    }
+
+    #[test]
+    fn jitter_queue_bulk_unity_pop_preserves_order_across_wrapped_ring_boundary() {
+        let mut q = JitterQueue::with_capacity(128);
+        let target = 64usize;
+        let limit = 512usize;
+        let mut out_l = [0.0f32; 48];
+        let mut out_r = [0.0f32; 48];
+
+        // Push & pop in chunks so the VecDeque head advances past mid-buffer and wraps around.
+        let mut pushed = 0usize;
+        let mut expected = 0usize;
+        for _ in 0..16 {
+            let chunk = 48usize;
+            for _ in 0..chunk {
+                let v = (pushed as f32) * 0.001 + 0.01;
+                q.l.push_back(v);
+                q.r.push_back(-v);
+                pushed += 1;
+            }
+            if pushed >= target {
+                if q.l.len() >= target && !q.l.as_slices().1.is_empty() {
+                    break;
+                }
+                q.pop_into_with_limit(&mut out_l, &mut out_r, target, limit);
+                for k in 0..48 {
+                    let want = (expected as f32) * 0.001 + 0.01;
+                    assert!((out_l[k] - want).abs() < 1e-6, "L mismatch at {expected}");
+                    assert!((out_r[k] + want).abs() < 1e-6, "R mismatch at {expected}");
+                    expected += 1;
+                }
+            }
+        }
+
+        let (a_len, b_len) = (q.l.as_slices().0.len(), q.l.as_slices().1.len());
+        assert!(a_len > 0 && b_len > 0, "expected wrapped ring slices");
+
+        // Pop across the wrap boundary in one 1:1 bulk call (bigger than `a_len`, leaving >= 4 frames).
+        let cross_n = (a_len + 12).min(q.l.len().saturating_sub(4)).max(a_len + 1);
+        assert!(cross_n < q.l.len());
+        let mut cross_l = vec![0.0f32; cross_n];
+        let mut cross_r = vec![0.0f32; cross_n];
+        q.pop_into_with_limit(&mut cross_l, &mut cross_r, target, limit);
+        for k in 0..cross_n {
+            let want = (expected as f32) * 0.001 + 0.01;
+            assert!(
+                (cross_l[k] - want).abs() < 1e-6,
+                "wrapped L mismatch at offset {k}: got {}, want {want}",
+                cross_l[k]
+            );
+            assert!(
+                (cross_r[k] + want).abs() < 1e-6,
+                "wrapped R mismatch at offset {k}: got {}, want -{want}",
+                cross_r[k]
+            );
+            expected += 1;
+        }
+
+        // Force a partial underrun spanning whatever remains in the wrapped ring.
+        let rem = q.l.len();
+        assert!(rem > 0);
+        let mut under_l = vec![0.0f32; rem + 8];
+        let mut under_r = vec![0.0f32; rem + 8];
+        q.pop_into_with_limit(&mut under_l, &mut under_r, target, limit);
+        assert!(!q.primed);
+        for k in 0..rem {
+            let want = (expected as f32) * 0.001 + 0.01;
+            assert!((under_l[k] - want).abs() < 1e-6);
+            assert!((under_r[k] + want).abs() < 1e-6);
+            expected += 1;
+        }
+        let last_real = under_l[rem - 1];
+        assert!((under_l[rem] - last_real * 0.94).abs() < 1e-5);
+        assert!((under_r[rem] + last_real * 0.94).abs() < 1e-5);
+    }
+
+    #[test]
+    fn secondary_pacer_silent_fast_path_matches_full_pacer_frame_counts() {
+        let buf = 2_048;
+        let block = 256;
+        let target = secondary_target_padding(48_000, block, buf);
+        let zeros = vec![0.0f32; block];
+
+        let mut full = SecondaryPacer::new();
+        let mut fast = SecondaryPacer::new();
+        let mut out_l = Vec::with_capacity(buf);
+        let mut out_r = Vec::with_capacity(buf);
+
+        assert!(!fast.is_crossfading());
+        for pad in [target, target / 4, target / 4, (buf * 4) / 5, 0, target] {
+            full.pace_block(
+                &zeros, &zeros, pad, buf, target, true, &mut out_l, &mut out_r,
+            );
+            let fast_n = fast.pace_silent_frames(block, pad, buf, target, true);
+            assert_eq!(fast_n, out_l.len(), "frame count mismatch at padding={pad}");
+            assert!(out_l.iter().all(|&s| s == 0.0));
+        }
     }
 }

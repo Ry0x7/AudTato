@@ -34,6 +34,8 @@ use super::jitter::{
     recommended_shared_render_buffer_hns, secondary_target_padding, JitterQueue, PrimaryCrossfader,
     SecondaryPacer,
 };
+#[cfg(windows)]
+use super::mixer_engine::ActiveSinkMask;
 use super::mixer_engine::AudioMixerEngine;
 use super::mock::MockAudioBackend;
 use super::recorder::RecorderController;
@@ -664,7 +666,6 @@ where
     std::thread::Builder::new()
         .name("audtato-wasapi-probe".to_owned())
         .spawn(move || {
-            let _rt_guard = crate::system::realtime::AudioRealtimeGuard::enter();
             let _ = wasapi::initialize_mta();
             f()
         })
@@ -927,6 +928,18 @@ fn clean_unit_sample(s: f32) -> f32 {
     }
 }
 
+#[cfg(any(windows, test))]
+#[inline]
+fn round_to_i32(v: f64) -> i32 {
+    (v + 0.5_f64.copysign(v)) as i32
+}
+
+#[cfg(any(windows, test))]
+#[inline]
+fn round_to_i16(v: f32) -> i16 {
+    (v + 0.5_f32.copysign(v)) as i16
+}
+
 /// Appends interleaved stereo samples encoded as `fmt` into `buf` without allocating if pre-sized.
 #[cfg(any(windows, test))]
 pub(crate) fn interleave_format_append(
@@ -935,47 +948,46 @@ pub(crate) fn interleave_format_append(
     r: &[f32],
     fmt: RenderWireFormat,
 ) {
+    let n = l.len().min(r.len());
+    buf.reserve(n * fmt.frame_bytes());
     match fmt {
         RenderWireFormat::F32 => {
-            for (&a, &b) in l.iter().zip(r) {
-                let a = if a.is_finite() { a } else { 0.0 };
-                let b = if b.is_finite() { b } else { 0.0 };
-                buf.extend_from_slice(&a.to_le_bytes());
-                buf.extend_from_slice(&b.to_le_bytes());
+            for (&a, &b) in l[..n].iter().zip(&r[..n]) {
+                let a = if a.is_finite() { a } else { 0.0 }.to_le_bytes();
+                let b = if b.is_finite() { b } else { 0.0 }.to_le_bytes();
+                buf.extend_from_slice(&[a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]);
             }
         }
         RenderWireFormat::I32 => {
-            for (&a, &b) in l.iter().zip(r) {
-                let ia = (f64::from(clean_unit_sample(a)) * 2_147_483_647.0).round() as i32;
-                let ib = (f64::from(clean_unit_sample(b)) * 2_147_483_647.0).round() as i32;
-                buf.extend_from_slice(&ia.to_le_bytes());
-                buf.extend_from_slice(&ib.to_le_bytes());
+            for (&a, &b) in l[..n].iter().zip(&r[..n]) {
+                let ia =
+                    round_to_i32(f64::from(clean_unit_sample(a)) * 2_147_483_647.0).to_le_bytes();
+                let ib =
+                    round_to_i32(f64::from(clean_unit_sample(b)) * 2_147_483_647.0).to_le_bytes();
+                buf.extend_from_slice(&[ia[0], ia[1], ia[2], ia[3], ib[0], ib[1], ib[2], ib[3]]);
             }
         }
         RenderWireFormat::I24In32 => {
-            for (&a, &b) in l.iter().zip(r) {
-                let ia = ((f64::from(clean_unit_sample(a)) * 8_388_607.0).round() as i32) << 8;
-                let ib = ((f64::from(clean_unit_sample(b)) * 8_388_607.0).round() as i32) << 8;
-                buf.extend_from_slice(&ia.to_le_bytes());
-                buf.extend_from_slice(&ib.to_le_bytes());
+            for (&a, &b) in l[..n].iter().zip(&r[..n]) {
+                let ia = (round_to_i32(f64::from(clean_unit_sample(a)) * 8_388_607.0) << 8)
+                    .to_le_bytes();
+                let ib = (round_to_i32(f64::from(clean_unit_sample(b)) * 8_388_607.0) << 8)
+                    .to_le_bytes();
+                buf.extend_from_slice(&[ia[0], ia[1], ia[2], ia[3], ib[0], ib[1], ib[2], ib[3]]);
             }
         }
         RenderWireFormat::I24Packed => {
-            for (&a, &b) in l.iter().zip(r) {
-                let ia =
-                    ((f64::from(clean_unit_sample(a)) * 8_388_607.0).round() as i32).to_le_bytes();
-                let ib =
-                    ((f64::from(clean_unit_sample(b)) * 8_388_607.0).round() as i32).to_le_bytes();
-                buf.extend_from_slice(&ia[..3]);
-                buf.extend_from_slice(&ib[..3]);
+            for (&a, &b) in l[..n].iter().zip(&r[..n]) {
+                let ia = round_to_i32(f64::from(clean_unit_sample(a)) * 8_388_607.0).to_le_bytes();
+                let ib = round_to_i32(f64::from(clean_unit_sample(b)) * 8_388_607.0).to_le_bytes();
+                buf.extend_from_slice(&[ia[0], ia[1], ia[2], ib[0], ib[1], ib[2]]);
             }
         }
         RenderWireFormat::I16 => {
-            for (&a, &b) in l.iter().zip(r) {
-                let ia = (clean_unit_sample(a) * 32_767.0).round() as i16;
-                let ib = (clean_unit_sample(b) * 32_767.0).round() as i16;
-                buf.extend_from_slice(&ia.to_le_bytes());
-                buf.extend_from_slice(&ib.to_le_bytes());
+            for (&a, &b) in l[..n].iter().zip(&r[..n]) {
+                let ia = round_to_i16(clean_unit_sample(a) * 32_767.0).to_le_bytes();
+                let ib = round_to_i16(clean_unit_sample(b) * 32_767.0).to_le_bytes();
+                buf.extend_from_slice(&[ia[0], ia[1], ib[0], ib[1]]);
             }
         }
     }
@@ -1153,16 +1165,34 @@ impl RenderStream {
 
     /// Click-free fractional-ASRC write for secondary render streams: absorbs crystal drift
     /// across mismatched DACs with continuous linear interpolation (zero raw sample drops/repeats).
+    #[allow(clippy::too_many_arguments)]
     fn write_paced(
         &mut self,
         l: &[f32],
         r: &[f32],
+        is_silent: bool,
         update_clock: bool,
         scratch_l: &mut Vec<f32>,
         scratch_r: &mut Vec<f32>,
         buf: &mut Vec<u8>,
     ) -> std::result::Result<(), wasapi::WasapiError> {
         let padding = self.client.get_current_padding()? as usize;
+        if is_silent && !self.pacer.is_crossfading() {
+            let block_len = l.len().min(r.len());
+            let out_frames = self.pacer.pace_silent_frames(
+                block_len,
+                padding,
+                self.buffer_size_frames,
+                self.target_padding_frames,
+                update_clock,
+            );
+            if out_frames == 0 {
+                return Ok(());
+            }
+            buf.clear();
+            buf.resize(out_frames * self.wire_format.frame_bytes(), 0);
+            return self.render.write_to_device(buf, None);
+        }
         self.pacer.pace_block(
             l,
             r,
@@ -1634,54 +1664,30 @@ fn open_primary(
     }
     .map_err(|e| e.to_string())?;
     let render_name = device.get_friendlyname().unwrap_or_default();
-    let capture_name = enumerator
-        .get_default_device(Direction::Capture)
-        .and_then(|d| d.get_friendlyname())
-        .ok();
-    let is_combo_laptop = is_combo_headset_or_laptop_codec(&render_name, capture_name.as_deref());
-    let def_period_hns = device
-        .get_iaudioclient()
-        .and_then(|c| c.get_device_period())
-        .map(|(def, _)| def)
-        .unwrap_or(100_000);
-    let safe_buf_hns = recommended_shared_render_buffer_hns(
-        buffer_hns,
-        def_period_hns,
-        is_combo_laptop,
-        config.safe_buffer_mode,
-    );
-
-    let stream = if prefer_exclusive {
-        match RenderStream::open_exclusive(&device, config.sample_rate, buffer_hns, true) {
-            Ok(s) => s,
-            Err(err) => {
-                tracing::warn!(
-                    "Exclusive mode unavailable on `{render_name}` ({err}); falling back to shared mode"
-                );
-                let mode = StreamMode::EventsShared {
-                    autoconvert: true,
-                    buffer_duration_hns: safe_buf_hns,
-                };
-                RenderStream::open_shared(&device, format, mode)
-                    .or_else(|_| {
-                        RenderStream::open_shared(
-                            &device,
-                            format,
-                            StreamMode::EventsShared {
-                                autoconvert: true,
-                                buffer_duration_hns: buffer_hns,
-                            },
-                        )
-                    })
-                    .map_err(|e| e.to_string())?
-            }
-        }
-    } else {
+    let open_shared_safe = || -> std::result::Result<(RenderStream, bool), String> {
+        let is_combo = is_combo_headset_or_laptop_codec(&render_name, None) || {
+            let capture_name = enumerator
+                .get_default_device(Direction::Capture)
+                .and_then(|d| d.get_friendlyname())
+                .ok();
+            is_combo_headset_or_laptop_codec(&render_name, capture_name.as_deref())
+        };
+        let def_period_hns = device
+            .get_iaudioclient()
+            .and_then(|c| c.get_device_period())
+            .map(|(def, _)| def)
+            .unwrap_or(100_000);
+        let safe_buf_hns = recommended_shared_render_buffer_hns(
+            buffer_hns,
+            def_period_hns,
+            is_combo,
+            config.safe_buffer_mode,
+        );
         let mode = StreamMode::EventsShared {
             autoconvert: true, // sets AUTOCONVERTPCM | SRC_DEFAULT_QUALITY
             buffer_duration_hns: safe_buf_hns,
         };
-        RenderStream::open_shared(&device, format, mode)
+        let stream = RenderStream::open_shared(&device, format, mode)
             .or_else(|_| {
                 RenderStream::open_shared(
                     &device,
@@ -1692,7 +1698,22 @@ fn open_primary(
                     },
                 )
             })
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        Ok((stream, is_combo))
+    };
+
+    let (stream, is_combo_laptop) = if prefer_exclusive {
+        match RenderStream::open_exclusive(&device, config.sample_rate, buffer_hns, true) {
+            Ok(s) => (s, is_combo_headset_or_laptop_codec(&render_name, None)),
+            Err(err) => {
+                tracing::warn!(
+                    "Exclusive mode unavailable on `{render_name}` ({err}); falling back to shared mode"
+                );
+                open_shared_safe()?
+            }
+        }
+    } else {
+        open_shared_safe()?
     };
     let event = stream
         .client
@@ -2141,7 +2162,7 @@ fn run_stream(
     tap: &mut Option<super::recorder::RecorderTap>,
     extras: &BackendExtras,
 ) -> std::result::Result<(), String> {
-    use crate::domain::models::{AudioSource, MAX_CUSTOM_MIXES};
+    use crate::domain::models::{AudioSource, AuditionMode, AuditionTarget, MAX_CUSTOM_MIXES};
     use wasapi::{DeviceEnumerator, SampleType, WaveFormat};
 
     let sr = config.sample_rate.max(1);
@@ -2440,7 +2461,9 @@ fn run_stream(
                 }
             }
         };
-        drain_captures(&mut slots, &mut monitor_spec_dirty);
+        if !started {
+            drain_captures(&mut slots, &mut monitor_spec_dirty);
+        }
         if monitor_spec_dirty {
             if let Some(mon) = bg_monitor.as_ref() {
                 mon.update_spec(&slots, &ctx, &outputs, primary_req.as_deref());
@@ -2482,6 +2505,9 @@ fn run_stream(
         let receiver_count = meter_tx.receiver_count();
         let has_meter_subs =
             receiver_count > 0 && !(ui_hidden.load(Ordering::Relaxed) && receiver_count <= 1);
+        if !has_meter_subs {
+            publish_samples = 0;
+        }
         let is_eco = eco_mode.load(Ordering::Relaxed);
         let active_publish_interval = if is_eco {
             eco_publish_interval
@@ -2533,33 +2559,23 @@ fn run_stream(
             }
             let inputs: [(&[f32], &[f32]); MAX_CHANNELS] =
                 std::array::from_fn(|i| (&input_l[i][..n], &input_r[i][..n]));
-            publish_samples += n;
-            let publish_now = has_meter_subs && publish_samples >= active_publish_interval;
+            let publish_now = if has_meter_subs {
+                publish_samples += n;
+                if publish_samples >= active_publish_interval {
+                    publish_samples = 0;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
             if publish_now {
-                publish_samples = 0;
                 meter_scratch.system_paused = slots.iter().any(|s| {
                     s.suppressed_duplicate
                         && ctx.outputs_replayed
                         && s.source == AudioSource::DefaultSystemLoopback
                 });
-            }
-            engine.process_block_into(
-                &inputs[..channel_count],
-                &mut out_l[..n],
-                &mut out_r[..n],
-                &mut stream_l[..n],
-                &mut stream_r[..n],
-                spectrum_hop,
-                publish_now.then_some(&mut meter_scratch),
-            );
-            if let Some(tap) = tap.as_mut() {
-                let both = engine.both_output();
-                tap.push_mix_block(
-                    (&out_l[..n], &out_r[..n]),
-                    (&stream_l[..n], &stream_r[..n]),
-                    both,
-                    |id| engine.custom_mix_output(id),
-                );
             }
             let mut slot_meta = [(OutputSource::Bus(BananaBus::A2), false); 4 + MAX_CUSTOM_MIXES];
             let mut secondary_feeds = [SecondaryFeed::Silent; 4 + MAX_CUSTOM_MIXES];
@@ -2574,6 +2590,81 @@ fn run_stream(
                 &mut secondary_feeds[..slot_count],
             );
             let audition_target = state.master.effective_audition_target(&state.custom_mixes);
+            let mut sinks = ActiveSinkMask::none(has_meter_subs);
+            let mark_audition = |sinks: &mut ActiveSinkMask| match audition_target {
+                AuditionTarget::Monitor => sinks.monitor_consumed = true,
+                AuditionTarget::Stream => sinks.stream_consumed = true,
+                AuditionTarget::Both => sinks.both_consumed = true,
+                AuditionTarget::Custom { id } => {
+                    if let Some(k) = state.custom_mixes.iter().position(|m| m.id == id) {
+                        sinks.mark_custom_mix_index(k);
+                    } else {
+                        match state.master.effective_audition_mode() {
+                            AuditionMode::Monitor => sinks.monitor_consumed = true,
+                            AuditionMode::Stream => sinks.stream_consumed = true,
+                            AuditionMode::Both => sinks.both_consumed = true,
+                        }
+                    }
+                }
+            };
+            match primary_feed {
+                PrimaryFeed::OwnMonitor => sinks.monitor_consumed = true,
+                PrimaryFeed::Audition => mark_audition(&mut sinks),
+                PrimaryFeed::Silent => {}
+            }
+            for (idx, o) in outputs.iter().enumerate() {
+                if o.stream.is_none() {
+                    continue;
+                }
+                match secondary_feeds
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(SecondaryFeed::Silent)
+                {
+                    SecondaryFeed::Silent => {}
+                    SecondaryFeed::Monitor => sinks.monitor_consumed = true,
+                    SecondaryFeed::Audition => mark_audition(&mut sinks),
+                    SecondaryFeed::OwnSource => match o.source {
+                        OutputSource::Bus(bus) => sinks.mark_bus(bus),
+                        OutputSource::Mix(id) => {
+                            if let Some(k) = state.custom_mixes.iter().position(|m| m.id == id) {
+                                sinks.mark_custom_mix_index(k);
+                            }
+                        }
+                    },
+                }
+            }
+            if tap
+                .as_ref()
+                .is_some_and(super::recorder::RecorderTap::is_active)
+            {
+                sinks.monitor_consumed = true;
+                sinks.stream_consumed = true;
+                sinks.both_consumed = true;
+                for k in 0..state.custom_mixes.len().min(MAX_CUSTOM_MIXES) {
+                    sinks.mark_custom_mix_index(k);
+                }
+            }
+
+            engine.process_block_into_with_sinks(
+                &inputs[..channel_count],
+                &mut out_l[..n],
+                &mut out_r[..n],
+                &mut stream_l[..n],
+                &mut stream_r[..n],
+                spectrum_hop,
+                publish_now.then_some(&mut meter_scratch),
+                sinks,
+            );
+            if let Some(tap) = tap.as_mut() {
+                let both = engine.both_output();
+                tap.push_mix_block(
+                    (&out_l[..n], &out_r[..n]),
+                    (&stream_l[..n], &stream_r[..n]),
+                    both,
+                    |id| engine.custom_mix_output(id),
+                );
+            }
             let audition_target_switched = audition_target != primary_crossfader.prev_target;
             for (idx, o) in outputs.iter_mut().enumerate() {
                 let Some(stream) = o.stream.as_mut() else {
@@ -2591,15 +2682,24 @@ fn run_stream(
                     o.last_feed = feed;
                     o.last_source = o.source;
                 }
-                let (l, r) = match feed {
-                    SecondaryFeed::Silent => (&silent_buf[..n], &silent_buf[..n]),
-                    SecondaryFeed::Audition => engine.audition_output(),
-                    SecondaryFeed::Monitor => engine.bus_output(BananaBus::A1),
+                let (l, r, sec_silent) = match feed {
+                    SecondaryFeed::Silent => (&silent_buf[..n], &silent_buf[..n], true),
+                    SecondaryFeed::Audition => {
+                        let (l, r) = engine.audition_output();
+                        (l, r, !engine.audition_has_signal())
+                    }
+                    SecondaryFeed::Monitor => {
+                        let (l, r) = engine.bus_output(BananaBus::A1);
+                        (l, r, !engine.monitor_has_signal())
+                    }
                     SecondaryFeed::OwnSource => match o.source {
-                        OutputSource::Bus(bus) => engine.bus_output(bus),
+                        OutputSource::Bus(bus) => {
+                            let (l, r) = engine.bus_output(bus);
+                            (l, r, !engine.bus_has_signal(bus))
+                        }
                         OutputSource::Mix(id) => match engine.custom_mix_output(id) {
-                            Some(block) => block,
-                            None => (&silent_buf[..n], &silent_buf[..n]),
+                            Some((l, r)) => (l, r, !engine.custom_mix_has_signal(id)),
+                            None => (&silent_buf[..n], &silent_buf[..n], true),
                         },
                     },
                 };
@@ -2607,6 +2707,7 @@ fn run_stream(
                     .write_paced(
                         l,
                         r,
+                        sec_silent,
                         written == 0,
                         &mut sec_out_l,
                         &mut sec_out_r,
@@ -2619,30 +2720,41 @@ fn run_stream(
                     monitor_spec_dirty = true;
                 }
             }
-            match primary_feed {
-                PrimaryFeed::Audition => {
-                    engine.audition_into(&mut out_l[..n], &mut out_r[..n]);
+            let primary_has_signal = match primary_feed {
+                PrimaryFeed::Audition => engine.audition_has_signal(),
+                PrimaryFeed::OwnMonitor => engine.monitor_has_signal(),
+                PrimaryFeed::Silent => false,
+            };
+            if !primary_has_signal && !primary_crossfader.is_active(primary_feed, audition_target) {
+                primary_crossfader.advance_silent(primary_feed, audition_target);
+                let add = n * primary.wire_format.frame_bytes();
+                primary_byte_buf.resize(primary_byte_buf.len() + add, 0);
+            } else {
+                match primary_feed {
+                    PrimaryFeed::Audition => {
+                        engine.audition_into(&mut out_l[..n], &mut out_r[..n]);
+                    }
+                    PrimaryFeed::OwnMonitor => {
+                        // `out_l`/`out_r` already carries A1 (`My Mix`) from `engine.process_block_into_with_sinks`.
+                    }
+                    PrimaryFeed::Silent => {
+                        out_l[..n].fill(0.0);
+                        out_r[..n].fill(0.0);
+                    }
                 }
-                PrimaryFeed::OwnMonitor => {
-                    // `out_l`/`out_r` already carries A1 (`My Mix`) from `engine.process_block_into`.
-                }
-                PrimaryFeed::Silent => {
-                    out_l[..n].fill(0.0);
-                    out_r[..n].fill(0.0);
-                }
+                primary_crossfader.apply_in_place(
+                    primary_feed,
+                    audition_target,
+                    &mut out_l[..n],
+                    &mut out_r[..n],
+                );
+                interleave_format_append(
+                    &mut primary_byte_buf,
+                    &out_l[..n],
+                    &out_r[..n],
+                    primary.wire_format,
+                );
             }
-            primary_crossfader.apply_in_place(
-                primary_feed,
-                audition_target,
-                &mut out_l[..n],
-                &mut out_r[..n],
-            );
-            interleave_format_append(
-                &mut primary_byte_buf,
-                &out_l[..n],
-                &out_r[..n],
-                primary.wire_format,
-            );
             written += n;
 
             if publish_now {

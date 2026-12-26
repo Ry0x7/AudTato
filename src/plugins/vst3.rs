@@ -788,6 +788,7 @@ pub struct Vst3Plugin {
     max_block: usize,
     main_in: usize,
     main_out: usize,
+    uses_silence_in: bool,
     audio: Vec<Vec<f32>>,
     in_ptrs: Vec<Vec<*mut f32>>,
     out_ptrs: Vec<Vec<*mut f32>>,
@@ -834,6 +835,7 @@ impl Vst3Plugin {
             max_block: 0,
             main_in: 0,
             main_out: 0,
+            uses_silence_in: false,
             audio: Vec::new(),
             in_ptrs: Vec::new(),
             out_ptrs: Vec::new(),
@@ -1058,6 +1060,10 @@ impl Vst3Plugin {
         self.outputs = self.out_ptrs.iter_mut().map(bus).collect();
         self.main_in = in_ch.first().copied().unwrap_or(0);
         self.main_out = out_ch[0];
+        self.uses_silence_in = in_ch
+            .iter()
+            .enumerate()
+            .any(|(bus, &n)| (bus == 0 && n > 2) || (bus > 0 && n > 0));
     }
 }
 
@@ -1079,7 +1085,9 @@ impl PluginInstance for Vst3Plugin {
             self.audio[IN_L][..n].copy_from_slice(&left[..n]);
             self.audio[IN_R][..n].copy_from_slice(&right[..n]);
         }
-        self.audio[SILENCE][..n].fill(0.0);
+        if self.uses_silence_in {
+            self.audio[SILENCE][..n].fill(0.0);
+        }
         while let Ok((id, value)) = self.edits.pop() {
             self.changes.set(id, value);
         }

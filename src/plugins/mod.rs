@@ -154,8 +154,6 @@ fn process_channel_entries(
                 .process(&mut left[start..end], &mut right[start..end]);
             start = end;
         }
-        sanitize_block(&mut left[..n]);
-        sanitize_block(&mut right[..n]);
     }
 }
 
