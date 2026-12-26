@@ -1,0 +1,17 @@
+name: Temp CPU check
+on:
+  push:
+    branches: [temp/cpu-check]
+permissions:
+  contents: read
+jobs:
+  released:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          gh release download v0.2.9 -R Ry0x7/AudTato -p audtato.exe -D app
+          ./temp/cpu.ps1 app/audtato.exe
