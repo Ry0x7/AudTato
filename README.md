@@ -44,7 +44,7 @@ Do not uninstall Wave Link, Voicemeeter, or Sonar. Just close them and turn off 
 | Per-app capture | Built into Windows | Kernel driver | Kernel driver |
 | Plugins | VST3, VST2, CLAP | VST3 / AU | External host |
 | Spatial audio and spectrum | Yes | No | No |
-| Size | 18 MB exe, ~65 MB RAM | ~250+ MB RAM | Legacy UI |
+| Size | 20 MB exe, ~65 MB RAM | ~250+ MB RAM | Legacy UI |
 | License | MIT | Proprietary | Donationware |
 
 ## Shortcuts
