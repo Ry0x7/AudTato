@@ -174,7 +174,7 @@ public class C {
 if ($set -eq 'look') {
   Add-Type -AssemblyName System.Drawing
   function Snap($n) { $g0 = New-Object Drawing.Bitmap 1024, 768; $g = [Drawing.Graphics]::FromImage($g0); $g.CopyFromScreen(0, 0, 0, 0, $g0.Size); $ms = New-Object IO.MemoryStream; $enc = [Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object MimeType -eq 'image/jpeg'; $ep = New-Object Drawing.Imaging.EncoderParameters 1; $ep.Param[0] = New-Object Drawing.Imaging.EncoderParameter ([Drawing.Imaging.Encoder]::Quality), 55L; $g0.Save($ms, $enc, $ep); $t = [Convert]::ToBase64String($ms.ToArray()); for ($i = 0; $i -lt $t.Length; $i += 4000) { "IMG $n " + $t.Substring($i, [Math]::Min(4000, $t.Length - $i)) } }
-  Launch; Tone $true; $c = @(Api GET '/channels')[1]
+  Launch; Tone $true; $ch = Api GET '/channels'; $c = $ch[1]
   Tray; [void](Api PATCH "/channels/$($c.id)" @{ name = 'FROM TRAY' }); Start-Sleep 1
   [void][T]::ShowWindow($script:hwnd, 5); [void][T]::SetForegroundWindow($script:hwnd); Start-Sleep -Milliseconds 300; Snap 'tray1'; Start-Sleep 1; Snap 'tray2'
   [void][T]::ShowWindow($script:hwnd, 6); Start-Sleep 3; [void](Api PATCH "/channels/$($c.id)" @{ name = 'FROM MIN' }); Start-Sleep 1
