@@ -264,6 +264,12 @@ impl WindowsWindowInner {
         }
     }
 
+    pub(crate) fn wake_vsync(&self) {
+        if let Some(platform) = self.platform.upgrade() {
+            platform.wake_vsync();
+        }
+    }
+
     /// Whether the window is being presented: shown and not minimized. Windows
     /// has no notification for a window fully covered by other windows, so
     /// that case reports `Visible`.
@@ -1730,11 +1736,33 @@ fn set_non_rude_hwnd(hwnd: HWND, non_rude: bool) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowPresentability {
+    Presentable,
+    /// Shown and not minimized, but cloaked by DWM (e.g. another virtual desktop).
+    Cloaked,
+    /// Hidden (`!IsWindowVisible`) or minimized (`IsIconic`).
+    HiddenOrMinimized,
+}
+
+/// Classifies whether a window can reach the screen without polling DWM for hidden/minimized HWNDs.
+pub(crate) fn window_presentability(hwnd: HWND) -> WindowPresentability {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            WindowPresentability::HiddenOrMinimized
+        } else if is_cloaked(hwnd) {
+            WindowPresentability::Cloaked
+        } else {
+            WindowPresentability::Presentable
+        }
+    }
+}
+
 /// Whether the window's contents can reach the screen: it's shown, not
 /// minimized, and not cloaked by DWM, which hides windows on other virtual
 /// desktops without changing their visible state.
 pub(crate) fn is_window_presentable(hwnd: HWND) -> bool {
-    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && !is_cloaked(hwnd) }
+    window_presentability(hwnd) == WindowPresentability::Presentable
 }
 
 fn is_cloaked(hwnd: HWND) -> bool {

@@ -16,7 +16,8 @@ use axum::response::Response;
 use serde_json::{to_string, to_value};
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::api::dto::{WsCommand, WsEnvelope};
+use crate::api::dto::{serialize_meter_ws_frame, WsCommand, WsEnvelope};
+use crate::domain::models::MeterSnapshot;
 use crate::domain::MixerService;
 use crate::error::AudTatoError;
 
@@ -35,8 +36,7 @@ async fn handle_socket(mut socket: WebSocket, service: Arc<MixerService>) {
     if send_envelope(&mut socket, &WsEnvelope::state(&service.state_snapshot())).await {
         return;
     }
-    let initial_meter = meter_rx.borrow().clone();
-    if send_envelope(&mut socket, &WsEnvelope::meter(&initial_meter)).await {
+    if send_meter(&mut socket, &meter_rx).await {
         return;
     }
 
@@ -62,9 +62,7 @@ async fn handle_socket(mut socket: WebSocket, service: Arc<MixerService>) {
                         if send_envelope(&mut socket, &WsEnvelope::state(&service.state_snapshot())).await {
                             return;
                         }
-                        let fresh_meter = meter_rx.borrow().clone();
-                        let _ =
-                            send_envelope(&mut socket, &WsEnvelope::meter(&fresh_meter)).await;
+                        let _ = send_meter(&mut socket, &meter_rx).await;
                     }
                     Err(RecvError::Closed) => return,
                 }
@@ -73,13 +71,10 @@ async fn handle_socket(mut socket: WebSocket, service: Arc<MixerService>) {
                 if meter_changed.is_err() {
                     // Meter sender dropped: `changed()` would error forever,
                     // so end the socket after one final meter frame.
-                    let final_meter = meter_rx.borrow().clone();
-                    let _ =
-                        send_envelope(&mut socket, &WsEnvelope::meter(&final_meter)).await;
+                    let _ = send_meter(&mut socket, &meter_rx).await;
                     return;
                 }
-                let snapshot = meter_rx.borrow().clone();
-                if send_envelope(&mut socket, &WsEnvelope::meter(&snapshot)).await {
+                if send_meter(&mut socket, &meter_rx).await {
                     return;
                 }
             }
@@ -150,8 +145,21 @@ async fn handle_command(socket: &mut WebSocket, service: &Arc<MixerService>, tex
     }
 }
 
+/// Serializes and sends the current `MeterSnapshot` directly (no `serde_json::Value` DOM or clone).
+async fn send_meter(
+    socket: &mut WebSocket,
+    meter_rx: &tokio::sync::watch::Receiver<MeterSnapshot>,
+) -> bool {
+    let text = serialize_meter_ws_frame(&meter_rx.borrow());
+    send_raw_text(socket, text).await
+}
+
 /// Sends one envelope; returns `true` if the socket failed (caller returns).
 async fn send_envelope(socket: &mut WebSocket, envelope: &WsEnvelope) -> bool {
     let text = to_string(envelope).unwrap_or_else(|_| "{}".to_owned());
+    send_raw_text(socket, text).await
+}
+
+async fn send_raw_text(socket: &mut WebSocket, text: String) -> bool {
     socket.send(Message::Text(text.into())).await.is_err()
 }

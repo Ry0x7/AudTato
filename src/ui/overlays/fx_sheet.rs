@@ -32,7 +32,9 @@ use crate::ui::model::{
     ratio_to_range, VOICE_PRESETS,
 };
 use crate::ui::pages::effects::{
-    is_hardware_input_channel, render_input_mode_selector, spatial_preset_label,
+    apply_audio_enhancer_preset, audio_enhancer_preset_pill_active, is_hardware_input_channel,
+    render_input_mode_selector, spatial_preset_label, toggle_auto_gain_enabled,
+    toggle_sidechain_duck_enabled, toggle_voice_enhancer_enabled,
 };
 use crate::ui::state::{clamp_scroll_y, MixerView};
 
@@ -606,11 +608,7 @@ impl MixerView {
                                 .px(px(11.0))
                                 .text_size(px(TEXT_CAPTION))
                                 .on_click(cx.listener(move |v, _, _, cx| {
-                                    v.mutate_channel_dsp(
-                                        id,
-                                        |d| d.auto_gain.enabled = !d.auto_gain.enabled,
-                                        cx,
-                                    );
+                                    v.mutate_channel_dsp(id, toggle_auto_gain_enabled, cx);
                                 })),
                         )
                         .child(
@@ -619,11 +617,7 @@ impl MixerView {
                                 .px(px(11.0))
                                 .text_size(px(TEXT_CAPTION))
                                 .on_click(cx.listener(move |v, _, _, cx| {
-                                    v.mutate_channel_dsp(
-                                        id,
-                                        |d| d.voice_enhancer.enabled = !d.voice_enhancer.enabled,
-                                        cx,
-                                    );
+                                    v.mutate_channel_dsp(id, toggle_voice_enhancer_enabled, cx);
                                 })),
                         ),
                 )
@@ -632,8 +626,7 @@ impl MixerView {
             let duck_on = ch.dsp_chain.sidechain_duck.enabled;
             let mut ae_row = div().flex().flex_wrap().gap(px(6.0));
             for preset in AudioEnhancerPreset::ALL {
-                let active =
-                    ae.enabled && ae.preset == preset && preset != AudioEnhancerPreset::Off;
+                let active = audio_enhancer_preset_pill_active(&ae, preset);
                 ae_row = ae_row.child(
                     toggle_pill(
                         ElementId::Name(format!("fx-ae-{preset:?}").into()),
@@ -646,8 +639,27 @@ impl MixerView {
                     .px(px(10.0))
                     .text_size(px(TEXT_CAPTION))
                     .on_click(cx.listener(move |v, _, _, cx| {
-                        v.mutate_channel_dsp(id, |d| d.audio_enhancer = preset.to_config(), cx);
+                        v.mutate_channel_dsp(id, |d| apply_audio_enhancer_preset(d, preset), cx);
                     })),
+                );
+            }
+            if ae.enabled && ae.preset == AudioEnhancerPreset::Custom {
+                ae_row = ae_row.child(
+                    div()
+                        .flex_none()
+                        .h(px(26.0))
+                        .px(px(10.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(RADIUS_PILL))
+                        .bg(alpha(p.accent, 0.16))
+                        .border_1()
+                        .border_color(alpha(p.accent, 0.35))
+                        .text_size(px(TEXT_CAPTION))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.accent)
+                        .child("Custom"),
                 );
             }
             section_card(p)
@@ -669,11 +681,7 @@ impl MixerView {
                                 .px(px(10.0))
                                 .text_size(px(TEXT_CAPTION))
                                 .on_click(cx.listener(move |v, _, _, cx| {
-                                    v.mutate_channel_dsp(
-                                        id,
-                                        |d| d.sidechain_duck.enabled = !d.sidechain_duck.enabled,
-                                        cx,
-                                    );
+                                    v.mutate_channel_dsp(id, toggle_sidechain_duck_enabled, cx);
                                 })),
                         ),
                 )

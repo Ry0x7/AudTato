@@ -268,6 +268,10 @@ impl Vst2Plugin {
                 (*effect).process_replacing.is_some(),
             )
         };
+        if !can_replace || outs == 0 {
+            dispatch(effect, EFF_CLOSE, 0, 0, std::ptr::null_mut(), 0.0);
+            return Err(plugin_error(path, "no processReplacing / no audio outputs"));
+        }
         let mut name = get_string(effect, EFF_GET_EFFECT_NAME, 0);
         if name.is_empty() {
             name = Path::new(path)
@@ -286,9 +290,6 @@ impl Vst2Plugin {
             out_ptrs: Vec::new(),
             _lib: loaded.lib,
         };
-        if !can_replace || outs == 0 {
-            return Err(plugin_error(path, "no processReplacing / no audio outputs"));
-        }
         plugin.activate(sample_rate, max_block);
         Ok(plugin)
     }

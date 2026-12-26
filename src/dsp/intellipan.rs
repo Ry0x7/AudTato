@@ -2,7 +2,7 @@
 
 use crate::domain::models::IntellipanConfig;
 
-use super::biquad::{Biquad, BiquadCoefficients as Coeff};
+use super::biquad::{sanitize_sample, Biquad, BiquadCoefficients as Coeff};
 
 /// Max color shelf/presence gain at the pad edges.
 const COLOR_RANGE_DB: f32 = 6.0;
@@ -108,7 +108,7 @@ impl Intellipan {
             slot[0].set_coefficients(coeff);
             slot[1].set_coefficients(coeff);
         }
-        if was_color && !self.color_active {
+        if !self.enabled || (was_color && !self.color_active) {
             self.reset();
         }
 
@@ -144,9 +144,14 @@ impl Intellipan {
             (l, r)
         };
         if self.pan_active {
+            let l = sanitize_sample(l);
+            let r = sanitize_sample(r);
             let m = 0.5 * (l + r);
             let s = 0.5 * (l - r) * self.width;
-            ((m + s) * self.gain_l, (m - s) * self.gain_r)
+            (
+                sanitize_sample((m + s) * self.gain_l),
+                sanitize_sample((m - s) * self.gain_r),
+            )
         } else {
             (l, r)
         }

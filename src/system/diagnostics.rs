@@ -78,9 +78,10 @@ pub fn build_report(service: &MixerService) -> String {
     );
     let _ = writeln!(
         o,
-        "  anti-stutter: {}, exclusive: {}, discord safe: {}, voicemeeter mode: {}",
+        "  anti-stutter: {}, exclusive: {} (active: {}), discord safe: {}, voicemeeter mode: {}",
         state.engine.safe_buffer_mode,
         state.engine.exclusive_mode,
+        status.exclusive_active,
         state.master.discord_stream_safe,
         state.master.voicemeeter_mode
     );
@@ -332,5 +333,66 @@ mod tests {
         let hidden = hide_home(text, home);
         assert_eq!(hidden, r#"a <home>\x b <home>/y c "<home>\\z""#);
         assert_eq!(hide_home("keep / this", "/"), "keep / this");
+    }
+
+    #[test]
+    fn report_distinguishes_exclusive_active_when_discord_safe_forces_exclusive() {
+        use tokio::sync::watch;
+
+        use crate::domain::models::{AudioEngineConfig, AudioEngineStatus, MeterSnapshot};
+        use crate::domain::ports::AudioBackend;
+        use crate::error::Result;
+
+        struct ForcedExclusiveBackend(MockAudioBackend);
+
+        impl AudioBackend for ForcedExclusiveBackend {
+            fn backend_name(&self) -> &'static str {
+                self.0.backend_name()
+            }
+            fn list_devices(&self) -> Result<Vec<AudioDeviceInfo>> {
+                self.0.list_devices()
+            }
+            fn start(&self, config: &AudioEngineConfig, initial_state: &MixerState) -> Result<()> {
+                self.0.start(config, initial_state)
+            }
+            fn stop(&self) -> Result<()> {
+                self.0.stop()
+            }
+            fn reconfigure(&self, config: &AudioEngineConfig, state: &MixerState) -> Result<()> {
+                self.0.reconfigure(config, state)
+            }
+            fn apply_mixer_state(&self, state: &MixerState) -> Result<()> {
+                self.0.apply_mixer_state(state)
+            }
+            fn meter_snapshot(&self) -> MeterSnapshot {
+                self.0.meter_snapshot()
+            }
+            fn subscribe_meters(&self) -> watch::Receiver<MeterSnapshot> {
+                self.0.subscribe_meters()
+            }
+            fn status(&self) -> AudioEngineStatus {
+                let mut st = self.0.status();
+                st.exclusive_active = true;
+                st.output_format = "32-bit Float Exclusive".to_owned();
+                st
+            }
+        }
+
+        let mut state = MixerState::default_studio();
+        state.engine.exclusive_mode = false;
+        state.master.discord_stream_safe = true;
+        let service = MixerService::new(
+            state,
+            Arc::new(ForcedExclusiveBackend(MockAudioBackend::new())),
+            Arc::new(InMemoryProfileRepository::with_default_profiles()),
+        )
+        .unwrap();
+
+        let report = build_report(&service);
+        assert!(
+            report.contains("exclusive: false (active: true), discord safe: true"),
+            "expected exclusive active mismatch in report:\n{report}"
+        );
+        assert!(report.contains("32-bit Float Exclusive"));
     }
 }

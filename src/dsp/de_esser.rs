@@ -44,13 +44,27 @@ impl DeEsser {
     pub fn set_config(&mut self, config: &DeEsserConfig, sample_rate: u32) {
         let sr = sample_rate.max(1) as f32;
         self.enabled = config.enabled;
-        self.threshold_db = config.threshold_db;
-        self.threshold_linear = db_to_linear(config.threshold_db).max(1e-12);
+        self.threshold_db = if config.threshold_db.is_finite() {
+            config.threshold_db.clamp(-60.0, 0.0)
+        } else {
+            -24.0
+        };
+        self.threshold_linear = db_to_linear(self.threshold_db).max(1e-12);
         self.inv_threshold_linear = 1.0 / self.threshold_linear;
-        self.range_db = config.range_db.max(0.0);
+        self.range_db = if config.range_db.is_finite() {
+            config.range_db.clamp(0.0, 24.0)
+        } else {
+            6.0
+        };
         self.min_gain_linear = db_to_linear(-self.range_db);
-        let det = BiquadCoefficients::band_pass(config.freq_hz, 2.0, sr);
-        let lp = BiquadCoefficients::low_pass(config.freq_hz * 0.7, 0.707, sr);
+        let max_freq = (sr * 0.45).clamp(2_000.0, 16_000.0);
+        let freq_hz = if config.freq_hz.is_finite() {
+            config.freq_hz.clamp(2_000.0, max_freq)
+        } else {
+            6_500.0
+        };
+        let det = BiquadCoefficients::band_pass(freq_hz, 2.0, sr);
+        let lp = BiquadCoefficients::low_pass(freq_hz * 0.7, 0.707, sr);
         for b in &mut self.detector {
             b.set_coefficients(det);
         }
@@ -61,7 +75,7 @@ impl DeEsser {
         self.attack = (-1.0 / (0.001 * sr)).exp();
         self.release = (-1.0 / (0.060 * sr)).exp();
         if !self.enabled {
-            self.gain_linear = 1.0;
+            self.reset();
         }
     }
 
@@ -105,9 +119,9 @@ impl DeEsser {
 
         // 4:1 above threshold (slope 0.75), capped at `range_db`, with smooth gain transition.
         let g = if self.envelope > self.threshold_linear && self.range_db > 0.0 {
-            (self.envelope * self.inv_threshold_linear)
-                .powf(-0.75)
-                .max(self.min_gain_linear)
+            let ratio = self.envelope * self.inv_threshold_linear;
+            let s = ratio.sqrt();
+            (1.0 / (s * s.sqrt())).max(self.min_gain_linear)
         } else {
             1.0
         };

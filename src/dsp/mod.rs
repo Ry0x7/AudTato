@@ -22,7 +22,10 @@ pub mod voice_enhancer;
 pub use anti_feedback::AntiFeedbackProcessor;
 pub use audio_enhancer::AudioEnhancerProcessor;
 pub use auto_gain::AutoGainProcessor;
-pub use biquad::{sanitize_sample, Biquad, BiquadCoefficients};
+pub use biquad::{
+    fast_db_to_linear, fast_exp2, fast_linear_to_db, fast_log2, fast_soft_clip, fast_tanh,
+    sanitize_sample, Biquad, BiquadCoefficients,
+};
 pub use compressor::Compressor;
 pub use de_esser::DeEsser;
 pub use gate::NoiseGate;
@@ -39,6 +42,9 @@ use crate::domain::models::{
 };
 
 use biquad::BiquadCoefficients as Coeff;
+
+/// Digital dither floor (~ -120 dBFS) treated as silence for idle DSP tail settling.
+const SILENCE_DITHER_FLOOR: f32 = 1e-6;
 
 #[derive(Debug, Clone, Copy)]
 struct StereoBand {
@@ -87,7 +93,9 @@ pub fn evaluate_eq_response_db(eq: &EqConfig, sample_rate: u32, freq_hz: f32) ->
 #[derive(Debug, Clone)]
 pub struct ChannelDspProcessor {
     sample_rate: f32,
+    configured_sample_rate: u32,
     bypass: bool,
+    metering_enabled: bool,
     eq_enabled: bool,
     hpf_enabled: bool,
     hpf_left: Biquad,
@@ -130,7 +138,9 @@ impl ChannelDspProcessor {
         };
         let mut p = Self {
             sample_rate: sr as f32,
+            configured_sample_rate: 0,
             bypass: false,
+            metering_enabled: true,
             eq_enabled: false,
             hpf_enabled: false,
             hpf_left: Biquad::new(),
@@ -166,9 +176,15 @@ impl ChannelDspProcessor {
         self.sample_rate as u32
     }
 
+    /// Enables or disables post-chain peak/RMS metering. Disabling skips per-block RMS,
+    /// ballistics, and `log10` work when minimized/headless with no active meter subscribers.
+    pub fn set_metering_enabled(&mut self, enabled: bool) {
+        self.metering_enabled = enabled;
+    }
+
     /// Changes sample rate and recomputes all coefficients (control rate, no RT alloc).
     pub fn set_sample_rate(&mut self, sample_rate: u32) {
-        if sample_rate == 0 {
+        if sample_rate == 0 || sample_rate == self.sample_rate as u32 {
             return;
         }
         self.sample_rate = sample_rate as f32;
@@ -177,39 +193,83 @@ impl ChannelDspProcessor {
         self.update_config(&cfg);
     }
 
-    /// Recomputes stage coefficients from `config`, preserving biquad/envelope state.
+    /// Recomputes stage coefficients for changed sub-stages only, preserving biquad/envelope state.
     pub fn update_config(&mut self, config: &DspChainConfig) {
-        self.config = *config;
-        self.bypass = config.dsp_bypass;
+        let prev = self.config;
         let sr = self.sample_rate;
         let sr_u32 = sr as u32;
+        let sr_changed = sr_u32 != self.configured_sample_rate;
 
-        self.eq_enabled = config.eq.enabled;
-        self.hpf_enabled = config.eq.enabled && config.eq.high_pass.enabled;
-        let hpf = Coeff::high_pass(config.eq.high_pass.freq_hz, config.eq.high_pass.q, sr);
-        self.hpf_left.set_coefficients(hpf);
-        self.hpf_right.set_coefficients(hpf);
+        self.config = *config;
+        self.configured_sample_rate = sr_u32;
+        self.bypass = config.dsp_bypass;
 
-        for (slot, band_cfg) in self.bands.iter_mut().zip(config.eq.bands.iter()) {
-            let coeff = eq_band_coefficients(band_cfg, sr);
-            slot.left.set_coefficients(coeff);
-            slot.right.set_coefficients(coeff);
-            slot.enabled = config.eq.enabled && band_cfg.enabled;
+        if sr_changed || config.eq != prev.eq {
+            self.eq_enabled = config.eq.enabled;
+            self.hpf_enabled = config.eq.enabled && config.eq.high_pass.enabled;
+            if sr_changed || config.eq.high_pass != prev.eq.high_pass {
+                let hpf = Coeff::high_pass(config.eq.high_pass.freq_hz, config.eq.high_pass.q, sr);
+                self.hpf_left.set_coefficients(hpf);
+                self.hpf_right.set_coefficients(hpf);
+            }
+
+            for ((slot, band_cfg), prev_band) in self
+                .bands
+                .iter_mut()
+                .zip(config.eq.bands.iter())
+                .zip(prev.eq.bands.iter())
+            {
+                if sr_changed || band_cfg != prev_band {
+                    let coeff = eq_band_coefficients(band_cfg, sr);
+                    slot.left.set_coefficients(coeff);
+                    slot.right.set_coefficients(coeff);
+                }
+                let next_enabled = config.eq.enabled
+                    && band_cfg.enabled
+                    && (band_cfg.kind == EqBandKind::HighPass || band_cfg.gain_db.abs() >= 0.01);
+                if slot.enabled && !next_enabled {
+                    slot.left.reset();
+                    slot.right.reset();
+                }
+                slot.enabled = next_enabled;
+            }
         }
 
-        self.anti_feedback.set_config(&config.anti_feedback, sr_u32);
-        self.noise.set_sample_rate(sr_u32);
-        self.noise.set_config(&config.noise_suppression);
-        self.voice_enhancer
-            .set_config(&config.voice_enhancer, sr_u32);
-        self.de_esser.set_config(&config.de_esser, sr_u32);
-        self.gate.set_config(&config.noise_gate, sr_u32);
-        self.auto_gain.set_config(&config.auto_gain, sr_u32);
-        self.audio_enhancer
-            .set_config(&config.audio_enhancer, sr_u32);
-        self.compressor.set_config(&config.compressor, sr_u32);
-        self.spatial.set_config(&config.spatial, sr_u32);
-        self.limiter.set_config(&config.limiter, sr_u32);
+        if sr_changed || config.anti_feedback != prev.anti_feedback {
+            self.anti_feedback.set_config(&config.anti_feedback, sr_u32);
+        }
+        if sr_changed {
+            self.noise.set_sample_rate(sr_u32);
+        }
+        if sr_changed || config.noise_suppression != prev.noise_suppression {
+            self.noise.set_config(&config.noise_suppression);
+        }
+        if sr_changed || config.voice_enhancer != prev.voice_enhancer {
+            self.voice_enhancer
+                .set_config(&config.voice_enhancer, sr_u32);
+        }
+        if sr_changed || config.de_esser != prev.de_esser {
+            self.de_esser.set_config(&config.de_esser, sr_u32);
+        }
+        if sr_changed || config.noise_gate != prev.noise_gate {
+            self.gate.set_config(&config.noise_gate, sr_u32);
+        }
+        if sr_changed || config.auto_gain != prev.auto_gain {
+            self.auto_gain.set_config(&config.auto_gain, sr_u32);
+        }
+        if sr_changed || config.audio_enhancer != prev.audio_enhancer {
+            self.audio_enhancer
+                .set_config(&config.audio_enhancer, sr_u32);
+        }
+        if sr_changed || config.compressor != prev.compressor {
+            self.compressor.set_config(&config.compressor, sr_u32);
+        }
+        if sr_changed || config.spatial != prev.spatial {
+            self.spatial.set_config(&config.spatial, sr_u32);
+        }
+        if sr_changed || config.limiter != prev.limiter {
+            self.limiter.set_config(&config.limiter, sr_u32);
+        }
         if !self.limiter.is_enabled() {
             self.limiter_release_remaining = 0;
         }
@@ -303,11 +363,11 @@ impl ChannelDspProcessor {
         }
         if self.hpf_enabled
             || self.bands.iter().any(|b| b.enabled)
-            || self.voice_enhancer.is_enabled()
+            || self.voice_enhancer.is_active()
             || self.de_esser.is_enabled()
             || self.gate.is_enabled()
             || self.auto_gain.is_enabled()
-            || self.audio_enhancer.is_enabled()
+            || self.audio_enhancer.is_active()
             || self.compressor.is_enabled()
             || self.limiter.is_enabled()
         {
@@ -322,7 +382,7 @@ impl ChannelDspProcessor {
     /// True once active DSP tails, dynamics gain reduction, and meter ballistics have settled to silence.
     pub fn is_settled_silent(&self) -> bool {
         self.silent_tail_frames >= self.required_tail_frames()
-            && self.meter.is_settled_floor()
+            && (!self.metering_enabled || self.meter.is_settled_floor())
             && (self.bypass
                 || ((!self.compressor.is_enabled() || self.compressor.gain_reduction_db() > -0.05)
                     && (!self.de_esser.is_enabled() || self.de_esser.gain_reduction_db() > -0.05)
@@ -339,15 +399,17 @@ impl ChannelDspProcessor {
         }
         self.silent_tail_frames = self.silent_tail_frames.saturating_add(frames);
         self.limiter_release_remaining = 0;
-        self.meter.process_silence(frames);
-        self.meter.set_gate_open(false);
-        self.meter.set_gain_reduction_db(0.0);
-        self.last_reading = self.meter.reading();
-        self.last_reading.agc_gain_db = if self.bypass {
-            0.0
-        } else {
-            self.auto_gain.current_gain_db()
-        };
+        if self.metering_enabled {
+            self.meter.process_silence(frames);
+            self.meter.set_gate_open(false);
+            self.meter.set_gain_reduction_db(0.0);
+            self.last_reading = self.meter.reading();
+            self.last_reading.agc_gain_db = if self.bypass {
+                0.0
+            } else {
+                self.auto_gain.current_gain_db()
+            };
+        }
     }
 
     /// Advances a silent block of `frames` samples, draining active DSP tails if still ringing
@@ -373,6 +435,38 @@ impl ChannelDspProcessor {
         if rem > 0 {
             self.process_silence_settled(rem);
         }
+    }
+
+    /// Zero-allocation meter-only reset so stale peak/RMS/GR readings never linger when
+    /// active metering stops.
+    pub fn reset_meters(&mut self) {
+        self.meter.reset();
+        self.last_reading = MeterReading::default();
+    }
+
+    /// Zero-allocation state reset for all DSP stages and meters (preserves existing
+    /// RNNoise/spatial/anti-feedback buffers for safe real-time transitions).
+    pub fn clear_realtime(&mut self) {
+        self.hpf_left.reset();
+        self.hpf_right.reset();
+        for b in &mut self.bands {
+            b.left.reset();
+            b.right.reset();
+        }
+        self.anti_feedback.reset();
+        self.noise.clear_realtime();
+        self.voice_enhancer.reset();
+        self.de_esser.reset();
+        self.gate.reset();
+        self.auto_gain.reset();
+        self.audio_enhancer.reset();
+        self.compressor.reset();
+        self.spatial.reset();
+        self.limiter.reset();
+        self.meter.reset();
+        self.last_reading = MeterReading::default();
+        self.silent_tail_frames = self.required_tail_frames();
+        self.limiter_release_remaining = 0;
     }
 
     pub fn reset(&mut self) {
@@ -415,32 +509,59 @@ impl ChannelDspProcessor {
         if n == 0 {
             return;
         }
-        let input_silent = left[..n].iter().all(|&x| x == 0.0)
-            && right[..n].iter().all(|&x| x == 0.0)
+        let input_silent = left[..n].iter().all(|&x| x.abs() <= SILENCE_DITHER_FLOOR)
+            && right[..n].iter().all(|&x| x.abs() <= SILENCE_DITHER_FLOOR)
             && (!self.anti_feedback.is_active()
-                || speaker_ref.is_none_or(|r| r[..r.len().min(n)].iter().all(|&x| x == 0.0)));
+                || speaker_ref.is_none_or(|r| {
+                    r[..r.len().min(n)]
+                        .iter()
+                        .all(|&x| x.abs() <= SILENCE_DITHER_FLOOR)
+                }));
         if input_silent && self.is_settled_silent() {
+            if !self.bypass {
+                left[..n].fill(0.0);
+                right[..n].fill(0.0);
+            }
             self.process_silence_settled(n);
             return;
         }
         if self.bypass {
             if input_silent {
                 self.silent_tail_frames = self.silent_tail_frames.saturating_add(n);
-                self.meter.process_silence(n);
+                if self.metering_enabled {
+                    self.meter.process_silence(n);
+                }
             } else {
                 self.silent_tail_frames = 0;
-                self.meter.begin_block();
-                for i in 0..n {
-                    left[i] = sanitize_sample(left[i]);
-                    right[i] = sanitize_sample(right[i]);
-                    self.meter.process_sample(left[i], right[i]);
+                if self.metering_enabled {
+                    self.meter.begin_block();
+                    for i in 0..n {
+                        left[i] = sanitize_sample(left[i]);
+                        right[i] = sanitize_sample(right[i]);
+                        self.meter.process_sample(left[i], right[i]);
+                    }
+                    self.meter.finish_block();
+                } else {
+                    for i in 0..n {
+                        left[i] = sanitize_sample(left[i]);
+                        right[i] = sanitize_sample(right[i]);
+                    }
                 }
-                self.meter.finish_block();
             }
-            self.last_reading = self.meter.reading();
+            if self.metering_enabled {
+                self.meter.set_gate_open(false);
+                self.meter.set_gain_reduction_db(0.0);
+                self.last_reading = self.meter.reading();
+            }
+            self.last_reading.gate_open = false;
+            self.last_reading.comp_gain_reduction_db = 0.0;
+            self.last_reading.agc_gain_db = 0.0;
             return;
         }
-        self.meter.begin_block();
+        if input_silent {
+            left[..n].fill(0.0);
+            right[..n].fill(0.0);
+        }
         if self.anti_feedback.is_active() {
             self.anti_feedback
                 .process_block(&mut left[..n], &mut right[..n], speaker_ref);
@@ -458,7 +579,7 @@ impl ChannelDspProcessor {
             self.hpf_left.process_block(&mut left[..n]);
             self.hpf_right.process_block(&mut right[..n]);
         }
-        if self.voice_enhancer.is_enabled() {
+        if self.voice_enhancer.is_active() {
             self.voice_enhancer
                 .process_block(&mut left[..n], &mut right[..n]);
         }
@@ -473,7 +594,7 @@ impl ChannelDspProcessor {
                 band.process_block(&mut left[..n], &mut right[..n]);
             }
         }
-        if self.audio_enhancer.is_enabled() {
+        if self.audio_enhancer.is_active() {
             self.audio_enhancer
                 .process_block(&mut left[..n], &mut right[..n]);
         }
@@ -509,12 +630,14 @@ impl ChannelDspProcessor {
         } else {
             self.silent_tail_frames = 0;
         }
-        self.meter.process_block(&left[..n], &right[..n]);
-        self.meter.set_gate_open(self.gate.is_open());
-        self.meter
-            .set_gain_reduction_db(self.compressor.gain_reduction_db());
-        self.last_reading = self.meter.reading();
-        self.last_reading.agc_gain_db = self.auto_gain.current_gain_db();
+        if self.metering_enabled {
+            self.meter.process_block(&left[..n], &right[..n]);
+            self.meter.set_gate_open(self.gate.is_open());
+            self.meter
+                .set_gain_reduction_db(self.compressor.gain_reduction_db());
+            self.last_reading = self.meter.reading();
+            self.last_reading.agc_gain_db = self.auto_gain.current_gain_db();
+        }
     }
 }
 
@@ -682,5 +805,143 @@ mod tests {
         assert!(p.meter.is_settled_floor());
         p.process_silence(2048);
         assert!(p.is_settled_silent());
+    }
+
+    #[test]
+    fn metering_disabled_skips_meter_work_and_allows_settling() {
+        let mut p = ChannelDspProcessor::new(48_000);
+        let mut l = vec![0.5f32; 512];
+        let mut r = vec![0.5f32; 512];
+        p.process_block(&mut l, &mut r);
+        let active_reading = p.meter_reading();
+        assert!(active_reading.peak_left_db > -20.0);
+        assert!(!p.meter.is_settled_floor());
+
+        // Disabling metering allows settling without waiting for meter floor and skips meter updates.
+        p.set_metering_enabled(false);
+        assert!(p.is_settled_silent());
+
+        let mut quiet_l = vec![0.0f32; 512];
+        let mut quiet_r = vec![0.0f32; 512];
+        p.process_block(&mut quiet_l, &mut quiet_r);
+        assert_eq!(p.meter_reading(), active_reading);
+
+        let mut clip_l = vec![1.0f32; 512];
+        let mut clip_r = vec![1.0f32; 512];
+        p.process_block(&mut clip_l, &mut clip_r);
+        assert_eq!(p.meter_reading(), active_reading);
+        assert!(!p.meter_reading().clipping);
+
+        // Re-enabling metering resumes normal tracking.
+        p.set_metering_enabled(true);
+        p.process_block(&mut clip_l, &mut clip_r);
+        assert!(p.meter_reading().clipping);
+    }
+
+    #[test]
+    fn bypass_clears_stale_gate_comp_and_agc_telemetry() {
+        let mut cfg = DspChainConfig::default();
+        cfg.noise_gate.enabled = true;
+        cfg.noise_gate.threshold_db = -40.0;
+        cfg.noise_gate.attack_ms = 1.0;
+        cfg.compressor.enabled = true;
+        cfg.compressor.threshold_db = -24.0;
+        cfg.compressor.ratio = 4.0;
+        cfg.compressor.attack_ms = 1.0;
+        cfg.auto_gain.enabled = true;
+        cfg.auto_gain.target_lufs = -18.0;
+        cfg.auto_gain.speed = 0.8;
+
+        let mut p = ChannelDspProcessor::with_config(48_000, &cfg);
+        let mut l: Vec<f32> = (0..24_000)
+            .map(|i| 0.7 * (std::f32::consts::TAU * 400.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let mut r = l.clone();
+        p.process_block(&mut l, &mut r);
+        let active = p.meter_reading();
+        assert!(active.gate_open);
+        assert!(active.comp_gain_reduction_db < -1.0);
+        assert!(active.agc_gain_db.abs() > 0.1);
+
+        cfg.dsp_bypass = true;
+        p.update_config(&cfg);
+        let mut bl = vec![0.25f32; 256];
+        let mut br = vec![0.25f32; 256];
+        p.process_block(&mut bl, &mut br);
+        let bypassed = p.meter_reading();
+        assert!(!bypassed.gate_open);
+        assert_eq!(bypassed.comp_gain_reduction_db, 0.0);
+        assert_eq!(bypassed.agc_gain_db, 0.0);
+    }
+
+    #[test]
+    fn dither_below_minus_120_dbfs_settles_silent() {
+        let mut cfg = DspChainConfig::default();
+        cfg.eq.enabled = true;
+        cfg.eq.bands[3].enabled = true;
+        cfg.eq.bands[3].gain_db = 12.0;
+        let mut p = ChannelDspProcessor::with_config(48_000, &cfg);
+
+        let mut loud_l = vec![0.5f32; 256];
+        let mut loud_r = vec![0.5f32; 256];
+        p.process_block(&mut loud_l, &mut loud_r);
+        assert!(!p.is_settled_silent());
+
+        // Feed -126 dBFS alternating dither until EQ tail + meter settle cleanly.
+        let mut dl = vec![0.0f32; 256];
+        let mut dr = vec![0.0f32; 256];
+        for _ in 0..1_300 {
+            for (i, (sl, sr)) in dl.iter_mut().zip(&mut dr).enumerate() {
+                let d = if i % 2 == 0 { 5e-7 } else { -5e-7 };
+                *sl = d;
+                *sr = -d;
+            }
+            p.process_block(&mut dl, &mut dr);
+        }
+        assert!(p.is_settled_silent());
+        assert!(dl.iter().chain(&dr).all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn flat_zero_db_eq_bands_are_skipped_while_high_pass_and_nonzero_run() {
+        let mut cfg = DspChainConfig::default();
+        cfg.eq.enabled = true;
+        cfg.eq.bands[0] = band(Kind::LowShelf, 100.0, 0.0);
+        cfg.eq.bands[1] = band(Kind::Peak, 500.0, 0.005);
+        cfg.eq.bands[2] = band(Kind::HighShelf, 8_000.0, -0.005);
+        cfg.eq.bands[3] = band(Kind::HighPass, 80.0, 0.0);
+        cfg.eq.bands[4] = band(Kind::Peak, 1_000.0, 6.0);
+
+        let mut p = ChannelDspProcessor::with_config(48_000, &cfg);
+        assert!(!p.bands[0].enabled);
+        assert!(!p.bands[1].enabled);
+        assert!(!p.bands[2].enabled);
+        assert!(p.bands[3].enabled, "HighPass at 0 dB must stay enabled");
+        assert!(p.bands[4].enabled, "non-zero Peak band must stay enabled");
+
+        // Active 1 kHz +6 dB boost increases level while 20 Hz is attenuated by HighPass.
+        let sr = 48_000.0f32;
+        let mut hi_l: Vec<f32> = (0..4_800)
+            .map(|i| (std::f32::consts::TAU * 1_000.0 * i as f32 / sr).sin() * 0.2)
+            .collect();
+        let mut hi_r = hi_l.clone();
+        p.process_block(&mut hi_l, &mut hi_r);
+        let hi_tail = hi_l[4_000..].iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+        assert!(hi_tail > 0.35, "expected +6 dB at 1 kHz, got {hi_tail}");
+
+        let mut lo_l: Vec<f32> = (0..4_800)
+            .map(|i| (std::f32::consts::TAU * 20.0 * i as f32 / sr).sin() * 0.2)
+            .collect();
+        let mut lo_r = lo_l.clone();
+        p.process_block(&mut lo_l, &mut lo_r);
+        let lo_tail = lo_l[4_000..].iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+        assert!(lo_tail < 0.05, "expected HPF cut at 20 Hz, got {lo_tail}");
+
+        // Returning band[4] to 0.0 dB disables it and resets its biquad filter state.
+        cfg.eq.bands[4].gain_db = 0.0;
+        p.update_config(&cfg);
+        assert!(!p.bands[4].enabled);
+        assert_eq!(p.bands[4].left.process(0.0), 0.0);
+        assert_eq!(p.bands[4].right.process(0.0), 0.0);
     }
 }

@@ -142,10 +142,16 @@ impl CaptureStream {
         out_l: &mut VecDeque<f32>,
         out_r: &mut VecDeque<f32>,
     ) -> Result<usize, WasapiError> {
+        let Some(mut next) = self.capture.get_next_packet_size()?.filter(|&n| n > 0) else {
+            return Ok(0);
+        };
         let stride = self.channels * 4;
+        let hint = (next as usize).max(480);
+        out_l.reserve(hint);
+        out_r.reserve(hint);
         let mut total = 0;
-        while let Some(n) = self.capture.get_next_packet_size()?.filter(|&n| n > 0) {
-            let need = (n as usize).saturating_mul(stride);
+        loop {
+            let need = (next as usize).saturating_mul(stride);
             if self.bytes.len() < need {
                 self.bytes.resize(need, 0);
             }
@@ -153,26 +159,31 @@ impl CaptureStream {
             let got = got as usize;
             if info.flags.silent {
                 // WASAPI specifies buffer contents are undefined when SILENT is set.
-                for _ in 0..got {
-                    out_l.push_back(0.0);
-                    out_r.push_back(0.0);
-                }
+                out_l.resize(out_l.len().saturating_add(got), 0.0);
+                out_r.resize(out_r.len().saturating_add(got), 0.0);
                 total += got;
             } else {
                 let sample = |f: &[u8], at: usize| {
                     f32::from_le_bytes([f[at], f[at + 1], f[at + 2], f[at + 3]])
                 };
                 let safe_bytes = got.saturating_mul(stride).min(self.bytes.len());
-                for frame in self.bytes[..safe_bytes].chunks_exact(stride) {
-                    let l = sample(frame, 0);
-                    out_l.push_back(l);
-                    out_r.push_back(if self.channels > 1 {
-                        sample(frame, 4)
-                    } else {
-                        l
-                    });
+                if self.channels > 1 {
+                    for frame in self.bytes[..safe_bytes].chunks_exact(stride) {
+                        out_l.push_back(sample(frame, 0));
+                        out_r.push_back(sample(frame, 4));
+                    }
+                } else {
+                    for frame in self.bytes[..safe_bytes].chunks_exact(stride) {
+                        let l = sample(frame, 0);
+                        out_l.push_back(l);
+                        out_r.push_back(l);
+                    }
                 }
                 total += safe_bytes / stride;
+            }
+            match self.capture.get_next_packet_size()?.filter(|&n| n > 0) {
+                Some(n) => next = n,
+                None => break,
             }
         }
         if out_l.len() > self.max_queued_frames {

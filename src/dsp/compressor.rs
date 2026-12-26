@@ -2,7 +2,7 @@
 
 use crate::domain::models::{db_to_linear, CompressorConfig};
 
-use super::biquad::sanitize_sample;
+use super::biquad::{fast_db_to_linear, fast_exp2, fast_linear_to_db, fast_log2, sanitize_sample};
 
 fn time_coeff(ms: f32, sample_rate: f32) -> f32 {
     let ms = if ms.is_finite() { ms.max(0.1) } else { 0.1 };
@@ -63,6 +63,7 @@ impl Compressor {
         } else {
             sample_rate
         } as f32;
+        let was_enabled = self.enabled;
         self.enabled = cfg.enabled;
         self.threshold_db = if cfg.threshold_db.is_finite() {
             cfg.threshold_db
@@ -83,16 +84,23 @@ impl Compressor {
             6.0
         };
         self.knee_start_linear = db_to_linear(self.threshold_db - self.knee_db * 0.5).max(1e-12);
-        self.makeup_linear = db_to_linear(cfg.makeup_gain_db.max(0.0));
+        let makeup_db = if cfg.makeup_gain_db.is_finite() {
+            cfg.makeup_gain_db.clamp(0.0, 48.0)
+        } else {
+            0.0
+        };
+        self.makeup_linear = db_to_linear(makeup_db);
         if self.makeup_linear == 0.0 {
             self.makeup_linear = 1.0;
         }
-        self.makeup_db = 20.0 * self.makeup_linear.log10();
+        self.makeup_db = makeup_db;
         self.min_gr_linear = db_to_linear(-96.0);
         self.attack_coeff = time_coeff(cfg.attack_ms, sr);
         self.release_coeff = time_coeff(cfg.release_ms, sr);
         if !self.enabled {
             self.gain = 1.0;
+        } else if !was_enabled {
+            self.gain = self.makeup_linear;
         }
     }
 
@@ -130,15 +138,14 @@ impl Compressor {
             self.makeup_linear
         } else if self.knee_db <= 0.1 {
             if peak > self.threshold_linear {
-                let gr_lin = (peak * self.inv_threshold_linear)
-                    .powf(-self.slope)
+                let gr_lin = fast_exp2(-self.slope * fast_log2(peak * self.inv_threshold_linear))
                     .max(self.min_gr_linear);
                 gr_lin * self.makeup_linear
             } else {
                 self.makeup_linear
             }
         } else if peak > self.knee_start_linear {
-            let peak_db = 20.0 * peak.log10();
+            let peak_db = fast_linear_to_db(peak);
             let half_knee = 0.5 * self.knee_db;
             let over = peak_db - self.threshold_db;
             let gr_db = if over > half_knee {
@@ -147,7 +154,7 @@ impl Compressor {
                 let x = over + half_knee;
                 -self.slope * (x * x) / (2.0 * self.knee_db)
             };
-            db_to_linear(gr_db.max(-96.0)).max(self.min_gr_linear) * self.makeup_linear
+            fast_db_to_linear(gr_db.max(-96.0)).max(self.min_gr_linear) * self.makeup_linear
         } else {
             self.makeup_linear
         };
@@ -262,5 +269,26 @@ mod tests {
             "soft knee should compress smoothly inside knee region, got {} dB",
             soft.gain_reduction_db()
         );
+    }
+
+    #[test]
+    fn enabling_with_makeup_starts_at_makeup_gain_without_bogus_gr() {
+        let mut comp = Compressor::new(48_000);
+        let mut c = cfg(4.0);
+        c.makeup_gain_db = 6.0;
+        comp.set_config(&c, 48_000);
+        assert!(
+            comp.gain_reduction_db().abs() < 1e-4,
+            "newly enabled compressor must not report bogus GR, got {}",
+            comp.gain_reduction_db()
+        );
+        let mut sil_l = vec![0.0f32; 256];
+        let mut sil_r = vec![0.0f32; 256];
+        comp.process_block(&mut sil_l, &mut sil_r);
+        assert!(comp.gain_reduction_db().abs() < 1e-4);
+
+        let (out_l, _) = comp.process_sample(0.01, 0.01);
+        let expected = 0.01 * db_to_linear(6.0);
+        assert!((out_l - expected).abs() < 1e-4, "out={out_l} vs {expected}");
     }
 }

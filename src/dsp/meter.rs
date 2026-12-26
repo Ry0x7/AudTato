@@ -148,8 +148,10 @@ impl StereoMeter {
         let r = sanitize_sample(r);
         self.block_peak_l = self.block_peak_l.max(l.abs());
         self.block_peak_r = self.block_peak_r.max(r.abs());
-        self.square_sum_l += f64::from(l * l);
-        self.square_sum_r += f64::from(r * r);
+        let ld = f64::from(l);
+        let rd = f64::from(r);
+        self.square_sum_l += ld * ld;
+        self.square_sum_r += rd * rd;
         self.count += 1;
         self.committed = false;
     }

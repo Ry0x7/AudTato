@@ -92,10 +92,14 @@ impl NoiseGate {
         }
         self.attack_coeff = time_coeff(cfg.attack_ms, sr);
         self.release_coeff = time_coeff(cfg.release_ms, sr);
-        self.hold_samples = ((cfg.hold_ms.max(0.0) / 1000.0 * sr).round()) as usize;
+        let hold_ms = if cfg.hold_ms.is_finite() {
+            cfg.hold_ms.clamp(0.0, 2_000.0)
+        } else {
+            0.0
+        };
+        self.hold_samples = ((hold_ms / 1000.0 * sr).round()) as usize;
         if !self.enabled {
-            self.gain = 1.0;
-            self.gate_triggered = false;
+            self.reset();
         } else if newly_enabled {
             // Newly enabled gate starts at floor so quiet room noise does not leak through.
             self.gain = self.floor_gain;
@@ -187,6 +191,10 @@ impl NoiseGate {
     }
 
     pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+        if !self.enabled {
+            self.gain = 1.0;
+            return;
+        }
         for i in 0..left.len().min(right.len()) {
             let (l, r) = self.process_sample(left[i], right[i]);
             left[i] = l;

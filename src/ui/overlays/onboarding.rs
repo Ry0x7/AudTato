@@ -445,9 +445,13 @@ impl MixerView {
         if let Some(id) = mic_id {
             self.set_channel_input(id, wiz.mic_device_id, cx);
             self.set_channel_input_mode(id, wiz.mic_input_mode, cx);
-            if self
-                .channel(id)
-                .is_some_and(|c| c.simple_fx.preset != wiz.voice_preset)
+            if wiz.voice_preset != VoicePreset::Custom
+                && self.channel(id).is_some_and(|c| {
+                    c.simple_fx.preset != wiz.voice_preset
+                        || (!c.dsp_chain.eq.enabled
+                            && !c.dsp_chain.compressor.enabled
+                            && !c.dsp_chain.limiter.enabled)
+                })
             {
                 self.apply_voice_preset(id, wiz.voice_preset, cx);
             }

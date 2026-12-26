@@ -394,6 +394,7 @@ pub struct ClapPlugin {
     max_block: usize,
     main_in: usize,
     main_out: usize,
+    uses_silence_in: bool,
     audio: Vec<Vec<f32>>,
     in_ptrs: Vec<Vec<*mut f32>>,
     out_ptrs: Vec<Vec<*mut f32>>,
@@ -488,6 +489,7 @@ impl ClapPlugin {
             max_block: 0,
             main_in: 0,
             main_out: 0,
+            uses_silence_in: false,
             audio: Vec::new(),
             in_ptrs: Vec::new(),
             out_ptrs: Vec::new(),
@@ -561,6 +563,10 @@ impl ClapPlugin {
         self.outputs = self.out_ptrs.iter_mut().map(buffer).collect();
         self.main_in = in_ch.first().copied().unwrap_or(0);
         self.main_out = out_ch[0];
+        self.uses_silence_in = in_ch
+            .iter()
+            .enumerate()
+            .any(|(port, &n)| (port == 0 && n > 2) || (port > 0 && n > 0));
         // SAFETY: live plugin, main-thread call.
         self.active = unsafe {
             ((*self.plugin).activate)(self.plugin, f64::from(sample_rate), 1, block as u32)
@@ -627,7 +633,9 @@ impl PluginInstance for ClapPlugin {
             self.audio[IN_L][..n].copy_from_slice(&left[..n]);
             self.audio[IN_R][..n].copy_from_slice(&right[..n]);
         }
-        self.audio[SILENCE][..n].fill(0.0);
+        if self.uses_silence_in {
+            self.audio[SILENCE][..n].fill(0.0);
+        }
         let process = ClapProcess {
             steady_time: -1,
             frames_count: n as u32,
