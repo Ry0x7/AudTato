@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `0.2.x` | Yes |
-| `0.1.x` | No (upgrade to `0.2.x`) |
+| `0.3.x` | Yes |
+| `0.2.x` and older | No (upgrade to `0.3.x`) |
 
 ## Reporting a Vulnerability
 
@@ -28,4 +28,4 @@ AudTato is a native desktop audio application with a small, explicit local attac
 - **Local-Only Control API**: By default, the embedded Axum HTTP/WebSocket API binds strictly to loopback (`127.0.0.1:1824`, configurable via `AUDTATO_BIND_ADDR`). Do not bind to `0.0.0.0` on untrusted networks, as the local control API is designed for local hotkeys/Stream Deck automation without network authentication.
 - **Native VST3 / VST2 / CLAP Plugin Loading**: Audio plugins are native Windows DLLs loaded in-process (`libloading`) with native Win32 `HWND` editor windows. Only scan and load plugins from trusted vendors; AudTato sanitizes plugin audio outputs (`NaN`/`Inf`/subnormal clamping to `±4.0`), but a malicious native plugin executes with the current user's privileges.
 - **No Elevation Required for the App**: `audtato.exe` and `installer/install-audtato.ps1` run strictly under the current user account (`%LOCALAPPDATA%\Programs\AudTato`, `%LOCALAPPDATA%\AudTato\settings.json`, `HKCU\...\Run`). Only the optional kernel virtual audio driver in `drivers/audtato-vad/` requires Administrator privileges and proper driver signing.
-- **No Telemetry & Opt-In Updates**: AudTato collects zero telemetry and makes zero background network requests by default. Only when you explicitly opt into **Settings → App Updates** (off by default) does AudTato perform a single WinHTTP GitHub Releases check at launch or on demand, enforcing a strict GitHub URL allowlist and SHA-256 verification against `SHA256SUMS.txt` before applying any update.
+- **No Telemetry & Opt-In Updates**: AudTato collects zero telemetry and makes zero background network requests by default. Only when you explicitly opt into **Settings → Updates** (off by default) does AudTato perform a single WinHTTP GitHub Releases check at launch or on demand, enforcing a strict GitHub URL allowlist and SHA-256 verification against `SHA256SUMS.txt` before applying any update.

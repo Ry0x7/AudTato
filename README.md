@@ -4,7 +4,7 @@
   <p><strong>A small audio mixer and per-app router for Windows, written in Rust.</strong></p>
 
   <p>
-    <a href="https://github.com/Ry0x7/AudTato/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.9-0A84FF?style=flat-square" alt="Release v0.2.9" /></a>
+    <a href="https://github.com/Ry0x7/AudTato/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.0-0A84FF?style=flat-square" alt="Release v0.3.0" /></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-1E2430?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/stack-Rust%20%2B%20GPUI%200.3-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Rust + GPUI 0.3" />
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-30D158?style=flat-square" alt="MIT License" /></a>
@@ -14,13 +14,13 @@
   </p>
 </div>
 
-AudTato gives each app, mic and device its own fader, sends one mix to your headphones and another to your stream, and adds effects to any channel. It's a single native exe with no account and no required hardware. Think Elgato Wave Link or Voicemeeter, only lighter.
+AudTato gives each app, mic and device its own fader, sends one mix to your headphones and another to your stream, and adds effects to any channel. It's a single native exe with no account and no required hardware. Think Elgato Wave Link or Voicemeeter, only lighter. [Try it in your browser](https://audtato.ry0x7.dev/demo/).
 
 ## Install
 
-[**Download the v0.2.9 installer**](https://github.com/Ry0x7/AudTato/releases/download/v0.2.9/AudTato-Setup-0.2.9-x64.exe). It installs for your user only, with no admin prompt.
+[**Download the v0.3.0 installer**](https://github.com/Ry0x7/AudTato/releases/download/v0.3.0/AudTato-Setup-0.3.0-x64.exe). It installs for your user only, with no admin prompt.
 
-Want portable? Get the [zip](https://github.com/Ry0x7/AudTato/releases/download/v0.2.9/AudTato-0.2.9-win64-portable.zip) or just [`audtato.exe`](https://github.com/Ry0x7/AudTato/releases/download/v0.2.9/audtato.exe). The [installer guide](./installer/README.md) covers the scripts.
+Want portable? Get the [zip](https://github.com/Ry0x7/AudTato/releases/download/v0.3.0/AudTato-0.3.0-win64-portable.zip) or just [`audtato.exe`](https://github.com/Ry0x7/AudTato/releases/download/v0.3.0/audtato.exe). The [installer guide](./installer/README.md) covers the scripts.
 
 ## What you get
 
@@ -28,6 +28,7 @@ Want portable? Get the [zip](https://github.com/Ry0x7/AudTato/releases/download/
 - A Wave Link style matrix or a Voicemeeter Potato style console, plus up to 8 custom mixes.
 - Noise removal, EQ, gate, compressor, limiter, auto-gain, ducking, spatial audio, and VST3, VST2 and CLAP plugins.
 - Soundboard, WAV recorder, global hotkeys, mini mode and themes.
+- Brings your Voicemeeter or Wave Link 3 setup over: names, volumes, routes, devices and apps, with a review first and an undo.
 - Portable backup export/import and automatic migration from AudLink.
 - A local [control API](./docs/ARCHITECTURE.md#control-api) for Stream Deck and scripts.
 
@@ -43,7 +44,7 @@ Do not uninstall Wave Link, Voicemeeter, or Sonar. Just close them and turn off 
 | Per-app capture | Built into Windows | Kernel driver | Kernel driver |
 | Plugins | VST3, VST2, CLAP | VST3 / AU | External host |
 | Spatial audio and spectrum | Yes | No | No |
-| Size | 18 MB exe, ~65 MB RAM | ~250+ MB RAM | Legacy UI |
+| Size | 20 MB exe, ~65 MB RAM | ~250+ MB RAM | Legacy UI |
 | License | MIT | Proprietary | Donationware |
 
 ## Shortcuts

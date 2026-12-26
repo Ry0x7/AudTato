@@ -14,6 +14,8 @@ src/
 ├── storage/  in-memory and JSON file profiles
 ├── api/      Axum REST and WebSocket server
 └── ui/       design system, components, layout, pages, overlays
+web/          the website's demo: this app compiled for browsers, with the mock backend
+vendor/       GPUI's Windows part with one change (see its README)
 tests/        API, invariant and live audio tests
 installer/    install scripts, portable zip, Inno Setup
 drivers/      optional virtual audio driver
