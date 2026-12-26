@@ -1096,18 +1096,6 @@ impl MixerView {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(p.text_primary)
                                         .child(theme.display_name()),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(6.0))
-                                        .rounded(px(RADIUS_PILL))
-                                        .bg(preview.bg_canvas)
-                                        .border_1()
-                                        .border_color(preview.border_subtle)
-                                        .text_size(px(9.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(preview.text_secondary)
-                                        .child(if theme.is_dark() { "Dark" } else { "Light" }),
                                 ),
                         )
                         .when(selected, |d| {
@@ -1142,7 +1130,7 @@ impl MixerView {
                         .text_size(px(10.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_muted)
-                        .child(group.to_uppercase()),
+                        .child(group),
                 )
                 .child(
                     themes
