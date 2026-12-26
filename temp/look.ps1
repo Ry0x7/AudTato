@@ -56,9 +56,10 @@ Click 27 322; Start-Sleep 1; Shot 'settings-1'
 foreach ($n in 2..7) { Scroll 7; Shot "settings-$n" }
 Click 27 227; Shot 'effects-1'; foreach ($n in 2..5) { Scroll 6; Shot "effects-$n" }
 Key '{F1}'; Shot 'help-1'
-foreach ($x in 500, 595, 690, 785, 880) { Click $x 225; Shot "help-x$x" }
+foreach ($x in 544, 650, 750, 842) { Click $x 294; Shot "help-x$x" }
 Key '{ESC}'
-Click 27 83; Click 1215 83 3000; Shot 'mixer-potato-try'
+Click 27 83; Click 1090 91 4000; Shot 'mixer-potato'; Click 700 4
+Click 27 275; Shot 'routing-potato'; Click 27 83
 # what Windows itself shows
 Start-Process taskmgr; Start-Sleep 8
 $t = Get-Process taskmgr | Select-Object -First 1; "TASKMGR $($t.MainWindowTitle)"
