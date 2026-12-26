@@ -117,6 +117,19 @@ if ($set -eq 'engine') {
   [void](Api PUT '/engine/config' @{ sample_rate = 48000; buffer_frames = 256; exclusive_mode = $false; safe_buffer_mode = $false })
   [void](Api POST '/presets/voicemeeter-potato' @{}); Start-Sleep 5; Both 'Voicemeeter layout'
 }
+if ($set -eq 'odd') {
+  Add-Type 'using System; using System.Runtime.InteropServices; public class M { [DllImport("user32")] public static extern IntPtr SendMessageTimeoutW(IntPtr h, uint m, IntPtr w, IntPtr l, uint f, uint t, out IntPtr r); }'
+  function MonitorPower($n) { $r = [IntPtr]::Zero; [void][M]::SendMessageTimeoutW([IntPtr]0xffff, 0x112, [IntPtr]0xF170, [IntPtr]$n, 2, 2000, [ref]$r); Start-Sleep 4 }
+  Launch; Tone $true; Tray; Gauge 'tray'
+  MonitorPower 2; Gauge 'tray, monitor asleep'; MonitorPower -1; Gauge 'tray, monitor awake again'
+  try { Set-DisplayResolution -Width 1920 -Height 1080 -Force; Start-Sleep 3 } catch { "resolution: $_" }; Gauge 'tray, screen size changed'
+  Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue; Start-Sleep 5; Gauge 'tray, taskbar restarted'
+  $ep = Get-PnpDevice -Class AudioEndpoint -Status OK | Where-Object FriendlyName -like 'Speakers*' | Select-Object -First 1
+  foreach ($e in (Get-PnpDevice -Class AudioEndpoint -Status OK | Where-Object FriendlyName -like 'Speakers*')) { Disable-PnpDevice $e.InstanceId -Confirm:$false -ErrorAction SilentlyContinue }; Start-Sleep 4; Gauge 'tray, every speaker unplugged'
+  foreach ($e in (Get-PnpDevice -Class AudioEndpoint | Where-Object FriendlyName -like 'Speakers*')) { Enable-PnpDevice $e.InstanceId -Confirm:$false -ErrorAction SilentlyContinue }; Start-Sleep 6; Gauge 'tray, speakers back'
+  Restart-Service audiosrv -Force; Start-Sleep 8; Gauge 'tray, Windows audio restarted'
+  $ws = New-Object Net.WebSockets.ClientWebSocket; $ws.ConnectAsync([uri]'ws://127.0.0.1:1824/api/v1/ws', [Threading.CancellationToken]::None).Wait(); Start-Sleep 1; Gauge 'tray, a remote control connected'
+}
 try { Api GET '/diagnostics/routing' | ConvertTo-Json -Depth 6 -Compress } catch {}
 Get-Content "$data\*.log" -Tail 25 -ErrorAction SilentlyContinue
 Stop-Process $script:proc -Force
