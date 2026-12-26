@@ -117,6 +117,7 @@ if ($set -eq 'engine') {
   [void](Api PUT '/engine/config' @{ sample_rate = 48000; buffer_frames = 256; exclusive_mode = $false; safe_buffer_mode = $false })
   [void](Api POST '/presets/voicemeeter-potato' @{}); Start-Sleep 5; Both 'Voicemeeter layout'
 }
+if ($set -eq 'check') { Launch; Tone $true; Tray; Start-Sleep 3; powershell -NoProfile -ExecutionPolicy Bypass -File temp/check.ps1; Show; powershell -NoProfile -ExecutionPolicy Bypass -File temp/check.ps1 }
 if ($set -eq 'odd') {
   Add-Type 'using System; using System.Runtime.InteropServices; public class M { [DllImport("user32")] public static extern IntPtr SendMessageTimeoutW(IntPtr h, uint m, IntPtr w, IntPtr l, uint f, uint t, out IntPtr r); }'
   function MonitorPower($n) { $r = [IntPtr]::Zero; [void][M]::SendMessageTimeoutW([IntPtr]0xffff, 0x112, [IntPtr]0xF170, [IntPtr]$n, 2, 2000, [ref]$r); Start-Sleep 4 }
