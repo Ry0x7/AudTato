@@ -68,6 +68,11 @@ windows = { version = "0.62", features = [
     "Win32_Networking_WinHttp",
 ] }
 
+# Same version as crates.io plus one change: no work per screen refresh while the window is
+# minimized or in the tray. See vendor/gpui-pre-windows/README.md.
+[patch.crates-io]
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+
 [dev-dependencies]
 http-body-util = "0.1"
 tempfile = "3"
