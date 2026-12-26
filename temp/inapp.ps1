@@ -70,7 +70,7 @@ Check '0.2.9 installed' ((Get-Item $app).VersionInfo.FileVersion -like '0.2.9*')
 $s = Settings; $s.onboarding_completed = $true; $s.auto_update = $true; $s | ConvertTo-Json -Depth 20 | Set-Content "$data\settings.json" -Encoding utf8NoBOM
 Start-Process $app; $null = Win; Start-Sleep 6
 $null = Invoke-RestMethod "$api/channels" -Method Post -ContentType application/json -Body '{"name":"Kept channel","kind":"custom"}'; Start-Sleep 5
-Click 35 322; Click 606 143; Wheel 40; Shot 'u1-found'
+Click 35 322; Click 601 165; Wheel 40; Shot 'u1-found'
 $y = Blue 1120; Click 1120 $y; Start-Sleep 2; Shot 'u2-pressed'
 for ($i = 0; $i -lt 60; $i++) { Start-Sleep 1; if ((Get-Item $app -ErrorAction SilentlyContinue).VersionInfo.FileVersion -like '0.3.0*') { break } }
 Start-Sleep 8; $null = Win
