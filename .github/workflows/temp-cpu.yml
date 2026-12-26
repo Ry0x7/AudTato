@@ -2,31 +2,14 @@ name: Temp CPU check
 on:
   push:
     branches: [temp/cpu-check]
-permissions:
-  contents: read
+permissions: { contents: read, actions: read }
 jobs:
-  build:
-    strategy: { matrix: { include: [{ name: before, ref: main }, { name: after, ref: lower-tray-cpu }] } }
+  look:
     runs-on: windows-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-        with: { ref: '${{ matrix.ref }}' }
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with: { key: '${{ matrix.name }}' }
-      - run: cargo build --release --locked
-      - uses: actions/upload-artifact@v4
-        with: { name: 'app-${{ matrix.name }}', path: target/release/audtato.exe, retention-days: 3 }
-  compare:
-    needs: build
-    runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
+        with: { name: app-after, path: app, run-id: 51946069778, github-token: '${{ github.token }}' }
       - shell: pwsh
-        run: ./temp/cpu.ps1 '' ba
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: shots, path: shots, retention-days: 3 }
+        run: ./temp/cpu.ps1 app/audtato.exe look
