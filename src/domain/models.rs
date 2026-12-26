@@ -96,12 +96,13 @@ pub const MAX_BUFFER_FRAMES: u32 = 4_096;
 pub const DEFAULT_BUFFER_FRAMES: u32 = 256;
 
 /// Converts decibels in `[-96.0, +12.0]` to linear gain; `-96.0 dB` maps to exact silence.
+/// Non-finite values return `0.0` and values above `+60.0 dB` clamp to keep gains finite.
 #[inline]
 pub fn db_to_linear(db: f32) -> f32 {
     if !db.is_finite() || db <= MIN_GAIN_DB {
         0.0
     } else {
-        10.0_f32.powf(db / 20.0)
+        10.0_f32.powf(db.min(60.0) / 20.0)
     }
 }
 
@@ -2872,5 +2873,16 @@ mod tests {
             recommended_mic_input_mode(Some("Focusrite USB Audio"), 1),
             InputChannelMode::Stereo
         );
+    }
+
+    #[test]
+    fn db_to_linear_clamps_extreme_values_and_rejects_non_finite() {
+        assert_eq!(db_to_linear(f32::NAN), 0.0);
+        assert_eq!(db_to_linear(f32::INFINITY), 0.0);
+        assert_eq!(db_to_linear(f32::NEG_INFINITY), 0.0);
+        assert_eq!(db_to_linear(MIN_GAIN_DB), 0.0);
+        assert!((db_to_linear(0.0) - 1.0).abs() < 1e-6);
+        let huge = db_to_linear(1_000.0);
+        assert!(huge.is_finite() && (huge - 1_000.0).abs() < 1e-3);
     }
 }

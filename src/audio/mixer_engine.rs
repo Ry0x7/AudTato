@@ -171,6 +171,14 @@ fn advance_smoother_silent(
 }
 
 #[inline]
+fn sanitize_channel_scratch(l: &mut [f32], r: &mut [f32]) {
+    for (sl, sr) in l.iter_mut().zip(r.iter_mut()) {
+        *sl = sanitize_sample(*sl).clamp(-8.0, 8.0);
+        *sr = sanitize_sample(*sr).clamp(-8.0, 8.0);
+    }
+}
+
+#[inline]
 fn run_safety_limiter(
     limiter: &mut Limiter,
     release_remaining: &mut usize,
@@ -1248,6 +1256,9 @@ impl AudioMixerEngine {
                 if let (Some(rack), Some(id)) = (self.plugin_rack.as_ref(), self.channel_ids[i]) {
                     rack.try_process_channel(id, scratch_l, scratch_r);
                 }
+                // Isolate this channel before ducking/metering/bus summing so one misbehaving
+                // DSP stage or plugin can never NaN-wipe or spike other channels on a shared bus.
+                sanitize_channel_scratch(scratch_l, scratch_r);
                 if duck_active {
                     if self.channel_is_mic[i] {
                         for j in 0..n {
@@ -2903,6 +2914,63 @@ mod tests {
         assert!(
             !engine.bus_has_signal(BananaBus::B1) && sl.iter().all(|&x| x == 0.0),
             "unconsumed B1 bus output stays skipped even while Mic feeds ducking"
+        );
+    }
+
+    #[test]
+    fn poisoned_channel_output_cannot_nan_wipe_clean_channel_on_same_bus() {
+        let mut l = [f32::NAN, f32::INFINITY, 1e30, 12.0, -12.0, 0.5];
+        let mut r = [f32::NEG_INFINITY, f32::NAN, -1e30, 8.5, -8.5, -0.25];
+        sanitize_channel_scratch(&mut l, &mut r);
+        assert_eq!(l, [0.0, 0.0, 8.0, 8.0, -8.0, 0.5]);
+        assert_eq!(r, [0.0, 0.0, -8.0, 8.0, -8.0, -0.25]);
+
+        let mut state = MixerState::empty();
+        let mut poisoned = chan("Poisoned", ChannelKind::Mic, 0);
+        poisoned.dsp_chain.dsp_bypass = true;
+        let clean = chan("Clean", ChannelKind::Music, 1);
+        state.channels = vec![poisoned, clean];
+
+        let mut engine = AudioMixerEngine::new(48_000, 256);
+        engine.set_state(&state);
+        // Inject NaN right before post-channel sanitization (simulating a faulty plugin/DSP stage).
+        engine.pan_l[0] = f32::NAN;
+        engine.pan_r[0] = f32::INFINITY;
+
+        let ch0_sig = vec![0.5f32; 256];
+        let ch1_sig = vec![0.25f32; 256];
+        let mut ml = Vec::new();
+        let mut mr = Vec::new();
+        let mut sl = Vec::new();
+        let mut sr = Vec::new();
+        for _ in 0..20 {
+            let res = engine.mix_block(&[(&ch0_sig, &ch0_sig), (&ch1_sig, &ch1_sig)]);
+            ml = res.0;
+            mr = res.1;
+            sl = res.2;
+            sr = res.3;
+        }
+        assert!(ml
+            .iter()
+            .chain(&mr)
+            .chain(&sl)
+            .chain(&sr)
+            .all(|x| x.is_finite()));
+        assert!(
+            (peak(&ml) - 0.25).abs() < 0.03,
+            "monitor peak {}",
+            peak(&ml)
+        );
+        assert!(
+            (peak(&mr) - 0.25).abs() < 0.03,
+            "monitor R peak {}",
+            peak(&mr)
+        );
+        assert!((peak(&sl) - 0.25).abs() < 0.03, "stream peak {}", peak(&sl));
+        assert!(
+            (peak(&sr) - 0.25).abs() < 0.03,
+            "stream R peak {}",
+            peak(&sr)
         );
     }
 }

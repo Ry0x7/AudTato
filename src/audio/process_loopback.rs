@@ -5,6 +5,7 @@
 
 use std::collections::VecDeque;
 
+use crate::dsp::sanitize_sample;
 use wasapi::{
     AudioCaptureClient, AudioClient, Device, Direction, Handle, SampleType, StreamMode,
     WasapiError, WaveFormat,
@@ -24,7 +25,20 @@ pub struct CaptureStream {
     _event: Option<Handle>,
     channels: usize,
     max_queued_frames: usize,
+    corrupt_packet_streak: u8,
     bytes: Vec<u8>,
+}
+
+/// Sanitizes one decoded capture float sample and reports whether it was corrupt
+/// (non-finite or wildly out-of-range `|x| > 16.0`). Subnormals flush to `0.0` cleanly;
+/// valid hot samples clamp to `[-4.0, 4.0]` without tripping corruption detection.
+#[inline]
+pub(crate) fn sanitize_capture_sample(raw: f32) -> (f32, bool) {
+    if !raw.is_finite() || raw.abs() > 16.0 {
+        (0.0, true)
+    } else {
+        (sanitize_sample(raw).clamp(-4.0, 4.0), false)
+    }
 }
 
 fn float_format(sample_rate: u32, channels: u16) -> WaveFormat {
@@ -128,6 +142,7 @@ impl CaptureStream {
             _event: event,
             channels,
             max_queued_frames,
+            corrupt_packet_streak: 0,
             // 100 ms at stream sample rate; only grows if the engine hands out a bigger packet.
             bytes: vec![0; (sr / 10).max(4_800) * channels * 4],
         })
@@ -157,6 +172,9 @@ impl CaptureStream {
             }
             let (got, info) = self.capture.read_from_device(&mut self.bytes[..need])?;
             let got = got as usize;
+            if info.flags.data_discontinuity {
+                tracing::debug!("WASAPI capture data discontinuity");
+            }
             if info.flags.silent {
                 // WASAPI specifies buffer contents are undefined when SILENT is set.
                 out_l.resize(out_l.len().saturating_add(got), 0.0);
@@ -167,17 +185,40 @@ impl CaptureStream {
                     f32::from_le_bytes([f[at], f[at + 1], f[at + 2], f[at + 3]])
                 };
                 let safe_bytes = got.saturating_mul(stride).min(self.bytes.len());
+                let mut corrupt_samples = 0usize;
+                let mut checked_samples = 0usize;
                 if self.channels > 1 {
                     for frame in self.bytes[..safe_bytes].chunks_exact(stride) {
-                        out_l.push_back(sample(frame, 0));
-                        out_r.push_back(sample(frame, 4));
+                        let (l, bad_l) = sanitize_capture_sample(sample(frame, 0));
+                        let (r, bad_r) = sanitize_capture_sample(sample(frame, 4));
+                        corrupt_samples += usize::from(bad_l) + usize::from(bad_r);
+                        checked_samples += 2;
+                        out_l.push_back(l);
+                        out_r.push_back(r);
                     }
                 } else {
                     for frame in self.bytes[..safe_bytes].chunks_exact(stride) {
-                        let l = sample(frame, 0);
+                        let (l, bad_l) = sanitize_capture_sample(sample(frame, 0));
+                        corrupt_samples += usize::from(bad_l);
+                        checked_samples += 1;
                         out_l.push_back(l);
                         out_r.push_back(l);
                     }
+                }
+                if checked_samples > 0 && corrupt_samples > checked_samples / 2 {
+                    self.corrupt_packet_streak = self.corrupt_packet_streak.saturating_add(1);
+                    if self.corrupt_packet_streak >= 4 {
+                        tracing::warn!(
+                            corrupt_samples,
+                            checked_samples,
+                            streak = self.corrupt_packet_streak,
+                            "WASAPI capture stream emitting corrupt float packets; reopening"
+                        );
+                        self.corrupt_packet_streak = 0;
+                        return Err(WasapiError::UnsupportedFormat);
+                    }
+                } else if checked_samples > 0 {
+                    self.corrupt_packet_streak = 0;
                 }
                 total += safe_bytes / stride;
             }
@@ -186,10 +227,11 @@ impl CaptureStream {
                 None => break,
             }
         }
-        if out_l.len() > self.max_queued_frames {
-            let drop = out_l.len() - self.max_queued_frames / 2;
+        let min_len = out_l.len().min(out_r.len());
+        if min_len > self.max_queued_frames {
+            let drop = min_len - self.max_queued_frames / 2;
             out_l.drain(..drop);
-            out_r.drain(..drop.min(out_r.len()));
+            out_r.drain(..drop);
         }
         Ok(total)
     }
@@ -203,7 +245,7 @@ impl Drop for CaptureStream {
 
 #[cfg(test)]
 mod tests {
-    use super::preferred_capture_channel_order;
+    use super::{preferred_capture_channel_order, sanitize_capture_sample};
 
     #[test]
     fn native_mono_mic_prefers_mono_capture_before_stereo() {
@@ -211,5 +253,26 @@ mod tests {
         assert_eq!(preferred_capture_channel_order(Some(2)), [2, 1]);
         assert_eq!(preferred_capture_channel_order(Some(4)), [2, 4]);
         assert_eq!(preferred_capture_channel_order(None), [2, 1]);
+    }
+
+    #[test]
+    fn sanitize_capture_sample_flags_corrupt_and_clamps_hot() {
+        for bad in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1e30,
+            -1e30,
+            16.1,
+            -16.1,
+        ] {
+            assert_eq!(sanitize_capture_sample(bad), (0.0, true), "raw={bad}");
+        }
+        assert_eq!(sanitize_capture_sample(5.0), (4.0, false));
+        assert_eq!(sanitize_capture_sample(-5.0), (-4.0, false));
+        assert_eq!(sanitize_capture_sample(16.0), (4.0, false));
+        assert_eq!(sanitize_capture_sample(1e-25), (0.0, false));
+        assert_eq!(sanitize_capture_sample(0.0), (0.0, false));
+        assert_eq!(sanitize_capture_sample(-0.25), (-0.25, false));
     }
 }
