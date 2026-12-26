@@ -9,6 +9,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use gpui::{
@@ -50,6 +51,8 @@ struct TelemetryWake {
     service: Arc<MixerService>,
     window_hwnd: Rc<Cell<isize>>,
     ui_hidden: Rc<Cell<bool>>,
+    ui_hidden_flag: Arc<AtomicBool>,
+    ui_visibility_notify: Arc<tokio::sync::Notify>,
 }
 
 /// Shared reactive store holding the latest `MeterSnapshot`, Pro peak-hold/clip counters,
@@ -88,11 +91,15 @@ impl MeterStore {
         service: Arc<MixerService>,
         window_hwnd: Rc<Cell<isize>>,
         ui_hidden: Rc<Cell<bool>>,
+        ui_hidden_flag: Arc<AtomicBool>,
+        ui_visibility_notify: Arc<tokio::sync::Notify>,
     ) {
         self.telemetry_wake = Some(TelemetryWake {
             service,
             window_hwnd,
             ui_hidden,
+            ui_hidden_flag,
+            ui_visibility_notify,
         });
     }
 
@@ -104,7 +111,9 @@ impl MeterStore {
                     != crate::ui::WindowRenderTier::Hidden
             {
                 wake.ui_hidden.set(false);
+                wake.ui_hidden_flag.store(false, Ordering::Release);
                 wake.service.set_telemetry_power_mode(self.eco_mode, false);
+                wake.ui_visibility_notify.notify_one();
             }
         }
     }

@@ -599,6 +599,7 @@ pub fn run_with_application(
         let hwnd_slot_open = main_window_hwnd.clone();
         let close_flag_open = close_to_tray_flag.clone();
         let close_flag_should_close = close_to_tray_flag.clone();
+        let view_should_close = main_view_entity.clone();
         let quitting_should_close = quitting.clone();
         let hotkeys_for_view = hotkey_manager.clone();
 
@@ -619,8 +620,11 @@ pub fn run_with_application(
             #[cfg(not(windows))]
             let _ = &hwnd_slot_open;
 
-            window.on_window_should_close(cx, move |window, _cx| {
+            window.on_window_should_close(cx, move |window, cx| {
                 if !quitting_should_close.get() && close_flag_should_close.get() && tray_available {
+                    if let Some(ent) = view_should_close.borrow().clone() {
+                        ent.update(cx, |view, cx| view.mark_window_hidden(cx));
+                    }
                     hide_window_to_tray(window);
                     return false;
                 }
@@ -645,6 +649,20 @@ pub fn run_with_application(
                     api_settings_for_view,
                     cx,
                 );
+                cx.observe_window_visibility(window, |view, visibility, _window, cx| {
+                    if visibility.is_visible() {
+                        view.mark_window_visible(cx);
+                    } else {
+                        view.mark_window_hidden(cx);
+                    }
+                })
+                .detach();
+                cx.observe_window_activation(window, |view, window, cx| {
+                    if window.is_window_active() {
+                        view.mark_window_visible(cx);
+                    }
+                })
+                .detach();
                 if !effective_minimized {
                     view.focus_handle().focus(window, cx);
                 }
@@ -670,6 +688,7 @@ pub fn run_with_application(
                     window.activate_window();
                     if let Some(v) = ent {
                         v.update(cx, |view, cx| {
+                            view.mark_window_visible(cx);
                             view.focus_handle().focus(window, cx);
                             cx.notify();
                         });
@@ -688,6 +707,9 @@ pub fn run_with_application(
         ) {
             let hwnd = win_hwnd.get();
             if win32_window::is_foreground_and_visible(hwnd) {
+                if let Some(ent) = view_entity.borrow().clone() {
+                    ent.update(cx, |view, cx| view.mark_window_hidden(cx));
+                }
                 win32_window::hide_hwnd(hwnd);
             } else {
                 show_and_focus_window(win_hwnd, win_handle, view_entity, cx);

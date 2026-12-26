@@ -100,7 +100,7 @@ impl EffectsPopoverFilter {
     ];
 }
 
-/// AudTato's 9 built-in real-time DSP stages exposed in the `ChannelEffects` popover.
+/// AudTato's 12 built-in real-time DSP stages exposed in the `ChannelEffects` popover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinEffectKind {
     AntiFeedback,
@@ -110,12 +110,15 @@ pub enum BuiltinEffectKind {
     NoiseGate,
     Compressor,
     Limiter,
+    AutoGain,
+    VoiceEnhancer,
+    AudioEnhancer,
     Spatial3D,
     ToneAndPan,
 }
 
 impl BuiltinEffectKind {
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::AntiFeedback,
         Self::RnNoise,
         Self::Eq,
@@ -123,6 +126,9 @@ impl BuiltinEffectKind {
         Self::NoiseGate,
         Self::Compressor,
         Self::Limiter,
+        Self::AutoGain,
+        Self::VoiceEnhancer,
+        Self::AudioEnhancer,
         Self::Spatial3D,
         Self::ToneAndPan,
     ];
@@ -136,6 +142,9 @@ impl BuiltinEffectKind {
             Self::NoiseGate => "Noise Gate",
             Self::Compressor => "Compressor",
             Self::Limiter => "Limiter",
+            Self::AutoGain => "Auto Gain",
+            Self::VoiceEnhancer => "Voice Enhancer",
+            Self::AudioEnhancer => "Audio Enhancer",
             Self::Spatial3D => "3D and 8D",
             Self::ToneAndPan => "Tone and Pan",
         }
@@ -150,6 +159,9 @@ impl BuiltinEffectKind {
             Self::NoiseGate => "Mutes the mic between words",
             Self::Compressor => "Evens out loud and quiet",
             Self::Limiter => "Stops peaks from clipping",
+            Self::AutoGain => "Evens out quiet and loud speech",
+            Self::VoiceEnhancer => "Softens pops and breaths, adds warmth",
+            Self::AudioEnhancer => "Wider stereo, clarity, night mode and footsteps",
             Self::Spatial3D => "Places sound around your head",
             Self::ToneAndPan => "Warmer, brighter, left or right",
         }
@@ -165,6 +177,9 @@ impl BuiltinEffectKind {
             Self::NoiseGate => d.noise_gate.enabled,
             Self::Compressor => d.compressor.enabled,
             Self::Limiter => d.limiter.enabled,
+            Self::AutoGain => d.auto_gain.enabled,
+            Self::VoiceEnhancer => d.voice_enhancer.enabled,
+            Self::AudioEnhancer => d.audio_enhancer.enabled,
             Self::Spatial3D => d.spatial.mode != SpatialMode::Off,
             Self::ToneAndPan => ch.intellipan.enabled,
         }
@@ -3152,7 +3167,18 @@ mod tests {
 
         assert_eq!(
             filter_builtin_effects("", EffectsPopoverFilter::All).len(),
-            9
+            12
+        );
+        assert_eq!(
+            filter_builtin_effects("enhancer", EffectsPopoverFilter::BuiltIn),
+            vec![
+                BuiltinEffectKind::VoiceEnhancer,
+                BuiltinEffectKind::AudioEnhancer,
+            ]
+        );
+        assert_eq!(
+            filter_builtin_effects("auto gain", EffectsPopoverFilter::BuiltIn),
+            vec![BuiltinEffectKind::AutoGain]
         );
         assert_eq!(
             filter_builtin_effects("feedback", EffectsPopoverFilter::BuiltIn),

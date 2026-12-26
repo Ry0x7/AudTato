@@ -367,8 +367,15 @@ impl MixerView {
             };
             let kind_lbl = if is_virt { "Virtual" } else { "Hardware" };
             let badge_tint = if is_virt { p.warn } else { accent };
-            let dev_name =
-                device_display_name(st.output_device_id.as_deref(), outputs, "System default");
+            let dev_name = device_display_name(
+                st.output_device_id.as_deref(),
+                outputs,
+                if bus == BananaBus::A1 {
+                    "System default"
+                } else {
+                    "Not assigned"
+                },
+            );
             let readout = if pro {
                 format_db(st.gain_db)
             } else {

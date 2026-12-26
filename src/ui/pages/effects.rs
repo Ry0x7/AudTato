@@ -13,10 +13,11 @@ use gpui::{
 };
 
 use crate::domain::models::{
-    AudioEnhancerPreset, AudioSource, ChannelId, ChannelKind, ChannelState, EqBandKind, EqConfig,
-    EqPreset, InputChannelMode, OrbitPattern, PluginDescriptor, PluginFormat, PluginSlotState,
-    SpatialConfig, SpatialMode, SpatialPreset, VoicePreset, DEFAULT_ANTI_FEEDBACK_SHIFT_HZ,
-    EQ_BAND_COUNT, MAX_AGC_BOOST_DB, MAX_AGC_CUT_DB, MAX_AGC_FLOOR_DB, MAX_AGC_TARGET_LUFS,
+    AudioEnhancerConfig, AudioEnhancerPreset, AudioSource, ChannelId, ChannelKind, ChannelState,
+    DspChainConfig, EqBandKind, EqConfig, EqPreset, InputChannelMode, OrbitPattern,
+    PluginDescriptor, PluginFormat, PluginSlotState, SpatialConfig, SpatialMode, SpatialPreset,
+    VoiceEnhancerConfig, VoicePreset, DEFAULT_ANTI_FEEDBACK_SHIFT_HZ, EQ_BAND_COUNT,
+    MAX_AGC_BOOST_DB, MAX_AGC_CUT_DB, MAX_AGC_FLOOR_DB, MAX_AGC_TARGET_LUFS,
     MAX_ANTI_FEEDBACK_SHIFT_HZ, MAX_COMP_KNEE_DB, MAX_COMP_MAKEUP_DB, MAX_COMP_RATIO,
     MAX_COMP_THRESHOLD_DB, MAX_DUCK_ATTACK_MS, MAX_DUCK_DEPTH_DB, MAX_DUCK_RELEASE_MS,
     MAX_DUCK_THRESHOLD_DB, MAX_EQ_FREQ_HZ, MAX_EQ_GAIN_DB, MAX_EQ_Q, MAX_GATE_HYSTERESIS_DB,
@@ -71,6 +72,103 @@ const DEESSER_MIN_RANGE_DB: f32 = 0.0;
 const DEESSER_MAX_RANGE_DB: f32 = 24.0;
 const SPATIAL_RADAR_PX: f32 = 216.0;
 const SPATIAL_OUTER_RING_FRAC: f32 = 0.41;
+
+/// True when every Audio Enhancer parameter sits at its neutral/inaudible position.
+pub(crate) fn is_audio_enhancer_neutral(ae: &AudioEnhancerConfig) -> bool {
+    ae.bass_boost <= 0.005
+        && ae.clarity <= 0.005
+        && ae.footsteps_boost <= 0.005
+        && (ae.stereo_width - 1.0).abs() <= 0.01
+        && ae.loudness_mode <= 0.005
+}
+
+/// True when every Voice Enhancer parameter sits at its neutral/inaudible position.
+pub(crate) fn is_voice_enhancer_neutral(ve: &VoiceEnhancerConfig) -> bool {
+    ve.plosive_reduction <= 0.005
+        && ve.breath_control <= 0.005
+        && ve.warmth <= 0.005
+        && ve.presence <= 0.005
+}
+
+/// Sets Audio Enhancer on/off; enabling from neutral (`Off` or `Custom`) applies `MusicClarity`
+/// so the switch is never a silent no-op, and enabling always clears `dsp_bypass`.
+pub(crate) fn set_audio_enhancer_enabled(d: &mut DspChainConfig, enable: bool) {
+    if enable {
+        if is_audio_enhancer_neutral(&d.audio_enhancer) {
+            d.audio_enhancer = AudioEnhancerPreset::MusicClarity.to_config();
+        } else {
+            d.audio_enhancer.enabled = true;
+        }
+        d.dsp_bypass = false;
+    } else {
+        d.audio_enhancer.enabled = false;
+    }
+}
+
+/// Toggles Audio Enhancer on/off; delegates to [`set_audio_enhancer_enabled`].
+pub(crate) fn toggle_audio_enhancer_enabled(d: &mut DspChainConfig) {
+    set_audio_enhancer_enabled(d, !d.audio_enhancer.enabled);
+}
+
+/// Applies an Audio Enhancer preset and clears `dsp_bypass` when turning enhancement on.
+pub(crate) fn apply_audio_enhancer_preset(d: &mut DspChainConfig, preset: AudioEnhancerPreset) {
+    d.audio_enhancer = preset.to_config();
+    if d.audio_enhancer.enabled {
+        d.dsp_bypass = false;
+    }
+}
+
+/// Whether a preset pill should appear highlighted (`Off` stays highlighted whenever disabled).
+pub(crate) fn audio_enhancer_preset_pill_active(
+    ae: &AudioEnhancerConfig,
+    preset: AudioEnhancerPreset,
+) -> bool {
+    if preset == AudioEnhancerPreset::Off {
+        !ae.enabled || ae.preset == AudioEnhancerPreset::Off
+    } else {
+        ae.enabled && ae.preset == preset
+    }
+}
+
+/// Sets Voice Enhancer on/off; enabling from neutral all-zero params seeds gentle broadcast
+/// defaults so the switch is never a silent no-op, and enabling always clears `dsp_bypass`.
+pub(crate) fn set_voice_enhancer_enabled(d: &mut DspChainConfig, enable: bool) {
+    if enable {
+        if is_voice_enhancer_neutral(&d.voice_enhancer) {
+            d.voice_enhancer = VoiceEnhancerConfig {
+                enabled: true,
+                plosive_reduction: 0.45,
+                breath_control: 0.30,
+                warmth: 0.25,
+                presence: 0.30,
+            };
+        } else {
+            d.voice_enhancer.enabled = true;
+        }
+        d.dsp_bypass = false;
+    } else {
+        d.voice_enhancer.enabled = false;
+    }
+}
+
+/// Toggles Voice Enhancer on/off; delegates to [`set_voice_enhancer_enabled`].
+pub(crate) fn toggle_voice_enhancer_enabled(d: &mut DspChainConfig) {
+    set_voice_enhancer_enabled(d, !d.voice_enhancer.enabled);
+}
+
+pub(crate) fn toggle_auto_gain_enabled(d: &mut DspChainConfig) {
+    d.auto_gain.enabled = !d.auto_gain.enabled;
+    if d.auto_gain.enabled {
+        d.dsp_bypass = false;
+    }
+}
+
+pub(crate) fn toggle_sidechain_duck_enabled(d: &mut DspChainConfig) {
+    d.sidechain_duck.enabled = !d.sidechain_duck.enabled;
+    if d.sidechain_duck.enabled {
+        d.dsp_bypass = false;
+    }
+}
 
 /// Plain-English display label for each of the 7 spatial / 8D staging presets.
 pub(crate) const fn spatial_preset_label(preset: SpatialPreset) -> &'static str {
@@ -2122,11 +2220,7 @@ impl MixerView {
                         p,
                         cx,
                         move |view, cx| {
-                            view.mutate_channel_dsp(
-                                id,
-                                |d| d.auto_gain.enabled = !d.auto_gain.enabled,
-                                cx,
-                            );
+                            view.mutate_channel_dsp(id, toggle_auto_gain_enabled, cx);
                         },
                     )),
             )
@@ -2284,11 +2378,7 @@ impl MixerView {
                         p,
                         cx,
                         move |view, cx| {
-                            view.mutate_channel_dsp(
-                                id,
-                                |d| d.voice_enhancer.enabled = !d.voice_enhancer.enabled,
-                                cx,
-                            );
+                            view.mutate_channel_dsp(id, toggle_voice_enhancer_enabled, cx);
                         },
                     )),
             )
@@ -2312,6 +2402,8 @@ impl MixerView {
                                 0.05,
                                 0.45,
                             );
+                            d.voice_enhancer.enabled = true;
+                            d.dsp_bypass = false;
                         },
                         cx,
                     );
@@ -2337,6 +2429,8 @@ impl MixerView {
                                 0.05,
                                 0.35,
                             );
+                            d.voice_enhancer.enabled = true;
+                            d.dsp_bypass = false;
                         },
                         cx,
                     );
@@ -2356,6 +2450,8 @@ impl MixerView {
                         |d| {
                             d.voice_enhancer.warmth =
                                 next_linear(input, d.voice_enhancer.warmth, 0.0, 1.0, 0.05, 0.30);
+                            d.voice_enhancer.enabled = true;
+                            d.dsp_bypass = false;
                         },
                         cx,
                     );
@@ -2375,6 +2471,8 @@ impl MixerView {
                         |d| {
                             d.voice_enhancer.presence =
                                 next_linear(input, d.voice_enhancer.presence, 0.0, 1.0, 0.05, 0.35);
+                            d.voice_enhancer.enabled = true;
+                            d.dsp_bypass = false;
                         },
                         cx,
                     );
@@ -2384,7 +2482,7 @@ impl MixerView {
         // Audio Enhancer (Music Clarity, Warm Bass, Cinema Wide, Night Mode, FPS Footsteps)
         let mut ae_presets = div().flex().flex_wrap().gap(px(6.0));
         for preset in AudioEnhancerPreset::ALL {
-            let active = ae.enabled && ae.preset == preset && preset != AudioEnhancerPreset::Off;
+            let active = audio_enhancer_preset_pill_active(&ae, preset);
             ae_presets = ae_presets.child(
                 toggle_pill(
                     ElementId::Name(format!("eff-ae-pre-{preset:?}").into()),
@@ -2397,8 +2495,27 @@ impl MixerView {
                 .px(px(9.0))
                 .text_size(px(TEXT_CAPTION))
                 .on_click(cx.listener(move |view, _, _, cx| {
-                    view.mutate_channel_dsp(id, |d| d.audio_enhancer = preset.to_config(), cx);
+                    view.mutate_channel_dsp(id, |d| apply_audio_enhancer_preset(d, preset), cx);
                 })),
+            );
+        }
+        if ae.enabled && ae.preset == AudioEnhancerPreset::Custom {
+            ae_presets = ae_presets.child(
+                div()
+                    .flex_none()
+                    .h(px(24.0))
+                    .px(px(9.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(RADIUS_PILL))
+                    .bg(alpha(p.accent, 0.16))
+                    .border_1()
+                    .border_color(alpha(p.accent, 0.35))
+                    .text_size(px(TEXT_CAPTION))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.accent)
+                    .child("Custom"),
             );
         }
         let audio_enhancer_card = fx_card(p)
@@ -2434,11 +2551,7 @@ impl MixerView {
                         p,
                         cx,
                         move |view, cx| {
-                            view.mutate_channel_dsp(
-                                id,
-                                |d| d.audio_enhancer.enabled = !d.audio_enhancer.enabled,
-                                cx,
-                            );
+                            view.mutate_channel_dsp(id, toggle_audio_enhancer_enabled, cx);
                         },
                     )),
             )
@@ -2465,6 +2578,7 @@ impl MixerView {
                             );
                             d.audio_enhancer.preset = AudioEnhancerPreset::Custom;
                             d.audio_enhancer.enabled = true;
+                            d.dsp_bypass = false;
                         },
                         cx,
                     );
@@ -2486,6 +2600,7 @@ impl MixerView {
                                 next_linear(input, d.audio_enhancer.clarity, 0.0, 1.0, 0.05, 0.30);
                             d.audio_enhancer.preset = AudioEnhancerPreset::Custom;
                             d.audio_enhancer.enabled = true;
+                            d.dsp_bypass = false;
                         },
                         cx,
                     );
@@ -2513,6 +2628,7 @@ impl MixerView {
                             );
                             d.audio_enhancer.preset = AudioEnhancerPreset::Custom;
                             d.audio_enhancer.enabled = true;
+                            d.dsp_bypass = false;
                         },
                         cx,
                     );
@@ -2540,6 +2656,7 @@ impl MixerView {
                             );
                             d.audio_enhancer.preset = AudioEnhancerPreset::Custom;
                             d.audio_enhancer.enabled = true;
+                            d.dsp_bypass = false;
                         },
                         cx,
                     );
@@ -2567,6 +2684,7 @@ impl MixerView {
                             );
                             d.audio_enhancer.preset = AudioEnhancerPreset::Custom;
                             d.audio_enhancer.enabled = true;
+                            d.dsp_bypass = false;
                         },
                         cx,
                     );
@@ -2608,11 +2726,7 @@ impl MixerView {
                             p,
                             cx,
                             move |view, cx| {
-                                view.mutate_channel_dsp(
-                                    id,
-                                    |d| d.sidechain_duck.enabled = !d.sidechain_duck.enabled,
-                                    cx,
-                                );
+                                view.mutate_channel_dsp(id, toggle_sidechain_duck_enabled, cx);
                             },
                         )),
                 )
@@ -3961,5 +4075,115 @@ mod tests {
         assert_eq!(format_azimuth_deg(45.0), "+45° R");
         assert_eq!(format_azimuth_deg(-90.0), "-90° L");
         assert_eq!(format_azimuth_deg(180.0), "180° Back");
+    }
+
+    #[test]
+    fn enhancer_toggles_clear_bypass_and_avoid_audio_enhancer_noop() {
+        let mut dsp = DspChainConfig {
+            dsp_bypass: true,
+            ..DspChainConfig::default()
+        };
+        assert!(is_audio_enhancer_neutral(&dsp.audio_enhancer));
+        assert!(audio_enhancer_preset_pill_active(
+            &dsp.audio_enhancer,
+            AudioEnhancerPreset::Off
+        ));
+
+        // Toggling Audio Enhancer ON from neutral Off activates MusicClarity and clears bypass.
+        toggle_audio_enhancer_enabled(&mut dsp);
+        assert!(dsp.audio_enhancer.enabled);
+        assert_eq!(dsp.audio_enhancer.preset, AudioEnhancerPreset::MusicClarity);
+        assert!(!is_audio_enhancer_neutral(&dsp.audio_enhancer));
+        assert!(!dsp.dsp_bypass);
+        assert!(!audio_enhancer_preset_pill_active(
+            &dsp.audio_enhancer,
+            AudioEnhancerPreset::Off
+        ));
+        assert!(audio_enhancer_preset_pill_active(
+            &dsp.audio_enhancer,
+            AudioEnhancerPreset::MusicClarity
+        ));
+
+        // Toggling OFF highlights the Off pill while remembering the user's preset.
+        toggle_audio_enhancer_enabled(&mut dsp);
+        assert!(!dsp.audio_enhancer.enabled);
+        assert_eq!(dsp.audio_enhancer.preset, AudioEnhancerPreset::MusicClarity);
+        assert!(audio_enhancer_preset_pill_active(
+            &dsp.audio_enhancer,
+            AudioEnhancerPreset::Off
+        ));
+        assert!(!audio_enhancer_preset_pill_active(
+            &dsp.audio_enhancer,
+            AudioEnhancerPreset::MusicClarity
+        ));
+
+        // Re-enabling preserves custom slider settings and clears bypass.
+        dsp.audio_enhancer.preset = AudioEnhancerPreset::Custom;
+        dsp.audio_enhancer.bass_boost = 0.7;
+        dsp.dsp_bypass = true;
+        toggle_audio_enhancer_enabled(&mut dsp);
+        assert!(dsp.audio_enhancer.enabled);
+        assert_eq!(dsp.audio_enhancer.preset, AudioEnhancerPreset::Custom);
+        assert!((dsp.audio_enhancer.bass_boost - 0.7).abs() < 1e-6);
+        assert!(!dsp.dsp_bypass);
+        for preset in AudioEnhancerPreset::ALL {
+            assert!(!audio_enhancer_preset_pill_active(
+                &dsp.audio_enhancer,
+                preset
+            ));
+        }
+
+        // Neutral Custom Audio Enhancer also seeds MusicClarity instead of becoming a no-op.
+        dsp.audio_enhancer = AudioEnhancerConfig {
+            preset: AudioEnhancerPreset::Custom,
+            ..AudioEnhancerConfig::default()
+        };
+        assert!(is_audio_enhancer_neutral(&dsp.audio_enhancer));
+        dsp.dsp_bypass = true;
+        set_audio_enhancer_enabled(&mut dsp, true);
+        assert!(dsp.audio_enhancer.enabled);
+        assert_eq!(dsp.audio_enhancer.preset, AudioEnhancerPreset::MusicClarity);
+        assert!(!is_audio_enhancer_neutral(&dsp.audio_enhancer));
+        assert!(!dsp.dsp_bypass);
+
+        // Preset clicks clear bypass for active presets, and preserve bypass when clicking Off.
+        dsp.dsp_bypass = true;
+        apply_audio_enhancer_preset(&mut dsp, AudioEnhancerPreset::Off);
+        assert!(!dsp.audio_enhancer.enabled);
+        assert!(dsp.dsp_bypass);
+
+        apply_audio_enhancer_preset(&mut dsp, AudioEnhancerPreset::WarmBass);
+        assert!(dsp.audio_enhancer.enabled);
+        assert_eq!(dsp.audio_enhancer.preset, AudioEnhancerPreset::WarmBass);
+        assert!(!dsp.dsp_bypass);
+
+        // Voice Enhancer seeds gentle broadcast defaults when enabled from neutral all-zero state.
+        assert!(is_voice_enhancer_neutral(&dsp.voice_enhancer));
+        dsp.dsp_bypass = true;
+        toggle_voice_enhancer_enabled(&mut dsp);
+        assert!(dsp.voice_enhancer.enabled && !dsp.dsp_bypass);
+        assert!(!is_voice_enhancer_neutral(&dsp.voice_enhancer));
+        assert!((dsp.voice_enhancer.plosive_reduction - 0.45).abs() < 1e-6);
+        assert!((dsp.voice_enhancer.breath_control - 0.30).abs() < 1e-6);
+        assert!((dsp.voice_enhancer.warmth - 0.25).abs() < 1e-6);
+        assert!((dsp.voice_enhancer.presence - 0.30).abs() < 1e-6);
+
+        // Toggling OFF preserves settings and keeps dsp_bypass untouched.
+        dsp.dsp_bypass = true;
+        toggle_voice_enhancer_enabled(&mut dsp);
+        assert!(!dsp.voice_enhancer.enabled && dsp.dsp_bypass);
+        assert!((dsp.voice_enhancer.plosive_reduction - 0.45).abs() < 1e-6);
+
+        // Re-enabling preserves non-neutral custom Voice Enhancer settings.
+        dsp.voice_enhancer.warmth = 0.8;
+        set_voice_enhancer_enabled(&mut dsp, true);
+        assert!(dsp.voice_enhancer.enabled && !dsp.dsp_bypass);
+        assert!((dsp.voice_enhancer.warmth - 0.8).abs() < 1e-6);
+
+        toggle_auto_gain_enabled(&mut dsp);
+        assert!(dsp.auto_gain.enabled && !dsp.dsp_bypass);
+        dsp.dsp_bypass = true;
+        toggle_sidechain_duck_enabled(&mut dsp);
+        assert!(dsp.sidechain_duck.enabled && !dsp.dsp_bypass);
     }
 }

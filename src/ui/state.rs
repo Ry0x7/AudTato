@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -281,6 +282,8 @@ pub struct MixerView {
     ui_shows_meters: Rc<Cell<bool>>,
     eco_mode: Rc<Cell<bool>>,
     ui_hidden: Rc<Cell<bool>>,
+    ui_hidden_flag: Arc<AtomicBool>,
+    ui_visibility_notify: Arc<tokio::sync::Notify>,
     pub(crate) diagnostic_banner_dismissed: bool,
     pub(crate) support_banner_visible: bool,
     pub(crate) separating_apps: bool,
@@ -471,11 +474,19 @@ impl MixerView {
         let ui_shows_meters = Rc::new(Cell::new(onboarding.is_none()));
         let eco_mode = Rc::new(Cell::new(settings.low_resource_mode));
         let ui_hidden = Rc::new(Cell::new(initial_hidden));
+        let ui_hidden_flag = Arc::new(AtomicBool::new(initial_hidden));
+        let ui_visibility_notify = Arc::new(tokio::sync::Notify::new());
 
         let meter_store = cx.new(|_| {
             let mut store = MeterStore::new(meters, initial_palette);
             store.set_eco_mode(settings.low_resource_mode);
-            store.attach_telemetry_wake(service.clone(), window_hwnd.clone(), ui_hidden.clone());
+            store.attach_telemetry_wake(
+                service.clone(),
+                window_hwnd.clone(),
+                ui_hidden.clone(),
+                ui_hidden_flag.clone(),
+                ui_visibility_notify.clone(),
+            );
             store
         });
         let meter_cache = MeterViewCache::new(meter_store.clone(), cx);
@@ -488,10 +499,10 @@ impl MixerView {
         let mut event_rx = service.subscribe_events();
         let mut meter_rx = service.subscribe_meters();
         let hwnd_for_meters = window_hwnd.clone();
-        let service_for_events = service.clone();
         let ui_shows_meters_for_events = ui_shows_meters.clone();
         let eco_mode_for_events = eco_mode.clone();
-        let ui_hidden_for_events = ui_hidden.clone();
+        let ui_hidden_flag_for_events = Arc::clone(&ui_hidden_flag);
+        let ui_visibility_notify_for_events = Arc::clone(&ui_visibility_notify);
         let event_task = cx.spawn(async move |this, cx| {
             let mut events_open = true;
             let mut meters_open = true;
@@ -539,9 +550,64 @@ impl MixerView {
                             break;
                         }
                     }
-                    changed = meter_rx.changed(), if meters_open => {
+                    _ = ui_visibility_notify_for_events.notified(), if meters_open => {
+                        // When hidden, mark any pre-hide snapshot as seen and loop immediately
+                        // so `meter_rx.changed()` stays guarded off.
+                        if ui_hidden_flag_for_events.load(Ordering::Acquire) {
+                            let _ = meter_rx.borrow_and_update();
+                            continue;
+                        }
+                        let fresh_snapshot = if meter_rx.has_changed().unwrap_or(false) {
+                            let snapshot = meter_rx.borrow_and_update().clone();
+                            let paused = snapshot.system_paused;
+                            let paused_changed = paused != system_paused;
+                            system_paused = paused;
+                            last_meter_notify = web_time::Instant::now();
+                            Some((snapshot, paused, paused_changed))
+                        } else {
+                            None
+                        };
+                        let alive = this.update(cx, |view, cx| {
+                            if view.recorder.is_recording && view._rec_task.is_none() {
+                                view.sync_recorder_timer(cx);
+                            }
+                            if view.should_poll_endpoint_sessions() && view._sessions_task.is_none() {
+                                view.refresh_endpoint_sessions(cx);
+                                view.sync_sessions_poll_timer(cx);
+                            }
+                            if let Some((snapshot, paused, paused_changed)) = fresh_snapshot {
+                                if paused_changed {
+                                    view.system_paused = paused;
+                                    view.diagnostic_banner_dismissed = false;
+                                    cx.notify();
+                                }
+                                let visible = view.shows_meters();
+                                view.meter_store.update(cx, |store, cx| {
+                                    store.update_snapshot(snapshot);
+                                    if visible {
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        }).is_ok();
+                        if !alive {
+                            break;
+                        }
+                    }
+                    changed = meter_rx.changed(), if meters_open && !ui_hidden_flag_for_events.load(Ordering::Acquire) => {
                         if changed.is_err() {
                             meters_open = false;
+                            continue;
+                        }
+                        let tier = crate::ui::window_render_tier(hwnd_for_meters.get());
+                        if tier == crate::ui::WindowRenderTier::Hidden {
+                            let _ = meter_rx.borrow_and_update();
+                            let alive = this.update(cx, |view, cx| {
+                                view.mark_window_hidden(cx);
+                            }).is_ok();
+                            if !alive {
+                                break;
+                            }
                             continue;
                         }
                         let paused = meter_rx.borrow().system_paused;
@@ -553,18 +619,12 @@ impl MixerView {
                                 cx.notify();
                             });
                         }
-                        let tier = crate::ui::window_render_tier(hwnd_for_meters.get());
-                        let eco = eco_mode_for_events.get();
-                        let is_hidden = tier == crate::ui::WindowRenderTier::Hidden;
-                        if is_hidden != ui_hidden_for_events.get() {
-                            ui_hidden_for_events.set(is_hidden);
-                            service_for_events.set_telemetry_power_mode(eco, is_hidden);
-                        }
-                        if is_hidden || !ui_shows_meters_for_events.get() {
+                        if !ui_shows_meters_for_events.get() {
                             // Drain the watch flag without cloning MeterSnapshot or waking GPUI / D3D11.
                             let _ = meter_rx.borrow_and_update();
                             continue;
                         }
+                        let eco = eco_mode_for_events.get();
                         let min_interval = match (eco, tier) {
                             (true, crate::ui::WindowRenderTier::Background) => Duration::from_millis(150),
                             (true, crate::ui::WindowRenderTier::Foreground) => Duration::from_millis(66),
@@ -655,6 +715,8 @@ impl MixerView {
             ui_shows_meters,
             eco_mode,
             ui_hidden,
+            ui_hidden_flag,
+            ui_visibility_notify,
             diagnostic_banner_dismissed: false,
             support_banner_visible,
             separating_apps: false,
@@ -987,11 +1049,44 @@ impl MixerView {
         cx.notify();
     }
 
-    pub(crate) fn handle_minimize(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+    pub(crate) fn mark_window_hidden(&mut self, cx: &mut Context<Self>) {
         self.ui_hidden.set(true);
+        let was_hidden = self.ui_hidden_flag.swap(true, Ordering::AcqRel);
         self._sessions_task = None;
+        self._rec_task = None;
+        self.meter_store.update(cx, |s, _| s.clear_snapshot());
+        self.cancel_recording_hotkey();
         self.service
-            .set_telemetry_power_mode(self.eco_mode.get(), true);
+            .set_telemetry_power_mode(self.settings.low_resource_mode, true);
+        if !was_hidden {
+            self.ui_visibility_notify.notify_one();
+        }
+    }
+
+    pub(crate) fn mark_window_visible(&mut self, cx: &mut Context<Self>) {
+        let was_cell_hidden = self.ui_hidden.replace(false);
+        let was_flag_hidden = self.ui_hidden_flag.swap(false, Ordering::AcqRel);
+        if was_cell_hidden || was_flag_hidden {
+            self.service
+                .set_telemetry_power_mode(self.settings.low_resource_mode, false);
+            if was_flag_hidden {
+                self.ui_visibility_notify.notify_one();
+            }
+            let rec = self.service.recorder_status();
+            if rec != self.recorder || rec.is_recording {
+                self.recorder = rec;
+                self.sync_recorder_timer(cx);
+            }
+            if self.should_poll_endpoint_sessions() {
+                self.refresh_endpoint_sessions(cx);
+                self.sync_sessions_poll_timer(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_minimize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mark_window_hidden(cx);
         if self.settings.minimize_to_tray && self.tray_available {
             crate::ui::hide_window_to_tray(window);
         } else {
@@ -1001,10 +1096,7 @@ impl MixerView {
 
     pub(crate) fn handle_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.close_to_tray && self.tray_available {
-            self.ui_hidden.set(true);
-            self._sessions_task = None;
-            self.service
-                .set_telemetry_power_mode(self.eco_mode.get(), true);
+            self.mark_window_hidden(cx);
             crate::ui::hide_window_to_tray(window);
         } else {
             cx.quit();
@@ -1626,13 +1718,17 @@ impl MixerView {
     }
 
     fn sync_telemetry_visibility(&self) {
-        if self.ui_hidden.get()
+        if (self.ui_hidden.get() || self.ui_hidden_flag.load(Ordering::Acquire))
             && crate::ui::window_render_tier(self.window_hwnd.get())
                 != crate::ui::WindowRenderTier::Hidden
         {
             self.ui_hidden.set(false);
+            let was_flag_hidden = self.ui_hidden_flag.swap(false, Ordering::AcqRel);
             self.service
                 .set_telemetry_power_mode(self.eco_mode.get(), false);
+            if was_flag_hidden {
+                self.ui_visibility_notify.notify_one();
+            }
         }
     }
 
@@ -1764,7 +1860,8 @@ impl MixerView {
                     if crate::ui::window_render_tier(view.window_hwnd.get())
                         == crate::ui::WindowRenderTier::Hidden
                     {
-                        view.ui_hidden.set(true);
+                        view.mark_window_hidden(cx);
+                        return false;
                     }
                     if !view.should_poll_endpoint_sessions() {
                         view._sessions_task = None;
@@ -2350,6 +2447,13 @@ impl MixerView {
                     BuiltinEffectKind::NoiseGate => d.noise_gate.enabled = enabled,
                     BuiltinEffectKind::Compressor => d.compressor.enabled = enabled,
                     BuiltinEffectKind::Limiter => d.limiter.enabled = enabled,
+                    BuiltinEffectKind::AutoGain => d.auto_gain.enabled = enabled,
+                    BuiltinEffectKind::VoiceEnhancer => {
+                        crate::ui::pages::effects::set_voice_enhancer_enabled(d, enabled);
+                    }
+                    BuiltinEffectKind::AudioEnhancer => {
+                        crate::ui::pages::effects::set_audio_enhancer_enabled(d, enabled);
+                    }
                     BuiltinEffectKind::Spatial3D => {
                         d.spatial.mode = if enabled {
                             SpatialMode::Spatial3D
@@ -3985,9 +4089,10 @@ impl MixerView {
         self.sync_recorder_timer(cx);
     }
 
-    /// The only periodic timer in the UI: a 1 s tick that exists strictly while recording.
+    /// The only periodic timer in the UI: a 1 s tick that exists strictly while recording
+    /// and while the window is visible.
     fn sync_recorder_timer(&mut self, cx: &mut Context<Self>) {
-        if !self.recorder.is_recording {
+        if !self.recorder.is_recording || self.ui_hidden.get() {
             self._rec_task = None;
             return;
         }
@@ -3995,6 +4100,9 @@ impl MixerView {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let still_recording = this
                 .update(cx, |view, cx| {
+                    if view.ui_hidden.get() {
+                        return view.recorder.is_recording;
+                    }
                     view.recorder = view.service.recorder_status();
                     cx.notify();
                     view.recorder.is_recording

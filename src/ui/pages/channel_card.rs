@@ -94,6 +94,10 @@ pub(crate) fn fx_active(ch: &ChannelState) -> bool {
             || d.compressor.enabled
             || d.limiter.enabled
             || d.spatial.mode != SpatialMode::Off
+            || d.voice_enhancer.enabled
+            || d.audio_enhancer.enabled
+            || d.auto_gain.enabled
+            || d.sidechain_duck.enabled
             || ch.intellipan.enabled);
     builtin || ch.plugins.iter().any(|p| p.enabled)
 }
@@ -3767,5 +3771,37 @@ mod tests {
             potato_strip_display_name("VAIO Aux · Voice", false),
             "VAIO Aux · Voice"
         );
+    }
+
+    #[test]
+    fn fx_active_tracks_enhancers_auto_gain_duck_and_bypass() {
+        let base = || {
+            ChannelState::from_config(
+                ChannelConfig {
+                    name: "Mic".into(),
+                    kind: ChannelKind::Mic,
+                    input_device_id: None,
+                    color_accent: None,
+                    source: Some(AudioSource::DefaultInput),
+                },
+                0,
+            )
+        };
+
+        assert!(!fx_active(&base()));
+
+        let enablers: [fn(&mut ChannelState); 4] = [
+            |ch| ch.dsp_chain.voice_enhancer.enabled = true,
+            |ch| ch.dsp_chain.audio_enhancer.enabled = true,
+            |ch| ch.dsp_chain.auto_gain.enabled = true,
+            |ch| ch.dsp_chain.sidechain_duck.enabled = true,
+        ];
+        for enable in enablers {
+            let mut ch = base();
+            enable(&mut ch);
+            assert!(fx_active(&ch));
+            ch.dsp_chain.dsp_bypass = true;
+            assert!(!fx_active(&ch));
+        }
     }
 }
