@@ -134,7 +134,7 @@ if ($set -eq 'odd') {
 
 if ($set -eq 'ba') {
   Add-Type @"
-using System; using System.Runtime.InteropServices; using System.Threading; using System.Drawing;
+using System; using System.Runtime.InteropServices;
 public class C {
   [DllImport("kernel32")] static extern IntPtr OpenThread(uint a, bool i, uint id);
   [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h);
@@ -145,7 +145,7 @@ public class C {
   public static ulong Pr(IntPtr h) { ulong c; QueryProcessCycleTime(h, out c); return c; }
   public static double PerMs() { ulong a, b; var w = System.Diagnostics.Stopwatch.StartNew(); QueryThreadCycleTime(GetCurrentThread(), out a); while (w.ElapsedMilliseconds < 1000) { } QueryThreadCycleTime(GetCurrentThread(), out b); return (b - a) / w.Elapsed.TotalMilliseconds; }
 }
-"@ -ReferencedAssemblies System.Drawing.Common, System.Diagnostics.Process, System.Threading.Thread, System.Diagnostics.StackTrace -ErrorAction Stop
+"@
   Add-Type -AssemblyName System.Drawing
   $per = (1..5 | ForEach-Object { [C]::PerMs() } | Measure-Object -Maximum).Maximum; "cycles per ms $per"
   $dwm = @(Get-Process dwm)[0]
@@ -167,7 +167,7 @@ public class C {
     [void][T]::ShowWindow($script:hwnd, 9); Start-Sleep 3; Fine 'sound, open' 10; Snap 'open'; Tray
     $c = (Api GET '/channels')[1]; [void](Api PATCH "/channels/$($c.id)" @{ name = 'RENAMED' }); Start-Sleep 1
     [void][T]::ShowWindow($script:hwnd, 5); [void][T]::SetForegroundWindow($script:hwnd); Start-Sleep -Milliseconds 400; Snap 'shown-0.4s'; Start-Sleep 2; Snap 'shown-2.4s'
-    Tone $false; try { "HEALTH $tag " + (Invoke-RestMethod 'http://127.0.0.1:1824/health' | ConvertTo-Json -Compress -Depth 6); "ENGINE $tag " + ((Api GET '/engine/status') | ConvertTo-Json -Compress -Depth 6) } catch { "$_" }
+    Tone $false; try { "HEALTH $tag " + (Invoke-RestMethod 'http://127.0.0.1:1824/health' | ConvertTo-Json -Compress -Depth 6); "ENGINE $tag " + ((Api GET '/diagnostics/routing') | ConvertTo-Json -Compress -Depth 6) } catch { "$_" }
   }
 }
 try { Api GET '/diagnostics/routing' | ConvertTo-Json -Depth 6 -Compress } catch {}
