@@ -785,7 +785,7 @@ impl MixerView {
             .as_deref()
             .and_then(|f| Path::new(f).file_name().and_then(|n| n.to_str()))
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("{} saved take(s)", self.recordings.len()));
+            .unwrap_or_else(|| format!("{} saved", self.recordings.len()));
 
         let action_row = div()
             .flex_1()

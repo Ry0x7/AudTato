@@ -1299,38 +1299,16 @@ impl MixerView {
                     .gap(px(12.0))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_CONTROL))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("Virtual Audio Devices"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_CAPTION))
-                                            .text_color(p.text_secondary)
-                                            .child(if has_sinks {
-                                                "Auto-detected WHQL virtual sinks for per-app AudioPolicyConfig isolation and Discord/OBS MicFX."
-                                            } else {
-                                                "Zero-Driver WASAPI Process Loopback active. Add optional WHQL virtual cables anytime."
-                                            }),
-                                    ),
-                            ),
+                            .text_size(px(TEXT_SECTION))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Virtual Audio Devices"),
                     )
                     .child(
-                        button("vad-open-dir", Some(FOLDER), "Driver Folder", p)
-                            .on_click(cx.listener(|view, _, _, cx| {
+                        button("vad-open-dir", Some(FOLDER), "Driver Folder", p).on_click(
+                            cx.listener(|view, _, _, cx| {
                                 view.open_driver_folder(cx);
-                            })),
+                            }),
+                        ),
                     ),
             )
             .child(provider_pills)

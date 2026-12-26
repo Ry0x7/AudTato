@@ -1040,7 +1040,7 @@ impl MixerView {
                 let meta = if dev.is_default {
                     Some("Windows default right now")
                 } else {
-                    Some("Physical output")
+                    None
                 };
                 list = list.child(
                     device_option_row(
@@ -1075,7 +1075,7 @@ impl MixerView {
                         ElementId::Name(format!("wiz-virt-out-{idx}").into()),
                         row_icon,
                         dev.name.clone(),
-                        Some("Virtual loopback endpoint"),
+                        None,
                         selected,
                         p,
                     )
@@ -1232,7 +1232,7 @@ impl MixerView {
                 let meta = if dev.is_default {
                     Some("Windows default right now")
                 } else {
-                    Some("Physical input")
+                    None
                 };
                 mic_list = mic_list.child(
                     device_option_row(
@@ -1269,7 +1269,7 @@ impl MixerView {
                         ElementId::Name(format!("wiz-virt-mic-{idx}").into()),
                         MICROPHONE,
                         dev.name.clone(),
-                        Some("Virtual input"),
+                        None,
                         selected,
                         p,
                     )
@@ -1566,14 +1566,8 @@ impl MixerView {
                 }
                 summary
             }
-            TransitionPath::Fresh => format!(
-                "{}",
-                if wiz.mixer_layout == MixerLayout::Matrix {
-                    "Wave Link"
-                } else {
-                    "Potato"
-                }
-            ),
+            TransitionPath::Fresh if wiz.mixer_layout == MixerLayout::Matrix => "Wave Link".to_owned(),
+            TransitionPath::Fresh => "Potato".to_owned(),
         };
 
         let primary =
