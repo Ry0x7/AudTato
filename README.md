@@ -4,7 +4,7 @@
   <p><strong>A small audio mixer and per-app router for Windows, written in Rust.</strong></p>
 
   <p>
-    <a href="https://github.com/Ry0x7/AudTato/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.1-0A84FF?style=flat-square" alt="Release v0.3.1" /></a>
+    <a href="https://github.com/Ry0x7/AudTato/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.2-0A84FF?style=flat-square" alt="Release v0.3.2" /></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-1E2430?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/stack-Rust%20%2B%20GPUI%200.3-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Rust + GPUI 0.3" />
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-30D158?style=flat-square" alt="MIT License" /></a>
@@ -18,9 +18,9 @@ AudTato gives each app, mic and device its own fader, sends one mix to your head
 
 ## Install
 
-[**Download the v0.3.1 installer**](https://github.com/Ry0x7/AudTato/releases/download/v0.3.1/AudTato-Setup-0.3.1-x64.exe). It installs for your user only, with no admin prompt.
+[**Download the v0.3.2 installer**](https://github.com/Ry0x7/AudTato/releases/download/v0.3.2/AudTato-Setup-0.3.2-x64.exe). It installs for your user only, with no admin prompt.
 
-Want portable? Get the [zip](https://github.com/Ry0x7/AudTato/releases/download/v0.3.1/AudTato-0.3.1-win64-portable.zip) or just [`audtato.exe`](https://github.com/Ry0x7/AudTato/releases/download/v0.3.1/audtato.exe). The [installer guide](./installer/README.md) covers the scripts.
+Want portable? Get the [zip](https://github.com/Ry0x7/AudTato/releases/download/v0.3.2/AudTato-0.3.2-win64-portable.zip) or just [`audtato.exe`](https://github.com/Ry0x7/AudTato/releases/download/v0.3.2/audtato.exe). The [installer guide](./installer/README.md) covers the scripts.
 
 ## What you get
 
