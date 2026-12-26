@@ -5,14 +5,28 @@ on:
 permissions:
   contents: read
 jobs:
-  released:
-    strategy: { fail-fast: false, matrix: { set: [check] } }
+  build:
+    strategy: { matrix: { include: [{ name: before, ref: main }, { name: after, ref: lower-tray-cpu }] } }
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with: { ref: '${{ matrix.ref }}' }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { key: '${{ matrix.name }}' }
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with: { name: 'app-${{ matrix.name }}', path: target/release/audtato.exe, retention-days: 3 }
+  compare:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
       - shell: pwsh
-        env: { GH_TOKEN: '${{ github.token }}' }
-        run: |
-          gh release download v0.2.9 -R Ry0x7/AudTato -p audtato.exe -D app
-          ./temp/cpu.ps1 app/audtato.exe ${{ matrix.set }}
+        run: ./temp/cpu.ps1 '' ba
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: shots, path: shots, retention-days: 3 }

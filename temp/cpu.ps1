@@ -1,6 +1,6 @@
 param($exe, $set = 'hide')
 $ErrorActionPreference = 'Stop'
-$app = (Get-Item $exe).FullName; $data = "$env:LOCALAPPDATA\AudTato"
+$app = if ($exe) { (Get-Item $exe).FullName }; $data = "$env:LOCALAPPDATA\AudTato"
 Add-Type @'
 using System; using System.Collections.Generic; using System.Diagnostics; using System.Runtime.InteropServices; using System.Text; using System.Threading;
 public class T {
@@ -130,6 +130,45 @@ if ($set -eq 'odd') {
   foreach ($e in (Get-PnpDevice -Class AudioEndpoint | Where-Object FriendlyName -like 'Speakers*')) { Enable-PnpDevice $e.InstanceId -Confirm:$false -ErrorAction SilentlyContinue }; Start-Sleep 6; Gauge 'tray, speakers back'
   Restart-Service audiosrv -Force; Start-Sleep 8; Gauge 'tray, Windows audio restarted'
   $ws = New-Object Net.WebSockets.ClientWebSocket; $ws.ConnectAsync([uri]'ws://127.0.0.1:1824/api/v1/ws', [Threading.CancellationToken]::None).Wait(); Start-Sleep 1; Gauge 'tray, a remote control connected'
+}
+
+if ($set -eq 'ba') {
+  Add-Type @"
+using System; using System.Runtime.InteropServices; using System.Threading; using System.Drawing;
+public class C {
+  [DllImport("kernel32")] static extern IntPtr OpenThread(uint a, bool i, uint id);
+  [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h);
+  [DllImport("kernel32")] static extern IntPtr GetCurrentThread();
+  [DllImport("kernel32")] static extern bool QueryThreadCycleTime(IntPtr h, out ulong c);
+  [DllImport("kernel32")] static extern bool QueryProcessCycleTime(IntPtr h, out ulong c);
+  public static ulong Th(int id) { IntPtr h = OpenThread(0x0800, false, (uint)id); ulong c; QueryThreadCycleTime(h, out c); CloseHandle(h); return c; }
+  public static ulong Pr(IntPtr h) { ulong c; QueryProcessCycleTime(h, out c); return c; }
+  public static double PerMs() { ulong a, b; var w = System.Diagnostics.Stopwatch.StartNew(); QueryThreadCycleTime(GetCurrentThread(), out a); while (w.ElapsedMilliseconds < 1000) { } QueryThreadCycleTime(GetCurrentThread(), out b); return (b - a) / w.Elapsed.TotalMilliseconds; }
+}
+"@ -ReferencedAssemblies System.Drawing.Common, System.Diagnostics.Process, System.Threading.Thread, System.Diagnostics.StackTrace -ErrorAction Stop
+  Add-Type -AssemblyName System.Drawing
+  $per = (1..5 | ForEach-Object { [C]::PerMs() } | Measure-Object -Maximum).Maximum; "cycles per ms $per"
+  $dwm = @(Get-Process dwm)[0]
+  function Fine($what, $sec = 20) {
+    $script:proc.Refresh(); $a = @{}; foreach ($t in $script:proc.Threads) { $a[$t.Id] = [C]::Th($t.Id) }; $p = [C]::Pr($script:proc.Handle); $sw = [Diagnostics.Stopwatch]::StartNew()
+    $cs = { $r = @{}; Get-CimInstance Win32_PerfRawData_PerfProc_Thread -Filter "IDProcess=$($script:proc.Id)" | ForEach-Object { $r[[int]$_.IDThread] = [uint64]$_.ContextSwitchesPersec }; $r }
+    Start-Sleep $sec
+    $p2 = [C]::Pr($script:proc.Handle); $el = $sw.Elapsed.TotalMilliseconds; $script:proc.Refresh()
+    $rows = foreach ($t in $script:proc.Threads) { if ($a.ContainsKey($t.Id)) { [pscustomobject]@{ id = $t.Id; pct = ([C]::Th($t.Id) - $a[$t.Id]) / $per / $el * 100 } } }
+    $w = [Diagnostics.Stopwatch]::StartNew(); $c1 = & $cs; Start-Sleep 3; $c2 = & $cs; $s = $w.Elapsed.TotalSeconds
+    "FINE $tag | {0,-26} | {1,6:n3}% of one core" -f $what, (($p2 - $p) / $per / $el * 100)
+    $rows | Sort-Object pct -Descending | Select-Object -First 5 | ForEach-Object { "    {0,6:n3}%  {1}  {2:n0} wakes/s" -f $_.pct, [T]::Name($_.id), (($c2[$_.id] - $c1[$_.id]) / 3.0) }
+  }
+  function Snap($n) { $b = New-Object Drawing.Bitmap 1024, 768; $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0, 0, 0, 0, $b.Size); mkdir shots -Force | Out-Null; $b.Save("$PWD\shots\$tag-$n.png"); $g.Dispose(); $b.Dispose() }
+  foreach ($tag in 'before', 'after', 'before', 'after') {
+    $app = (Get-Item "app-$tag\audtato.exe").FullName
+    Launch; Fine 'silent, open' 10; Tray; Fine 'silent, tray'
+    Tone $true; Fine 'sound, tray'; [void][T]::ShowWindow($script:hwnd, 5); Start-Sleep 2; [void][T]::ShowWindow($script:hwnd, 6); Start-Sleep 3; Fine 'sound, minimized'
+    [void][T]::ShowWindow($script:hwnd, 9); Start-Sleep 3; Fine 'sound, open' 10; Snap 'open'; Tray
+    $c = (Api GET '/channels')[1]; [void](Api PATCH "/channels/$($c.id)" @{ name = 'RENAMED' }); Start-Sleep 1
+    [void][T]::ShowWindow($script:hwnd, 5); [void][T]::SetForegroundWindow($script:hwnd); Start-Sleep -Milliseconds 400; Snap 'shown-0.4s'; Start-Sleep 2; Snap 'shown-2.4s'
+    Tone $false; try { "HEALTH $tag " + (Invoke-RestMethod 'http://127.0.0.1:1824/health' | ConvertTo-Json -Compress -Depth 6); "ENGINE $tag " + ((Api GET '/engine/status') | ConvertTo-Json -Compress -Depth 6) } catch { "$_" }
+  }
 }
 try { Api GET '/diagnostics/routing' | ConvertTo-Json -Depth 6 -Compress } catch {}
 Get-Content "$data\*.log" -Tail 25 -ErrorAction SilentlyContinue
