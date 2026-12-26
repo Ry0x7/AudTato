@@ -585,7 +585,7 @@ impl MixerView {
                 .justify_center()
                 .text_size(px(TEXT_CAPTION))
                 .text_color(p.text_muted)
-                .child("No sound pads configured")
+                .child("No sound pads")
         } else {
             let mut rows = div().flex_1().w_full().flex().flex_col().gap(px(6.0));
             for chunk in pads.chunks(3) {

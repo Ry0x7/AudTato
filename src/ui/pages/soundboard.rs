@@ -15,16 +15,15 @@ use crate::ui::components::controls::{
     TextFieldId,
 };
 use crate::ui::design::icons::{
-    icon, BROADCAST, HEADPHONES, PAD_GRID, PLAY, PLUS, REFRESH, STOP_SQUARE, TRASH,
+    icon, BROADCAST, HEADPHONES, PLAY, PLUS, REFRESH, STOP_SQUARE, TRASH,
 };
 use crate::ui::design::theme::{alpha, ink_on, parse_hex_color, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
 use crate::ui::design::typography::{
-    tabular_nums, MONO_FONT_FAMILY, TEXT_BODY, TEXT_CAPTION, TEXT_CONTROL, TEXT_PAGE_TITLE,
-    TEXT_SECTION,
+    tabular_nums, MONO_FONT_FAMILY, TEXT_BODY, TEXT_CAPTION, TEXT_CONTROL, TEXT_SECTION,
 };
 use crate::ui::model::{format_db, format_percent, gain_db_to_ratio, ratio_to_gain_db};
-use crate::ui::pages::{page_column, page_scaffold};
+use crate::ui::pages::{page_column, page_scaffold, page_title};
 use crate::ui::state::MixerView;
 
 /// Apple-Pro accent swatches offered when adding a custom WAV pad.
@@ -39,8 +38,8 @@ fn pad_source_label(pad: &SoundPad) -> String {
             .and_then(|n| n.to_str())
             .unwrap_or(path)
             .to_owned()
-    } else if let Some(synth) = &pad.builtin_synth {
-        format!("Built-in · {}", synth.replace('_', " "))
+    } else if pad.builtin_synth.is_some() {
+        "Built-in".to_owned()
     } else {
         "Unassigned".to_owned()
     }
@@ -57,45 +56,7 @@ impl MixerView {
             .items_center()
             .justify_between()
             .gap(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .size(px(38.0))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(RADIUS_CARD))
-                            .bg(p.accent_subtle)
-                            .child(icon(PAD_GRID, 20.0, p.accent)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_PAGE_TITLE))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Soundboard"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_CONTROL))
-                                    .text_color(p.text_secondary)
-                                    .child(format!(
-                                        "One-click audio pads routed to {}, {}, or any active output mix",
-                                        self.state.master.monitor_display_name(),
-                                        self.state.master.stream_display_name()
-                                    )),
-                            ),
-                    ),
-            )
+            .child(page_title("Soundboard"))
             .child(
                 div()
                     .flex()
@@ -106,9 +67,9 @@ impl MixerView {
                             "sb-add-toggle",
                             Some(PLUS),
                             if self.pad_form_open {
-                                "Close Form"
+                                "Close"
                             } else {
-                                "Add WAV Pad"
+                                "Add Pad"
                             },
                             &p,
                         )
@@ -123,25 +84,8 @@ impl MixerView {
                         })),
                     )
                     .child(
-                        div()
-                            .id("sb-stop-all")
-                            .flex_none()
-                            .h(px(30.0))
-                            .px(px(14.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .rounded(px(RADIUS_CONTROL))
-                            .bg(p.danger)
-                            .text_color(ink_on(p.danger))
-                            .text_size(px(TEXT_CONTROL))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .cursor_pointer()
-                            .hover(|s| s.opacity(0.9))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|view, _, _, cx| view.stop_soundboard(cx)))
-                            .child(icon(STOP_SQUARE, 13.0, ink_on(p.danger)))
-                            .child("Stop All"),
+                        button("sb-stop-all", Some(STOP_SQUARE), "Stop All", &p)
+                            .on_click(cx.listener(|view, _, _, cx| view.stop_soundboard(cx))),
                     ),
             );
 
@@ -160,19 +104,19 @@ impl MixerView {
                     div()
                         .text_size(px(TEXT_SECTION))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("No sound pads configured"),
+                        .child("No sound pads"),
                 )
                 .child(
                     div()
                         .text_size(px(TEXT_CONTROL))
                         .text_color(p.text_secondary)
-                        .child("Add a WAV file pad or restore the 6 built-in studio sounds."),
+                        .child("Add a WAV file, or bring back the six built-in sounds."),
                 )
                 .child(
                     button(
                         "sb-restore-starters",
                         Some(REFRESH),
-                        "Restore Starter Pads",
+                        "Restore Built-In Pads",
                         &p,
                     )
                     .on_click(cx.listener(|view, _, _, cx| view.restore_starter_pads(cx))),
@@ -246,7 +190,7 @@ impl MixerView {
                 div()
                     .text_size(px(TEXT_CONTROL))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("New WAV Sound Pad"),
+                    .child("New Pad"),
             )
             .child(
                 div()
@@ -267,7 +211,7 @@ impl MixerView {
                         "pad-path-input",
                         TextFieldId::PadPath,
                         &self.pad_path_draft,
-                        r"Full path to .wav file (Ctrl+V to paste)",
+                        "Path to a .wav file",
                         None,
                         self.focused_field == Some(TextFieldId::PadPath),
                         p,
@@ -360,11 +304,10 @@ impl MixerView {
             .rounded(px(RADIUS_CARD))
             .bg(p.bg_surface)
             .border_1()
-            .border_color(alpha(accent, 0.35))
+            .border_color(p.border_subtle)
             .overflow_hidden()
             .flex()
             .flex_col()
-            .child(div().h(px(4.0)).w_full().bg(accent))
             .child(
                 div()
                     .id(ElementId::Name(format!("pad-trigger-{}", pad.id).into()))
@@ -372,9 +315,8 @@ impl MixerView {
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    .bg(alpha(accent, 0.08))
                     .cursor_pointer()
-                    .hover(|s| s.bg(alpha(accent, 0.16)))
+                    .hover(|s| s.bg(p.bg_hover))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.trigger_sound_pad(&id_trig, cx);

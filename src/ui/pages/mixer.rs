@@ -206,7 +206,7 @@ impl MixerView {
                 div()
                     .text_size(px(TEXT_CONTROL))
                     .text_color(p.text_secondary)
-                    .child("Add a running app, audio device, or restore the studio layout."),
+                    .child("Add an app or device, or restore the default channels."),
             )
             .child(
                 div()
@@ -319,9 +319,9 @@ impl MixerView {
             || !diag.duplicate_loopback_channels.is_empty()
         {
             let msg = if !diag.output_loopback_conflicts.is_empty() {
-                "Routing conflict: a channel captures an active output bus, causing repeated audio."
+                "A channel captures one of your outputs, so sound repeats."
             } else {
-                "Duplicate loopback: multiple channels capture the same playback device."
+                "Two or more channels capture the same device, so sound plays twice."
             };
             let btn = button("diag-fix-overlap", Some(ROUTING), "Fix Overlap", p)
                 .h(px(24.0))
@@ -336,7 +336,7 @@ impl MixerView {
                 diag.recommended_system_sink_name,
             ) {
                 (Some(sink_id), Some(sink_name)) => {
-                    let lbl = format!("Isolate System -> {sink_name}");
+                    let lbl = format!("Move System Audio to {sink_name}");
                     button("diag-isolate-sys", Some(ROUTING), lbl, p)
                         .h(px(24.0))
                         .px(px(9.0))
@@ -355,13 +355,13 @@ impl MixerView {
             };
             (
                 true,
-                "System Audio overlaps with app channels on the same bus (double audio).",
+                "System Audio also carries apps that have their own channel, so you can hear them twice.",
                 Some(btn),
             )
         } else if diag.single_interface_mode && !diag.unisolated_app_channels.is_empty() {
             (
                 false,
-                "Single-interface mode: un-isolated apps stay off A1 (zero speaker doubling) while mixing to Stream/B1. Install VB-Cable or AudTato VAD for independent headphone faders.",
+                "App channels go only to your stream, so you don't hear them twice. For separate headphone volumes, install the free VB-Cable.",
                 None,
             )
         } else {
@@ -419,9 +419,9 @@ impl MixerView {
         }
         let vm = self.state.master.voicemeeter_mode;
         let msg = if vm {
-            "Quick start: Keep Voicemeeter / Wave Link installed (closed) for virtual audio separation. Manage buses in Routing or press F1 for the guide."
+            "Keep Voicemeeter or Wave Link installed, but closed. AudTato uses their audio devices."
         } else {
-            "Quick start: Click + Create channel or Auto-Separate Apps to give apps their own faders. Keep Voicemeeter / Wave Link installed (closed) for clean app separation."
+            "Give each app its own fader with Auto-Separate Apps. If you have Voicemeeter or Wave Link, keep it installed but closed."
         };
         let primary_btn = if vm {
             button("qs-routing", Some(ROUTING), "Routing", p)
@@ -707,11 +707,7 @@ impl MixerView {
         let discord_safe = self.state.master.discord_stream_safe;
         let discord_safe_toggle = toggle_pill(
             "mix-discord-safe",
-            if discord_safe {
-                "Discord Safe: ON"
-            } else {
-                "Discord Safe"
-            },
+            "Discord Safe",
             discord_safe,
             p.success,
             &p,

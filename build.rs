@@ -96,7 +96,7 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Chryypt\0"
             VALUE "ProductName", "AudTato\0"
-            VALUE "FileDescription", "AudTato — Studio Audio Mixer & Routing Engine\0"
+            VALUE "FileDescription", "AudTato\0"
             VALUE "LegalCopyright", "Copyright (c) 2026 Chryypt\0"
             VALUE "OriginalFilename", "audtato.exe\0"
             VALUE "InternalName", "audtato\0"

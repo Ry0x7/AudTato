@@ -30,8 +30,8 @@ use crate::system::vst_chains::VST_HOST_GUIDES;
 use crate::ui::components::controls::{button, primary_button, segmented, switch, ViewAction};
 use crate::ui::design::icons::{
     brand_mark, icon, ALERT_TRIANGLE, AUDIOPHILE_WAVE, BROADCAST, CHECK, CHEVRON_DOWN, DOWNLOAD,
-    FOLDER, GLOBE, HEADPHONES, HELP_CIRCLE, IEM_EARPHONE, MICROPHONE, REFRESH, ROUTING,
-    SHIELD_CHECK, SLIDERS, SPEAKERS_DUAL, WAVE,
+    FOLDER, GLOBE, HEADPHONES, HELP_CIRCLE, IEM_EARPHONE, MICROPHONE, REFRESH, SHIELD_CHECK,
+    SPEAKERS_DUAL,
 };
 use crate::ui::design::theme::{alpha, modal_shadows, opaque, specular_top_rim, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
@@ -48,9 +48,9 @@ pub(crate) const MICFX_MIX_NAME: &str = "MicFX";
 
 /// Mic channel extraction choices shown in Step 2 (universal `Stereo` default first).
 pub(crate) const MIC_INPUT_MODES: [(&str, InputChannelMode); 3] = [
-    ("Stereo (Default)", InputChannelMode::Stereo),
-    ("Left Only (Ch 1)", InputChannelMode::MonoLeft),
-    ("Right Only (Ch 2)", InputChannelMode::MonoRight),
+    ("Stereo", InputChannelMode::Stereo),
+    ("Left", InputChannelMode::MonoLeft),
+    ("Right", InputChannelMode::MonoRight),
 ];
 
 /// 1-click voice presets shown in Step 2.
@@ -156,9 +156,9 @@ impl TransitionPath {
 
     const fn blurb(self) -> &'static str {
         match self {
-            Self::WaveLink => "Grid mixer with Wave Charcoal theme. Brings your setup over.",
-            Self::Voicemeeter => "Console with A1-A5 / B1-B3 buses. Brings your setup over.",
-            Self::Fresh => "Start clean and pick either the Wave Link grid or Potato console.",
+            Self::WaveLink => "A grid of channels and mixes, in Wave Link's colors.",
+            Self::Voicemeeter => "A console with A1-A5 and B1-B3.",
+            Self::Fresh => "Start empty and pick either layout.",
         }
     }
 
@@ -475,9 +475,9 @@ impl MixerView {
         }
         let msg = match micfx_hint {
             Some(hint) => {
-                format!("You're all set. In Discord / OBS pick \"{hint}\" as your Input Device.")
+                format!("All set. In Discord or OBS, pick {hint} as your microphone.")
             }
-            None => "You're all set. Happy mixing.".to_owned(),
+            None => "All set.".to_owned(),
         };
         self.push_toast(msg, ToastKind::Success, cx);
     }
@@ -487,27 +487,17 @@ impl MixerView {
         let p = self.palette();
         let dark = self.is_dark();
 
-        let (step_icon, title, subtitle) = match wiz.step {
+        let (title, subtitle) = match wiz.step {
             0 => (
-                WAVE,
                 "Welcome to AudTato",
-                "Let's get your headphones, mic, and apps wired up in under a minute.",
+                "Four short steps. You can change all of it later.",
             ),
-            1 => (
-                HEADPHONES,
-                "Where Do You Listen?",
-                "Pick your real headphones, IEMs, or speakers (not a virtual cable). My Mix plays here.",
-            ),
+            1 => ("Where do you listen?", "My Mix plays here."),
             2 => (
-                MICROPHONE,
-                "Microphone & Optional Extras",
-                "Pick your real mic and a voice preset. VST import and Discord MicFX below are optional.",
+                "Your microphone",
+                "Pick your mic and how you want to sound.",
             ),
-            _ => (
-                CHECK,
-                "Review & Start Mixing",
-                "Everything at a glance. Change any of it later in Settings or Routing.",
-            ),
+            _ => ("Ready", "This is your setup."),
         };
 
         let dots = (0..=LAST_STEP).fold(div().flex().items_center().gap(px(6.0)), |row, idx| {
@@ -532,19 +522,7 @@ impl MixerView {
                     .flex()
                     .items_center()
                     .gap(px(12.0))
-                    .child(if wiz.step == 0 {
-                        brand_mark(48.0, &p)
-                    } else {
-                        div()
-                            .size(px(40.0))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(10.0))
-                            .bg(alpha(p.accent, 0.16))
-                            .child(icon(step_icon, 20.0, p.accent))
-                    })
+                    .when(wiz.step == 0, |d| d.child(brand_mark(48.0, &p)))
                     .child(
                         div()
                             .flex()
@@ -707,42 +685,29 @@ impl MixerView {
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .child(section_label("How AudTato works", p))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(8.0))
-                    .child(explainer_mini_card(
-                        SLIDERS,
-                        "Channels",
-                        "Each app (Discord, Spotify, Games) and your mic gets its own volume slider.",
-                        p,
-                    ))
-                    .child(explainer_mini_card(
-                        HEADPHONES,
-                        "My Mix & Stream",
-                        "My Mix goes to your headphones. Stream Mix goes to OBS or recordings.",
-                        p,
-                    ))
-                    .child(explainer_mini_card(
-                        ROUTING,
-                        "App Separation",
-                        "Virtual audio sinks keep apps separate so nothing plays twice.",
-                        p,
-                    )),
-            );
+            .child(section_label("How it works", p))
+            .child(explainer_line(
+                "Channels",
+                "Each app and your mic gets its own volume.",
+                p,
+            ))
+            .child(explainer_line(
+                "Two mixes",
+                "My Mix is what you hear. Stream Mix is what OBS and recordings get.",
+                p,
+            ));
 
         let keep_virtual_banner = if should_show_keep_virtual_audio_warning(wiz.path, &self.devices)
         {
             warning_callout(
-                "Important: Keep Voicemeeter / Wave Link installed",
-                "Do not uninstall them. Just close the old app and turn off its auto-start. AudTato reuses their virtual audio devices to separate your apps cleanly with zero echo. Only uninstall them if you install free VB-Cable instead.",
+                "Keep Voicemeeter or Wave Link installed",
+                "Close it and turn off its start with Windows, but don't uninstall it. AudTato uses its audio devices to keep your apps apart. The free VB-Cable can replace them.",
                 p,
             )
         } else {
             note(
                 SHIELD_CHECK,
-                "Using Voicemeeter or Wave Link? Do not uninstall them. Just close them so AudTato can reuse their virtual audio devices for clean app separation.",
+                "If you have Voicemeeter or Wave Link, keep it installed but closed. AudTato can use its audio devices.",
                 p,
             )
         };
@@ -766,41 +731,29 @@ impl MixerView {
         let mut options = div().flex_none().flex().flex_col().gap(px(10.0));
         match wiz.path {
             TransitionPath::WaveLink => {
-                options = options
-                    .child(note(
-                        SHIELD_CHECK,
-                        "Familiar on day one: grid mixer + Wave Charcoal theme. Keep Wave Link installed (closed) so AudTato reuses its virtual devices for per-app separation.",
+                options = options.child(setup_file_row(p, cx)).child(labeled_row(
+                    "Separate running apps",
+                    Some("Gives each app that's playing its own channel when you finish."),
+                    switch(
+                        "wiz-auto-sep-sw",
+                        wiz.auto_separate_apps,
+                        p.accent,
                         p,
-                    ))
-                    .child(setup_file_row(p, cx))
-                    .child(labeled_row(
-                        "Auto-separate running apps on finish",
-                        Some("Assigns active apps (Discord, Spotify, Browser, Games) to separate channels."),
-                        switch(
-                            "wiz-auto-sep-sw",
-                            wiz.auto_separate_apps,
-                            p.accent,
-                            p,
-                            cx,
-                            |v, cx| {
-                                v.update_wizard(cx, |w| {
-                                    w.auto_separate_apps = !w.auto_separate_apps;
-                                });
-                            },
-                        ),
-                        p,
-                    ));
+                        cx,
+                        |v, cx| {
+                            v.update_wizard(cx, |w| {
+                                w.auto_separate_apps = !w.auto_separate_apps;
+                            });
+                        },
+                    ),
+                    p,
+                ));
             }
             TransitionPath::Voicemeeter => {
                 options = options
-                    .child(note(
-                        SLIDERS,
-                        "One console with your strips and A1-A5 / B1-B3 buses. Bring your own Voicemeeter setup over, or start from the ready-made Potato layout below.",
-                        p,
-                    ))
                     .child(labeled_row(
-                        "Load Voicemeeter Potato Layout (A1-A5 / B1-B3)",
-                        Some("6 console strips (3 Hardware + 3 Virtual) with independent A1-A5 & B1-B3 buses."),
+                        "Load the Potato layout",
+                        Some("Six channels with A1-A5 and B1-B3."),
                         switch(
                             "wiz-vm-potato-sw",
                             wiz.load_voicemeeter_potato,
@@ -822,8 +775,8 @@ impl MixerView {
                     Rc::new(move |v, cx| v.update_wizard(cx, |w| w.mixer_layout = layout))
                 };
                 options = options.child(labeled_row(
-                    "Workspace Mode",
-                    Some("Wave Link shows every channel against every mix; Potato uses a 1-screen 8-bus console."),
+                    "Mixer layout",
+                    Some("Wave Link is a grid of channels and mixes. Potato is a console."),
                     segmented(
                         "wiz-layout",
                         vec![
@@ -886,13 +839,13 @@ impl MixerView {
         });
 
         let mode_row = labeled_row(
-            "Output Setup",
+            "Play on",
             None,
             segmented(
                 "wiz-out-mode",
                 vec![
-                    ("Single Output".into(), !wiz.dual_output, single_act),
-                    ("Headset / IEM + Speakers".into(), wiz.dual_output, dual_act),
+                    ("One device".into(), !wiz.dual_output, single_act),
+                    ("Headset and speakers".into(), wiz.dual_output, dual_act),
                 ],
                 p,
                 cx,
@@ -905,8 +858,8 @@ impl MixerView {
         };
         let listen_row = wiz.dual_output.then(|| {
             labeled_row(
-                "Listen On",
-                Some("Switch anytime with Ctrl+Shift+O or in Settings."),
+                "Listen on",
+                Some("Ctrl+Shift+O switches later."),
                 segmented(
                     "wiz-dual-mode",
                     vec![
@@ -936,11 +889,11 @@ impl MixerView {
         // When Dual Output is active, show 2 clickable slot summary pills (Primary Headset/IEM | Secondary Speakers)
         let dual_slots = wiz.dual_output.then(|| {
             let primary_name =
-                device_display_name(wiz.output_device_id.as_deref(), &outputs, "System Default");
+                device_display_name(wiz.output_device_id.as_deref(), &outputs, "Windows default");
             let secondary_name = device_display_name(
                 wiz.secondary_output_device_id.as_deref(),
                 &outputs,
-                "Pick Speakers below",
+                "Pick speakers below",
             );
             let slot_pill = |id: &'static str,
                              glyph: IconName,
@@ -1003,7 +956,7 @@ impl MixerView {
                     slot_pill(
                         "wiz-slot-pri",
                         IEM_EARPHONE,
-                        "1. Primary · Headset / IEM",
+                        "Headset",
                         primary_name,
                         !wiz.picking_secondary,
                     )
@@ -1018,7 +971,7 @@ impl MixerView {
                     slot_pill(
                         "wiz-slot-sec",
                         SPEAKERS_DUAL,
-                        "2. Secondary · Speakers",
+                        "Speakers",
                         secondary_name,
                         wiz.picking_secondary,
                     )
@@ -1065,8 +1018,8 @@ impl MixerView {
                 device_option_row(
                     "wiz-out-default",
                     row_icon,
-                    "System Default Output",
-                    Some("Follows your Windows default playback device"),
+                    "Windows default",
+                    Some("Follows what Windows plays on"),
                     active_target_id.is_none(),
                     p,
                 )
@@ -1080,12 +1033,12 @@ impl MixerView {
         }
 
         if !physical.is_empty() {
-            list = list.child(section_label("Physical Headphones, DACs & Speakers", p));
+            list = list.child(section_label("Headphones and speakers", p));
             for (idx, dev) in physical.iter().enumerate() {
                 let dev_id = dev.id.clone();
                 let selected = active_target_id == Some(dev_id.as_str());
                 let meta = if dev.is_default {
-                    Some("Windows default · Physical")
+                    Some("Windows default right now")
                 } else {
                     Some("Physical output")
                 };
@@ -1113,7 +1066,7 @@ impl MixerView {
         }
 
         if !virtuals.is_empty() {
-            list = list.child(section_label("Virtual Endpoints", p));
+            list = list.child(section_label("Virtual devices", p));
             for (idx, dev) in virtuals.iter().enumerate() {
                 let dev_id = dev.id.clone();
                 let selected = active_target_id == Some(dev_id.as_str());
@@ -1146,7 +1099,7 @@ impl MixerView {
         let virtual_default_note = default_is_virtual.then(|| {
             note(
                 SHIELD_CHECK,
-                "Physical headphones and speakers are listed first so AudTato sends your mix to real hardware, not back into a virtual device.",
+                "Windows plays into a virtual device right now. Pick your real headphones or speakers.",
                 p,
             )
         });
@@ -1198,7 +1151,7 @@ impl MixerView {
                         div()
                             .text_size(px(TEXT_CAPTION))
                             .text_color(p.text_secondary)
-                            .child("Bit-transparent 0 dB listening: skips extra effects on music channels and prefers 48/96 kHz playback."),
+                            .child("Plays music channels without effects, at 48 or 96 kHz where your device allows it."),
                     ),
             )
             .child(switch(
@@ -1255,8 +1208,8 @@ impl MixerView {
                 device_option_row(
                     "wiz-mic-default",
                     MICROPHONE,
-                    "System Default Microphone",
-                    Some("Follows your Windows default recording device"),
+                    "Windows default",
+                    Some("Follows the mic Windows uses"),
                     wiz.mic_device_id.is_none(),
                     p,
                 )
@@ -1270,14 +1223,14 @@ impl MixerView {
             );
 
         if !physical.is_empty() {
-            mic_list = mic_list.child(section_label("Physical Microphones & Audio Interfaces", p));
+            mic_list = mic_list.child(section_label("Microphones", p));
             for (idx, dev) in physical.iter().enumerate() {
                 let dev_id = dev.id.clone();
                 let dev_name = dev.name.clone();
                 let dev_ch = dev.channels;
                 let selected = wiz.mic_device_id.as_deref() == Some(dev_id.as_str());
                 let meta = if dev.is_default {
-                    Some("Windows default · Physical")
+                    Some("Windows default right now")
                 } else {
                     Some("Physical input")
                 };
@@ -1305,7 +1258,7 @@ impl MixerView {
         }
 
         if !virtuals.is_empty() {
-            mic_list = mic_list.child(section_label("Virtual Endpoints", p));
+            mic_list = mic_list.child(section_label("Virtual devices", p));
             for (idx, dev) in virtuals.iter().enumerate() {
                 let dev_id = dev.id.clone();
                 let dev_name = dev.name.clone();
@@ -1338,8 +1291,8 @@ impl MixerView {
             Rc::new(move |v, cx| v.update_wizard(cx, |w| w.mic_input_mode = mode))
         };
         let xlr_row = labeled_row(
-            "Mic Input Mode",
-            Some("Use Stereo for USB or headset mics. Pick Left or Right only if a 2-channel XLR interface plays in one ear."),
+            "Mic input",
+            Some("Most mics use Stereo. If your audio interface plays in one ear, pick a side."),
             segmented(
                 "wiz-xlr-mode",
                 MIC_INPUT_MODES
@@ -1362,7 +1315,7 @@ impl MixerView {
             .flex_col()
             .items_start()
             .gap(px(6.0))
-            .child(section_label("Voice Preset", p))
+            .child(section_label("Voice", p))
             .child(segmented(
                 "wiz-voice-preset",
                 VOICE_PRESETS
@@ -1413,7 +1366,7 @@ impl MixerView {
         }
         actions = actions
             .child(
-                button("wiz-import-vst-chain", Some(FOLDER), "Browse file...", p).on_click(
+                button("wiz-import-vst-chain", Some(FOLDER), "Choose a file…", p).on_click(
                     cx.listener(|view, _, _, cx| {
                         if let Some(id) = view.mic_or_first_channel_id() {
                             view.pick_and_import_vst_chain(id, cx);
@@ -1429,7 +1382,7 @@ impl MixerView {
                     } else {
                         HELP_CIRCLE
                     }),
-                    "Where do I get this file?",
+                    "Where's the file?",
                     p,
                 )
                 .on_click(cx.listener(|v, _, _, cx| {
@@ -1457,7 +1410,7 @@ impl MixerView {
                             .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
-                            .child("Migrate Mic VST Plugins"),
+                            .child("Bring your mic plugins"),
                     )
                     .child(
                         div()
@@ -1477,7 +1430,7 @@ impl MixerView {
                 div()
                     .text_size(px(TEXT_CAPTION))
                     .text_color(p.text_secondary)
-                    .child("Skip this if you do not use external VST plugins. AudTato's Voice Presets above already handle noise removal and EQ."),
+                    .child("From Wave Link 2, Cantabile or Light Host."),
             )
             .child(actions)
             .when(wiz.vst_guide_expanded, |d| d.child(vst_host_guide_box(p)))
@@ -1530,7 +1483,7 @@ impl MixerView {
                         .flex()
                         .items_center()
                         .gap(px(10.0))
-                        .child(title("Auto-create MicFX for Discord / OBS"))
+                        .child(title("Send your mic to Discord and OBS"))
                         .child(switch(
                             "wiz-micfx-sw",
                             wiz.setup_micfx,
@@ -1541,26 +1494,31 @@ impl MixerView {
                         )),
                 )
                 .when(wiz.setup_micfx, |d| {
-                    d.child(caption(format!("1. AudTato MicFX -> {}", sink.name)))
-                        .child(caption(format!("2. Discord Input Device -> {hint}")))
+                    d.child(caption(format!(
+                        "AudTato sends your mic with its effects to {}.",
+                        sink.name
+                    )))
+                    .child(caption(format!(
+                        "In Discord or OBS, pick {hint} as your microphone."
+                    )))
                 })
                 .child(
                     div()
                         .text_size(px(TEXT_CAPTION))
                         .text_color(p.text_muted)
-                        .child("1 VB-Cable is all you need. Playback apps use Windows Process Loopback, and only your mic goes to MicFX so friends never hear echo."),
+                        .child("Only your mic goes there, so friends don't hear themselves."),
                 )
             }
             None => {
                 let elgato = self.devices.iter().any(|d| d.is_elgato_virtual);
-                card.child(title("Easy Discord / OBS MicFX"))
+                card.child(title("Send your mic to Discord and OBS"))
                     .child(caption(
-                        "No two-way loopback cable found yet. Install the free VB-Cable, then click Refresh Devices. 1 VB-Cable is all you need."
+                        "This needs a virtual cable. Install the free VB-Cable, then click Refresh."
                             .to_owned(),
                     ))
                     .when(elgato, |d| {
                         d.child(caption(
-                            "Keep Wave Link installed (closed) for per-app separation. Elgato devices are one-way without Wave Link running, so for Discord/OBS MicFX install 1 free VB-Cable and click Refresh Devices."
+                            "Wave Link's own devices can't do this while Wave Link is closed."
                                 .to_owned(),
                         ))
                     })
@@ -1574,13 +1532,13 @@ impl MixerView {
                                 button(
                                     "wiz-get-vbcable",
                                     Some(GLOBE),
-                                    "Get Free VB-Cable (0% CPU, WHQL)",
+                                    "Get VB-Cable",
                                     p,
                                 )
                                 .on_click(cx.listener(|v, _, _, cx| v.open_vb_cable_page(cx))),
                             )
                             .child(
-                                button("wiz-refresh-dev", Some(REFRESH), "Refresh Devices", p)
+                                button("wiz-refresh-dev", Some(REFRESH), "Refresh", p)
                                     .on_click(cx.listener(|v, _, _, cx| v.refresh_devices(cx))),
                             ),
                     )
@@ -1595,21 +1553,21 @@ impl MixerView {
 
         let path = match wiz.path {
             TransitionPath::WaveLink => {
-                let mut summary = "Wave Link · Wave Charcoal theme".to_owned();
+                let mut summary = "Wave Link".to_owned();
                 if wiz.auto_separate_apps {
-                    summary.push_str(" · Auto-Separate Apps");
+                    summary.push_str(", running apps separated");
                 }
                 summary
             }
             TransitionPath::Voicemeeter => {
-                let mut summary = "Voicemeeter Potato · 1-screen Console".to_owned();
+                let mut summary = "Potato".to_owned();
                 if wiz.load_voicemeeter_potato {
-                    summary.push_str(" · A1-A5 / B1-B3");
+                    summary.push_str(" with the ready-made layout");
                 }
                 summary
             }
             TransitionPath::Fresh => format!(
-                "Fresh · {}",
+                "{}",
                 if wiz.mixer_layout == MixerLayout::Matrix {
                     "Wave Link"
                 } else {
@@ -1619,7 +1577,7 @@ impl MixerView {
         };
 
         let primary =
-            device_display_name(wiz.output_device_id.as_deref(), &outputs, "System Default");
+            device_display_name(wiz.output_device_id.as_deref(), &outputs, "Windows default");
         let mut out = if wiz.dual_output {
             let secondary = device_display_name(
                 wiz.secondary_output_device_id.as_deref(),
@@ -1631,17 +1589,17 @@ impl MixerView {
                 DualOutputMode::Secondary => "Speakers",
                 DualOutputMode::Both => "Both",
             };
-            format!("{primary} + {secondary} · listening on {listen}")
+            format!("{primary} and {secondary}. Listening on: {listen}")
         } else {
             primary
         };
         if wiz.audiophile_mode {
-            out.push_str(" · Audiophile");
+            out.push_str(", Audiophile Mode");
         }
 
         let mic = format!(
             "{} · {} · {}",
-            device_display_name(wiz.mic_device_id.as_deref(), &inputs, "System Default"),
+            device_display_name(wiz.mic_device_id.as_deref(), &inputs, "Windows default"),
             MIC_INPUT_MODES
                 .iter()
                 .find(|(_, m)| *m == wiz.mic_input_mode)
@@ -1655,15 +1613,16 @@ impl MixerView {
         let summary = detect_virtual_sink_summary(&self.devices);
         let micfx = match (&summary.recommended_discord_output, wiz.setup_micfx) {
             (Some((sink, _)), true) => format!(
-                "MicFX → {} · Discord input: {}",
+                "Goes to {}. In Discord, pick {}",
                 sink.name,
                 summary
                     .discord_capture_hint()
                     .unwrap_or_else(|| sink.name.clone())
             ),
-            (Some(_), false) => "Off. Set it up anytime from Routing.".to_owned(),
-            (None, _) => "Not set up. No two-way loopback cable found (get VB-Cable from Routing)."
-                .to_owned(),
+            (Some(_), false) => "Off. You can turn it on in Routing.".to_owned(),
+            (None, _) => {
+                "Off. It needs the free VB-Cable, which you can get from Routing.".to_owned()
+            }
         };
 
         let next_steps = div()
@@ -1681,35 +1640,35 @@ impl MixerView {
                     .text_size(px(TEXT_CONTROL))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_primary)
-                    .child("What to do right after clicking Start Mixing"),
+                    .child("What to do next"),
             )
             .child(
                 div()
                     .text_size(px(TEXT_CAPTION))
                     .text_color(p.text_secondary)
-                    .child("1. Close Wave Link or Voicemeeter if running (keep them installed for virtual audio)."),
+                    .child("1. Close Wave Link or Voicemeeter, but keep it installed."),
             )
             .child(
                 div()
                     .text_size(px(TEXT_CAPTION))
                     .text_color(p.text_secondary)
-                    .child("2. Use + Create channel or Routing -> Auto-Separate Apps to give running apps their own faders."),
+                    .child("2. Click Create channel, or Auto-Separate Apps in Routing, to give your apps their own faders."),
             )
             .child(
                 div()
                     .text_size(px(TEXT_CAPTION))
                     .text_color(p.text_secondary)
-                    .child("3. Press F1 anytime for the guide or to re-run this Setup Wizard."),
+                    .child("3. Press F1 for the guide. It can also open this setup again."),
             );
 
         div()
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(review_row(WAVE, "Transition Path", path, p))
-            .child(review_row(SPEAKERS_DUAL, "Outputs", out, p))
-            .child(review_row(MICROPHONE, "Microphone", mic, p))
-            .child(review_row(BROADCAST, "Discord MicFX", micfx, p))
+            .child(review_row("Layout", path, p))
+            .child(review_row("Outputs", out, p))
+            .child(review_row("Microphone", mic, p))
+            .child(review_row("Mic in Discord and OBS", micfx, p))
             .child(next_steps)
     }
 }
@@ -1752,7 +1711,7 @@ fn labeled_row(
 fn setup_file_row(p: &Palette, cx: &mut Context<MixerView>) -> Div {
     labeled_row(
         "Bring a setup file over",
-        Some("A Voicemeeter .xml or Wave Link 3's Settings.json. You see what comes over first."),
+        Some("Voicemeeter's .xml or Wave Link 3's Settings.json."),
         button("wiz-setup-file", Some(FOLDER), "Choose a file…", p)
             .on_click(cx.listener(|v, _, _, cx| v.pick_setup_file(cx))),
         p,
@@ -1819,45 +1778,22 @@ fn warning_callout(title: &'static str, body: &'static str, p: &Palette) -> Div 
         )
 }
 
-/// Compact 3-up explainer card for Step 0 ("How AudTato works").
-fn explainer_mini_card(
-    glyph: IconName,
-    title: &'static str,
-    body: &'static str,
-    p: &Palette,
-) -> Div {
+/// One "How it works" line: bold term, then its meaning.
+fn explainer_line(title: &'static str, body: &'static str, p: &Palette) -> Div {
     div()
-        .flex_1()
-        .min_w(px(0.0))
-        .p(px(10.0))
-        .rounded(px(RADIUS_CONTROL))
-        .bg(p.bg_inset)
-        .border_1()
-        .border_color(p.border_subtle)
+        .px(px(4.0))
         .flex()
-        .flex_col()
-        .gap(px(4.0))
+        .gap(px(10.0))
+        .text_size(px(TEXT_CONTROL))
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(icon(glyph, 13.0, p.accent))
-                .child(
-                    div()
-                        .text_size(px(TEXT_CAPTION))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_primary)
-                        .child(title),
-                ),
+                .w(px(76.0))
+                .flex_none()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_primary)
+                .child(title),
         )
-        .child(
-            div()
-                .text_size(px(10.5))
-                .line_height(px(14.5))
-                .text_color(p.text_secondary)
-                .child(body),
-        )
+        .child(div().text_color(p.text_secondary).child(body))
 }
 
 /// Expandable guide box showing exact Windows paths and file types for VST chain imports.
@@ -1909,50 +1845,30 @@ pub(crate) fn vst_host_guide_box(p: &Palette) -> Div {
     box_el
 }
 
-/// Review summary line: glyph badge, label, chosen value.
-fn review_row(glyph: IconName, label: &'static str, value: String, p: &Palette) -> Div {
+/// Review summary line: label, chosen value.
+fn review_row(label: &'static str, value: String, p: &Palette) -> Div {
     div()
         .flex_none()
-        .px(px(12.0))
-        .py(px(10.0))
-        .rounded(px(RADIUS_CARD))
-        .bg(p.bg_elevated)
-        .border_1()
-        .border_color(p.border_subtle)
+        .px(px(4.0))
+        .py(px(8.0))
         .flex()
-        .items_center()
         .gap(px(12.0))
+        .border_b_1()
+        .border_color(p.border_subtle)
+        .text_size(px(TEXT_CONTROL))
         .child(
             div()
-                .size(px(30.0))
+                .w(px(150.0))
                 .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(RADIUS_CONTROL))
-                .bg(alpha(p.accent, 0.14))
-                .child(icon(glyph, 15.0, p.accent)),
+                .text_color(p.text_muted)
+                .child(label),
         )
         .child(
             div()
                 .flex_1()
                 .min_w(px(0.0))
-                .flex()
-                .flex_col()
-                .gap(px(1.0))
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_muted)
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .text_size(px(TEXT_CONTROL))
-                        .text_color(p.text_primary)
-                        .child(value),
-                ),
+                .text_color(p.text_primary)
+                .child(value),
         )
 }
 

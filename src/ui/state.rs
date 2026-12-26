@@ -1124,7 +1124,7 @@ impl MixerView {
                     flush_mixer_state(&view.service, &default_state_path());
                     view.sync_from_service(cx);
                     let mut msg = format!(
-                        "Imported {} plugin(s) from {} onto {}",
+                        "Imported plugins: {} from {}, now on {}",
                         summary.matched_plugins.len(),
                         summary.source_host,
                         summary.channel_name
@@ -1147,7 +1147,7 @@ impl MixerView {
                     view.push_toast(msg, kind, cx);
                 }
                 Err(err) => view.push_toast(
-                    format!("VST chain import failed: {err}"),
+                    format!("Couldn't import the plugins: {err}"),
                     ToastKind::Error,
                     cx,
                 ),
@@ -1167,7 +1167,7 @@ impl MixerView {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Select Cantabile / Wave Link / Light Host plugin chain".into()),
+            prompt: Some("Choose a Wave Link, Cantabile or Light Host file".into()),
         });
         cx.spawn(async move |this, cx| match rx.await {
             Ok(Ok(Some(mut paths))) => {
@@ -1247,7 +1247,7 @@ impl MixerView {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Select AudTato / AudLink Backup, settings.json, or state.json".into()),
+            prompt: Some("Choose an AudTato or AudLink backup".into()),
         });
         cx.spawn(async move |this, cx| match rx.await {
             Ok(Ok(Some(mut paths))) => {
@@ -1277,7 +1277,7 @@ impl MixerView {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Select AudLink, Audiorist, or AudTato Data Folder".into()),
+            prompt: Some("Choose an AudLink, Audiorist or AudTato folder".into()),
         });
         cx.spawn(async move |this, cx| match rx.await {
             Ok(Ok(Some(mut paths))) => {
@@ -1515,7 +1515,7 @@ impl MixerView {
         match self.service.list_devices() {
             Ok(devices) => {
                 self.devices = devices;
-                self.push_toast("Audio devices refreshed", ToastKind::Info, cx);
+                self.push_toast("Devices refreshed", ToastKind::Info, cx);
             }
             Err(err) => self.push_toast(err.to_string(), ToastKind::Error, cx),
         }
@@ -1866,11 +1866,7 @@ impl MixerView {
                 view.scanning_plugins = false;
                 let count = found.len();
                 view.plugin_catalog = Some(found);
-                view.push_toast(
-                    format!("Plugin scan complete · {count} plugin(s) ready"),
-                    ToastKind::Success,
-                    cx,
-                );
+                view.push_toast(format!("Plugins found: {count}"), ToastKind::Success, cx);
                 cx.notify();
             });
         })
@@ -1904,8 +1900,8 @@ impl MixerView {
                 AudioSource::Application {
                     isolated_device_name: Some(sink),
                     ..
-                } => format!("Added {} · Isolated on {}", created.name, sink),
-                _ => format!("Added {} · Process Loopback", created.name),
+                } => format!("Added {} on {}", created.name, sink),
+                _ => format!("Added {}", created.name),
             };
             self.push_toast(msg, ToastKind::Success, cx);
         }
@@ -1951,7 +1947,7 @@ impl MixerView {
     pub(crate) fn commit_channel_rename(&mut self, id: ChannelId, cx: &mut Context<Self>) {
         let name = self.rename_draft.trim().to_owned();
         if name.is_empty() {
-            self.push_toast("Channel name must not be empty", ToastKind::Error, cx);
+            self.push_toast("Type a name first", ToastKind::Error, cx);
             return;
         }
         let res = self.service.rename_channel(id, &name);
@@ -2746,7 +2742,7 @@ impl MixerView {
     ) {
         let name = self.rename_draft.trim().to_owned();
         if name.is_empty() {
-            self.push_toast("Mix name must not be empty", ToastKind::Error, cx);
+            self.push_toast("Type a name first", ToastKind::Error, cx);
             return;
         }
         let ok = match target {
@@ -2863,7 +2859,7 @@ impl MixerView {
     pub(crate) fn delete_custom_mix(&mut self, id: MixId, cx: &mut Context<Self>) {
         let res = self.service.delete_mix(id);
         if self.commit(res, cx).is_some() {
-            self.push_toast("Custom mix removed", ToastKind::Info, cx);
+            self.push_toast("Mix removed", ToastKind::Info, cx);
         }
     }
 
@@ -2931,9 +2927,9 @@ impl MixerView {
         if self.commit(res, cx).is_some() {
             let msg = match capture_hint {
                 Some(hint) => format!(
-                    "Stream Mix routed to {device_name} — select \"{hint}\" as Input Device in Discord or OBS."
+                    "Stream Mix goes to {device_name}. Pick {hint} as the microphone in Discord or OBS."
                 ),
-                None => format!("Stream Mix routed to {device_name}."),
+                None => format!("Stream Mix goes to {device_name}."),
             };
             self.push_toast(msg, ToastKind::Success, cx);
         }
@@ -2962,12 +2958,12 @@ impl MixerView {
 
         match res {
             Ok(_) => self.push_toast(
-                "Opened vb-audio.com/Cable/ — install VB-Cable, then click Refresh Devices.",
+                "Install VB-Cable from the page that opened, then click Refresh.",
                 ToastKind::Info,
                 cx,
             ),
             Err(err) => self.push_toast(
-                format!("Couldn't open VB-Cable download page: {err}"),
+                format!("Couldn't open the VB-Cable page: {err}"),
                 ToastKind::Error,
                 cx,
             ),
@@ -2983,7 +2979,7 @@ impl MixerView {
         self.popover = None;
         self.save_user_settings();
         self.push_toast(
-            format!("Opened {platform} in your browser. Thank you for supporting AudTato!"),
+            format!("{platform} opened in your browser. Thank you!"),
             ToastKind::Info,
             cx,
         );
@@ -3049,7 +3045,7 @@ impl MixerView {
     ) {
         let Some(my_mix) = my_mix_target_for_isolation(&self.devices, &self.state, &sink_id) else {
             self.push_toast(
-                "Pick your headphones/speakers for My Mix first before isolating System Audio.",
+                "Pick headphones or speakers for My Mix first.",
                 ToastKind::Error,
                 cx,
             );
@@ -3070,9 +3066,7 @@ impl MixerView {
         self.set_windows_default_output(sink_id, cx, move |view, cx| {
             view.route_system_audio_to_my_mix(cx);
             view.push_toast(
-                format!(
-                    "System Audio isolated via {sink_name}. Isolated apps like Discord won't echo."
-                ),
+                format!("System Audio moved to {sink_name}."),
                 ToastKind::Success,
                 cx,
             );
@@ -3085,7 +3079,7 @@ impl MixerView {
             .map(|d| (d.id.clone(), d.name.clone()))
         else {
             self.push_toast(
-                "No physical speakers or headphones found to restore as the Windows default.",
+                "No speakers or headphones found to switch back to.",
                 ToastKind::Error,
                 cx,
             );
@@ -3093,7 +3087,7 @@ impl MixerView {
         };
         self.set_windows_default_output(id, cx, move |view, cx| {
             view.push_toast(
-                format!("Windows default output restored to {name}."),
+                format!("Windows plays into {name} again."),
                 ToastKind::Info,
                 cx,
             );
@@ -3600,32 +3594,32 @@ impl MixerView {
                             let text =
                                 if summary.isolated_count > 0 && summary.unisolated_count == 0 {
                                     format!(
-                                        "Separated {total} app{} · {} isolated",
+                                        "Separated {total} app{}, {} on their own device",
                                         if total == 1 { "" } else { "s" },
                                         summary.isolated_count
                                     )
                                 } else if summary.isolated_count > 0 {
                                     format!(
-                                    "Separated {total} app{} · {} isolated, {} stream-safe off A1",
+                                    "Separated {total} app{}: {} on their own device, {} only on your stream",
                                     if total == 1 { "" } else { "s" },
                                     summary.isolated_count,
                                     summary.unisolated_count
                                 )
                                 } else {
                                     format!(
-                                        "Separated {total} app{} (Stream-safe off A1)",
+                                        "Separated {total} app{}. They go only to your stream for now.",
                                         if total == 1 { "" } else { "s" }
                                     )
                                 };
                             (text, ToastKind::Success)
                         } else if summary.skipped_already_bound > 0 {
                             (
-                                "All running apps already separated".to_owned(),
+                                "Every running app already has a channel".to_owned(),
                                 ToastKind::Info,
                             )
                         } else {
                             (
-                                "No active audio apps found to separate".to_owned(),
+                                "No apps are playing sound right now".to_owned(),
                                 ToastKind::Info,
                             )
                         };
@@ -3634,7 +3628,7 @@ impl MixerView {
                     }
                     Err(err) => {
                         view.push_toast(
-                            format!("Auto-separate failed: {err}"),
+                            format!("Couldn't separate the apps: {err}"),
                             ToastKind::Error,
                             cx,
                         );
@@ -3692,7 +3686,7 @@ impl MixerView {
                     flush_mixer_state(&view.service, &state_path);
                     view.sync_from_service(cx);
                     view.push_toast(
-                        "Voicemeeter Potato layout loaded (A1-A5 / B1-B3); previous mix backed up",
+                        "Potato layout loaded. Your old mix is in your profiles.",
                         ToastKind::Success,
                         cx,
                     );
@@ -3701,7 +3695,7 @@ impl MixerView {
                 }
                 Err(err) => {
                     view.push_toast(
-                        format!("Voicemeeter Potato preset failed: {err}"),
+                        format!("Couldn't load the Potato layout: {err}"),
                         ToastKind::Error,
                         cx,
                     );
@@ -3733,9 +3727,9 @@ impl MixerView {
         self.save_user_settings();
         self.push_toast(
             if enabled {
-                "Low-Resource / Eco Laptop Mode on · 15 Hz meters, spectrum FFT off"
+                "Low-Power Mode on"
             } else {
-                "Low-Resource / Eco Laptop Mode off · full 60 Hz meters & spectrum"
+                "Low-Power Mode off"
             },
             ToastKind::Info,
             cx,
@@ -3759,24 +3753,21 @@ impl MixerView {
         }
         match self.service.fix_routing_conflicts() {
             Ok(0) => {
-                self.push_toast("No active routing conflicts found", ToastKind::Info, cx);
+                self.push_toast("Nothing overlaps", ToastKind::Info, cx);
             }
             Ok(fixes) => {
                 self.diagnostic_banner_dismissed = false;
                 flush_mixer_state(&self.service, &default_state_path());
                 self.sync_from_service(cx);
                 self.push_toast(
-                    format!(
-                        "Resolved {fixes} routing overlap{}",
-                        if fixes == 1 { "" } else { "s" }
-                    ),
+                    format!("Fixed {fixes} overlap{}", if fixes == 1 { "" } else { "s" }),
                     ToastKind::Success,
                     cx,
                 );
             }
             Err(err) => {
                 self.push_toast(
-                    format!("Couldn't fix routing conflicts: {err}"),
+                    format!("Couldn't fix the overlap: {err}"),
                     ToastKind::Error,
                     cx,
                 );
@@ -3792,19 +3783,18 @@ impl MixerView {
                 self.engine_status = self.service.engine_status();
                 self.sync_from_service(cx);
                 let msg = if !summary.enabled {
-                    "Discord Stream Safe turned off".to_owned()
+                    "Discord Safe off".to_owned()
                 } else if summary.exclusive_monitor_active {
-                    "Discord Safe ON · Exclusive Monitor prevents screen-share voice & game feedback"
-                        .to_owned()
+                    "Discord Safe on".to_owned()
                 } else {
-                    "Discord Safe ON · Shared Direct Passthrough keeps voice & games feedback-free"
+                    "Discord Safe on. Discord now plays straight into your Windows default device."
                         .to_owned()
                 };
                 self.push_toast(msg, ToastKind::Success, cx);
             }
             Err(err) => {
                 self.push_toast(
-                    format!("Couldn't toggle Discord Stream Safe: {err}"),
+                    format!("Couldn't change Discord Safe: {err}"),
                     ToastKind::Error,
                     cx,
                 );
@@ -3844,13 +3834,9 @@ impl MixerView {
                 self.draft_sample_rate = 48_000;
             }
             self.state = self.service.state_snapshot();
-            self.push_toast(
-                "Audiophile Mode on · Bit-transparent listening active",
-                ToastKind::Success,
-                cx,
-            );
+            self.push_toast("Audiophile Mode on", ToastKind::Success, cx);
         } else {
-            self.push_toast("Audiophile Mode disabled", ToastKind::Info, cx);
+            self.push_toast("Audiophile Mode off", ToastKind::Info, cx);
         }
         self.save_user_settings();
         cx.notify();
@@ -3868,9 +3854,9 @@ impl MixerView {
         };
         if self.commit(res, cx).is_some() {
             let msg = if running {
-                "Audio engine stopped"
+                "Audio stopped"
             } else {
-                "Audio engine started"
+                "Audio started"
             };
             self.push_toast(msg, ToastKind::Info, cx);
         }
@@ -3947,7 +3933,7 @@ impl MixerView {
                 flush_mixer_state(&self.service, &state_path);
                 self.refresh_endpoint_sessions(cx);
                 self.sync_sessions_poll_timer(cx);
-                self.push_toast("Potato workspace defaults restored", ToastKind::Success, cx);
+                self.push_toast("Potato layout reset", ToastKind::Success, cx);
             }
             return;
         }
@@ -3959,7 +3945,7 @@ impl MixerView {
             self.save_user_settings();
             self.sync_dual_output_to_service();
             flush_mixer_state(&self.service, &state_path);
-            self.push_toast("Wave Link defaults restored", ToastKind::Success, cx);
+            self.push_toast("Wave Link layout reset", ToastKind::Success, cx);
         }
     }
 
@@ -4234,22 +4220,22 @@ impl MixerView {
         self.save_user_settings();
         self.sync_global_hotkeys();
         let (msg, kind) = if vk == 0 {
-            ("Keybind cleared".to_owned(), ToastKind::Info)
+            ("Shortcut removed".to_owned(), ToastKind::Info)
         } else if let Some(reason) = self.hotkey_failures.get(&action) {
             (
-                format!("Could not register {label}: {reason}. Pick another shortcut."),
+                format!("{label} doesn't work: {reason}. Pick another shortcut."),
                 ToastKind::Error,
             )
         } else if let Some(prev) = reassigned {
             (
                 format!(
-                    "Bound {label} (unassigned from {})",
+                    "Shortcut set to {label}. It no longer does \"{}\".",
                     hotkey_action_label(prev)
                 ),
                 ToastKind::Success,
             )
         } else {
-            (format!("Bound shortcut: {label}"), ToastKind::Success)
+            (format!("Shortcut set to {label}"), ToastKind::Success)
         };
         self.push_toast(msg, kind, cx);
         cx.notify();
@@ -4258,13 +4244,10 @@ impl MixerView {
     pub(crate) fn retry_hotkey_registration(&mut self, cx: &mut Context<Self>) {
         self.sync_global_hotkeys();
         if self.hotkey_failures.is_empty() {
-            self.push_toast("All global keybinds are active", ToastKind::Success, cx);
+            self.push_toast("All shortcuts work", ToastKind::Success, cx);
         } else {
             self.push_toast(
-                format!(
-                    "{} keybind(s) still in use by another app",
-                    self.hotkey_failures.len()
-                ),
+                format!("Still used by another app: {}", self.hotkey_failures.len()),
                 ToastKind::Error,
                 cx,
             );
@@ -4283,11 +4266,11 @@ impl MixerView {
         self.save_user_settings();
         self.sync_global_hotkeys();
         if self.hotkey_failures.is_empty() {
-            self.push_toast("Global keybinds reset to defaults", ToastKind::Success, cx);
+            self.push_toast("Shortcuts reset", ToastKind::Success, cx);
         } else {
             self.push_toast(
                 format!(
-                    "Defaults reset, but {} keybind(s) are already in use by another app",
+                    "Shortcuts reset. Already used by another app: {}",
                     self.hotkey_failures.len()
                 ),
                 ToastKind::Error,
@@ -4339,7 +4322,7 @@ impl MixerView {
                     self.push_toast(label, ToastKind::Info, cx);
                 } else {
                     self.push_toast(
-                        "Pick a distinct Secondary Speakers device in Settings -> Audio to switch outputs",
+                        "Pick a Second Output in Settings, under Audio, first",
                         ToastKind::Info,
                         cx,
                     );
@@ -4352,11 +4335,7 @@ impl MixerView {
                 if let Some(pad_id) = self.sound_pads.get(usize::from(idx)).map(|p| p.id.clone()) {
                     self.trigger_sound_pad(&pad_id, cx);
                 } else {
-                    self.push_toast(
-                        format!("Soundboard Pad {} has no clip assigned", idx + 1),
-                        ToastKind::Info,
-                        cx,
-                    );
+                    self.push_toast(format!("Pad {} has no clip", idx + 1), ToastKind::Info, cx);
                 }
             }
             HotkeyAction::ToggleMiniMode | HotkeyAction::ShowHideWindow => {}
@@ -4370,9 +4349,9 @@ impl MixerView {
                 self.save_user_settings();
                 self.push_toast(
                     if enabled {
-                        "AudTato will launch at Windows startup"
+                        "AudTato starts with Windows"
                     } else {
-                        "Removed from Windows startup"
+                        "AudTato no longer starts with Windows"
                     },
                     ToastKind::Success,
                     cx,
@@ -4411,7 +4390,7 @@ impl MixerView {
             self.save_user_settings();
             self.push_toast(
                 format!(
-                    "Engine updated: {} Hz · {} frames",
+                    "Audio set to {} Hz, {} frames",
                     next.sample_rate, next.buffer_frames
                 ),
                 ToastKind::Success,
@@ -4438,7 +4417,7 @@ impl MixerView {
         }
         self.vst_path_draft.clear();
         self.blur_text_field(cx);
-        self.push_toast("Added plugin scan folder", ToastKind::Success, cx);
+        self.push_toast("Folder added", ToastKind::Success, cx);
         cx.notify();
     }
 
@@ -5087,12 +5066,12 @@ pub(crate) fn default_backup_export_dir() -> PathBuf {
 pub(crate) fn hotkey_action_label(action: HotkeyAction) -> String {
     match action {
         HotkeyAction::ToggleMicMute => "Toggle Mic Mute".to_owned(),
-        HotkeyAction::CycleAudition => "Cycle Audition Mix".to_owned(),
-        HotkeyAction::CycleDualOutput => "Cycle Dual Output".to_owned(),
+        HotkeyAction::CycleAudition => "Switch What You Hear".to_owned(),
+        HotkeyAction::CycleDualOutput => "Switch Output".to_owned(),
         HotkeyAction::ToggleRecording => "Start / Stop Recording".to_owned(),
         HotkeyAction::ToggleMiniMode => "Toggle Mini Mode".to_owned(),
         HotkeyAction::ShowHideWindow => "Show / Hide AudTato".to_owned(),
-        HotkeyAction::TriggerSoundPad(idx) => format!("Soundboard Pad {}", idx + 1),
+        HotkeyAction::TriggerSoundPad(idx) => format!("Pad {}", idx + 1),
     }
 }
 

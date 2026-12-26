@@ -381,7 +381,7 @@ impl MixerView {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.push_toast(
-                        "Echo risk: Stream Mix & My Mix share the same output device. Pick a virtual device for Stream Mix to avoid Discord screenshare echo.",
+                        "Stream Mix and My Mix play on the same device, so Discord can echo. Pick a virtual device for Stream Mix.",
                         ToastKind::Info,
                         cx,
                     );
@@ -1016,7 +1016,7 @@ impl MixerView {
                     .text_size(px(9.5))
                     .font_family(MONO_FONT_FAMILY)
                     .text_color(p.text_muted)
-                    .child("Independent Buses · B1–B3 Virtual Out"),
+                    .child("B1–B3 virtual out"),
             );
 
         let footer = div()
@@ -1366,7 +1366,7 @@ impl MixerView {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.push_toast(
-                        "Echo risk: Stream Mix & My Mix share the same output device. Pick a virtual device for Stream Mix to avoid Discord screenshare echo.",
+                        "Stream Mix and My Mix play on the same device, so Discord can echo. Pick a virtual device for Stream Mix.",
                         ToastKind::Info,
                         cx,
                     );

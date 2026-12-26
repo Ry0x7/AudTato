@@ -39,13 +39,13 @@ pub const VST_HOST_GUIDES: [VstHostGuide; 3] = [
         host: "Cantabile",
         extensions: ".cantabileRack, .cantabileSong",
         location: r"Documents\Cantabile\",
-        how_to_get: "In Cantabile, use File -> Save Rack or Save Song.",
+        how_to_get: "In Cantabile, open File and choose Save Rack or Save Song.",
     },
     VstHostGuide {
         host: "Light Host",
         extensions: ".settings, .xml",
         location: r"%APPDATA%\Light Host\",
-        how_to_get: "Save your plugin graph inside Light Host, then pick the saved file.",
+        how_to_get: "Save in Light Host, then pick that file.",
     },
 ];
 

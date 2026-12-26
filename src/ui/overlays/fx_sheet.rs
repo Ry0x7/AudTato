@@ -120,7 +120,7 @@ impl MixerView {
                     .truncate()
                     .text_size(px(TEXT_SECTION))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("{} — Sound FX", ch.name)),
+                    .child(format!("{} effects", ch.name)),
             )
             .child(
                 div()
@@ -135,7 +135,7 @@ impl MixerView {
                             } else {
                                 p.text_muted
                             })
-                            .child(if fx_on { "FX On" } else { "FX Off" }),
+                            .child(if fx_on { "On" } else { "Off" }),
                     )
                     .child(switch(
                         "fx-master-sw",
@@ -149,8 +149,8 @@ impl MixerView {
             .child(segmented(
                 "fx-tab",
                 vec![
-                    ("Easy FX".into(), tab == FxTab::Easy, easy_tab),
-                    ("Advanced DSP".into(), tab == FxTab::Advanced, adv_tab),
+                    ("Simple".into(), tab == FxTab::Easy, easy_tab),
+                    ("Advanced".into(), tab == FxTab::Advanced, adv_tab),
                 ],
                 &p,
                 cx,
@@ -436,7 +436,7 @@ impl MixerView {
                         div()
                             .text_size(px(TEXT_CAPTION))
                             .text_color(p.text_muted)
-                            .child("Cuts keyboard clicks & room hum between sentences"),
+                            .child("Removes keyboards, fans and room hum"),
                     ),
             )
             .child(
@@ -461,7 +461,7 @@ impl MixerView {
                                     div()
                                         .text_size(px(TEXT_CAPTION))
                                         .text_color(p.text_muted)
-                                        .child("Center left & right channels"),
+                                        .child("Same sound in both ears"),
                                 ),
                         )
                         .child(switch(
@@ -497,7 +497,9 @@ impl MixerView {
                                     div()
                                         .text_size(px(TEXT_CAPTION))
                                         .text_color(p.text_muted)
-                                        .child("Karaoke howl killer, echo cancel & low-lag mic"),
+                                        .child(
+                                        "Stops howling and echo when your mic hears your speakers",
+                                    ),
                                 ),
                         )
                         .child(switch(
@@ -555,8 +557,8 @@ impl MixerView {
         }
         let spatial_badge = match sp.mode {
             SpatialMode::Off => "Off",
-            SpatialMode::Spatial3D => "Spatial 3D",
-            SpatialMode::Orbit8D => "8D Orbit",
+            SpatialMode::Spatial3D => "3D",
+            SpatialMode::Orbit8D => "8D",
         };
         let spatial_card = section_card(p)
             .child(
@@ -568,7 +570,7 @@ impl MixerView {
                         div()
                             .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Spatial & 8D Audio"),
+                            .child("3D and 8D Sound"),
                     )
                     .child(
                         div()
@@ -591,7 +593,7 @@ impl MixerView {
                     div()
                         .text_size(px(TEXT_CONTROL))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("Mic Enhancement"),
+                        .child("Mic"),
                 )
                 .child(
                     div()
@@ -599,7 +601,7 @@ impl MixerView {
                         .flex_wrap()
                         .gap(px(8.0))
                         .child(
-                            toggle_pill("fx-easy-agc", "Auto-Gain (AGC)", agc_on, p.accent, p)
+                            toggle_pill("fx-easy-agc", "Auto Gain", agc_on, p.accent, p)
                                 .h(px(28.0))
                                 .px(px(11.0))
                                 .text_size(px(TEXT_CAPTION))
@@ -659,10 +661,10 @@ impl MixerView {
                             div()
                                 .text_size(px(TEXT_CONTROL))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child("Audio Enhancer & Auto-Duck"),
+                                .child("Sound"),
                         )
                         .child(
-                            toggle_pill("fx-easy-duck", "Mic Auto-Duck", duck_on, p.warn, p)
+                            toggle_pill("fx-easy-duck", "Duck Under Mic", duck_on, p.warn, p)
                                 .h(px(24.0))
                                 .px(px(10.0))
                                 .text_size(px(TEXT_CAPTION))
@@ -975,7 +977,7 @@ impl MixerView {
                         div()
                             .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Tone & Pan Pad"),
+                            .child("Tone and Pan"),
                     )
                     .child(switch(
                         "fx-ip-en",
@@ -1083,7 +1085,7 @@ impl MixerView {
                         div()
                             .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("High-Pass Filter"),
+                            .child("Low Cut"),
                     )
                     .child(switch(
                         "dsp-hpf-sw",
@@ -1250,7 +1252,7 @@ impl MixerView {
                         div()
                             .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("4-Band Parametric EQ"),
+                            .child("EQ"),
                     )
                     .child(switch(
                         "dsp-eq-sw",
@@ -1466,7 +1468,7 @@ impl MixerView {
                         div()
                             .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Brickwall Limiter"),
+                            .child("Limiter"),
                     )
                     .child(switch(
                         "dsp-lim-sw",

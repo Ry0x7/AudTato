@@ -24,17 +24,17 @@ use crate::ui::components::controls::{
     TextFieldId, ViewAction,
 };
 use crate::ui::design::icons::{
-    icon, ALERT_TRIANGLE, CHECK, CHEVRON_DOWN, COFFEE, DOWNLOAD, EXTERNAL_LINK, FOLDER, GEAR,
+    icon, ALERT_TRIANGLE, CHECK, CHEVRON_DOWN, COFFEE, DOWNLOAD, EXTERNAL_LINK, FOLDER,
     HELP_CIRCLE, LINK, PLUS, REFRESH, SHIELD_CHECK, SLIDERS, SPEAKERS_DUAL, TRASH, UPLOAD, WAVE,
 };
 use crate::ui::design::theme::{alpha, ink_on, Palette};
 use crate::ui::design::tokens::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL};
 use crate::ui::design::typography::{
-    tabular_nums, MONO_FONT_FAMILY, TEXT_CAPTION, TEXT_CONTROL, TEXT_PAGE_TITLE, TEXT_SECTION,
+    tabular_nums, MONO_FONT_FAMILY, TEXT_CAPTION, TEXT_CONTROL, TEXT_SECTION,
 };
 use crate::ui::model::device_display_name;
 use crate::ui::overlays::popovers::{PopoverKind, ToastKind};
-use crate::ui::pages::{page_column, page_scaffold};
+use crate::ui::pages::{page_column, page_scaffold, page_title};
 use crate::ui::state::{default_backup_export_dir, MixerView, UpdateStatus};
 
 const NEW_ISSUE_URL: &str = "https://github.com/Ry0x7/AudTato/issues/new?template=bug_report.md";
@@ -59,8 +59,8 @@ impl SettingsTab {
         (Self::All, "All"),
         (Self::Appearance, "Appearance"),
         (Self::Audio, "Audio"),
-        (Self::PluginsAndImport, "Plugins & Import"),
-        (Self::Keybinds, "Keybinds"),
+        (Self::PluginsAndImport, "Plugins and Import"),
+        (Self::Keybinds, "Shortcuts"),
         (Self::System, "System"),
     ];
 
@@ -94,6 +94,7 @@ fn setting_row(
     control: impl IntoElement,
     p: &Palette,
 ) -> Div {
+    let subtitle = subtitle.into();
     div()
         .flex()
         .items_center()
@@ -114,12 +115,14 @@ fn setting_row(
                         .text_color(p.text_primary)
                         .child(title.into()),
                 )
-                .child(
-                    div()
-                        .text_size(px(TEXT_CAPTION))
-                        .text_color(p.text_muted)
-                        .child(subtitle.into()),
-                ),
+                .when(!subtitle.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(p.text_muted)
+                            .child(subtitle),
+                    )
+                }),
         )
         .child(control)
 }
@@ -129,40 +132,7 @@ impl MixerView {
         let p = self.palette();
         let s = &self.settings;
 
-        let header = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .size(px(38.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(RADIUS_CARD))
-                    .bg(p.accent_subtle)
-                    .child(icon(GEAR, 20.0, p.accent)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_size(px(TEXT_PAGE_TITLE))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Settings"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(TEXT_CONTROL))
-                            .text_color(p.text_secondary)
-                            .child("Saved automatically to AudTato settings.json"),
-                    ),
-            );
+        let header = page_title("Settings");
 
         let tab = self.settings_tab;
         let tab_bar = SettingsTab::ALL.into_iter().fold(
@@ -189,10 +159,10 @@ impl MixerView {
         );
 
         // 1. Windows Startup & System Tray
-        let startup_card = settings_group("Windows Startup & System Tray", &p)
+        let startup_card = settings_group("Startup and Tray", &p)
             .child(setting_row(
-                "Launch AudTato at Windows startup",
-                "Registers AudTato under current-user login items",
+                "Start AudTato with Windows",
+                "",
                 switch(
                     "set-launch-startup",
                     s.launch_at_startup,
@@ -204,8 +174,8 @@ impl MixerView {
                 &p,
             ))
             .child(setting_row(
-                "Start minimized to tray",
-                "Starts hidden to tray at Windows login; manual launches always open the window",
+                "Start in the tray",
+                "Only when it starts with Windows",
                 switch(
                     "set-start-min",
                     s.start_minimized,
@@ -218,8 +188,8 @@ impl MixerView {
             ))
             .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
             .child(setting_row(
-                "Minimize to system tray",
-                "Hide AudTato to the tray when clicking the minimize button",
+                "Minimize to the tray",
+                "",
                 switch(
                     "set-min-tray",
                     s.minimize_to_tray,
@@ -235,8 +205,8 @@ impl MixerView {
                 &p,
             ))
             .child(setting_row(
-                "Close button minimizes to tray",
-                "Keep mixing in the background when closing the window (Quit from tray menu to exit)",
+                "Close to the tray",
+                "AudTato keeps running. Quit it from the tray menu",
                 switch(
                     "set-close-tray",
                     s.close_to_tray,
@@ -325,8 +295,7 @@ impl MixerView {
         let secondary_configured = secondary_id.is_some();
         let secondary_connected = secondary_id.is_some_and(|id| outputs.iter().any(|d| d.id == id));
         let secondary_active = self.has_secondary_speakers();
-        let secondary_name =
-            device_display_name(secondary_id, &outputs, "Disabled (Single Output)");
+        let secondary_name = device_display_name(secondary_id, &outputs, "Off");
         let primary_label = self.state.master.monitor_display_name().to_owned();
         let compact_sec_label = |raw: &str| -> String {
             let trimmed = raw
@@ -405,17 +374,17 @@ impl MixerView {
             self.engine_status.output_format.clone()
         };
 
-        let audio_card = settings_group("Audio Engine & Listening", &p)
+        let audio_card = settings_group("Audio", &p)
             .child(setting_row(
                 "Sample Rate",
-                format!("Active: {} Hz", self.engine_status.sample_rate),
+                format!("Now: {} Hz", self.engine_status.sample_rate),
                 sr_row,
                 &p,
             ))
             .child(setting_row(
                 "Buffer Size",
                 format!(
-                    "Active: {} frames ({active_latency_ms:.1} ms · {} XRuns · {} input gaps)",
+                    "Now: {} frames, {active_latency_ms:.1} ms · {} dropouts · {} input gaps",
                     self.engine_status.buffer_frames,
                     self.engine_status.xrun_count,
                     self.engine_status.capture_gaps.iter().sum::<u64>()
@@ -424,8 +393,8 @@ impl MixerView {
                 &p,
             ))
             .child(setting_row(
-                "Exclusive Mode (WASAPI)",
-                "Direct hardware access (auto-negotiates 32f / 24-bit / 16-bit PCM); disables shared desktop playback on that endpoint",
+                "Exclusive Mode",
+                "AudTato takes over the device, so other apps can't play on it",
                 switch(
                     "set-exclusive",
                     self.draft_exclusive_mode,
@@ -440,8 +409,8 @@ impl MixerView {
                 &p,
             ))
             .child(setting_row(
-                "Laptop / Headset Anti-Stutter Mode",
-                "Enables adaptive jitter cushion and extra shared output headroom for inline-mic IEMs, laptop codecs, and Bluetooth",
+                "Anti-Stutter Mode",
+                "For laptops, Bluetooth and headsets that crackle. Adds a little delay",
                 switch(
                     "set-safe-buffer",
                     self.draft_safe_buffer_mode,
@@ -475,7 +444,7 @@ impl MixerView {
                                     .font_features(tabular_nums())
                                     .text_color(p.text_muted)
                                     .child(format!(
-                                        "Backend: {} ({fmt_summary}) · API {}",
+                                        "{} · {fmt_summary} · API {}",
                                         self.engine_status.backend_name, self.config.bind_addr
                                     )),
                             )
@@ -495,12 +464,12 @@ impl MixerView {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(p.success)
                                         .child(icon(SHIELD_CHECK, 11.0, p.success))
-                                        .child("Virtual Mic Shielded (Exclusive)"),
+                                        .child("Mic kept out of screen shares"),
                                 )
                             }),
                     )
                     .child(
-                        primary_button("set-apply-engine", "Apply Engine Settings", &p)
+                        primary_button("set-apply-engine", "Apply", &p)
                             .when(!engine_dirty, |d| d.opacity(0.72))
                             .on_click(
                                 cx.listener(|view, _, _, cx| view.apply_engine_settings(cx)),
@@ -510,7 +479,7 @@ impl MixerView {
             .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
             .child(setting_row(
                 "Audiophile Mode",
-                "Bit-transparent 0 dB listening: bypasses coloration on music/listening channels, prefers 48/96 kHz low-jitter playback & optional Exclusive WASAPI",
+                "Plays music channels without effects, at 48 or 96 kHz where your device allows it",
                 switch(
                     "set-audiophile",
                     s.audiophile_mode,
@@ -523,8 +492,8 @@ impl MixerView {
             ))
             .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
             .child(setting_row(
-                "Low-Resource / Eco Laptop Mode",
-                "Reduces meter cadence to 15 Hz, skips heavy FFT spectrum rendering, and lowers CPU/GPU load on older laptops",
+                "Low-Power Mode",
+                "Slower meters and no spectrum, for older laptops",
                 switch(
                     "set-low-resource",
                     s.low_resource_mode,
@@ -537,8 +506,8 @@ impl MixerView {
             ))
             .when(!vm, |d| {
                 d.child(setting_row(
-                    "Auto-separate running apps on launch",
-                    "Automatically assigns active audio apps (Discord, Spotify, Browser, Games) to separate Wave Link channels when AudTato starts",
+                    "Separate running apps on start",
+                    "Gives each app that's playing its own channel",
                     switch(
                         "set-auto-sep-launch",
                         s.auto_separate_apps_on_launch,
@@ -556,24 +525,24 @@ impl MixerView {
                 ))
                 .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
                 .child(setting_row(
-                    "Secondary Speakers (Dual Physical Output)",
+                    "Second Output",
                     if secondary_active {
                         format!(
-                            "Mirrors {primary_label} onto a second physical output; switch below, via Ctrl+Shift+O, or in the Mixer"
+                            "Also plays {primary_label} here. Switch with Ctrl+Shift+O"
                         )
                     } else if secondary_configured && !self.state.master.dual_output_mirror_audition {
                         format!(
-                            "Dual-output mirroring is paused via API (A2 is independent); pick a device here to re-enable mirroring for {primary_label}"
+                            "Paused through the API. Pick a device to play {primary_label} here again"
                         )
                     } else if secondary_configured && !secondary_connected {
-                        "Selected output is currently disconnected; reconnect it or pick another second physical output (or Disabled)".to_owned()
+                        "This device is disconnected. Plug it in or pick another".to_owned()
                     } else if secondary_configured {
                         format!(
-                            "Matches {primary_label}'s current output device; pick a different second physical output (or Disabled) to mirror {primary_label}"
+                            "{primary_label} already plays on this device. Pick a different one to add {primary_label} there"
                         )
                     } else {
                         format!(
-                            "Optional second physical speaker/headset to mirror {primary_label} with instant 1-click switching (Ctrl+Shift+O)"
+                            "Play {primary_label} on a second headset or speakers too"
                         )
                     },
                     secondary_picker,
@@ -581,10 +550,10 @@ impl MixerView {
                 ))
                 .when(secondary_active, |d| {
                     let desc = format!(
-                        "Live physical output routing for {primary_label} ({primary_label}, {secondary_short}, or Both)"
+                        "{primary_label} plays on the first device, {secondary_short} or both"
                     );
                     d.child(setting_row(
-                        "Active Listening Output",
+                        "Listen On",
                         desc,
                         segmented(
                             "set-dual-output-mode",
@@ -691,13 +660,7 @@ impl MixerView {
             );
         }
 
-        let vst_card = settings_group("VST3 / VST2 / CLAP Plugin Scan Folders", &p)
-            .child(
-                div()
-                    .text_size(px(TEXT_CAPTION))
-                    .text_color(p.text_muted)
-                    .child("Plugins load asynchronously off the UI thread with automatic Safe-Boot crash recovery."),
-            )
+        let vst_card = settings_group("Plugin Folders", &p)
             .child(
                 div()
                     .flex()
@@ -707,7 +670,7 @@ impl MixerView {
                         "set-vst-path-input",
                         TextFieldId::VstScanPath,
                         &self.vst_path_draft,
-                        r"Add custom plugin folder (e.g. D:\Audio\VST3)",
+                        "Folder path, like D:\\Audio\\VST3",
                         Some(FOLDER),
                         self.focused_field == Some(TextFieldId::VstScanPath),
                         &p,
@@ -724,7 +687,7 @@ impl MixerView {
                             if self.scanning_plugins {
                                 "Scanning..."
                             } else {
-                                "Rescan All Plugins"
+                                "Rescan"
                             },
                             &p,
                         )
@@ -737,7 +700,7 @@ impl MixerView {
                         .text_size(px(TEXT_CAPTION))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text_muted)
-                        .child("Custom Folders"),
+                        .child("Your folders"),
                 )
                 .child(custom_dirs_col)
             })
@@ -746,7 +709,7 @@ impl MixerView {
                     .text_size(px(TEXT_CAPTION))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.text_muted)
-                    .child("Standard System Folders"),
+                    .child("Standard folders"),
             )
             .child(default_dirs_col);
 
@@ -755,7 +718,7 @@ impl MixerView {
         let recordings_card = settings_group("Recordings", &p).child(setting_row(
             "Recordings Folder",
             rec_dir,
-            button("set-open-rec", Some(FOLDER), "Open Recordings Folder", &p)
+            button("set-open-rec", Some(FOLDER), "Open Folder", &p)
                 .on_click(cx.listener(|view, _, _, cx| view.open_recordings_folder(cx))),
             &p,
         ));
@@ -765,33 +728,21 @@ impl MixerView {
             (
                 HotkeyAction::ToggleMicMute,
                 "Toggle Mic Mute",
-                "Mutes or unmutes your Microphone across all routed mixes",
+                "In every mix",
             ),
             (
                 HotkeyAction::CycleAudition,
-                "Cycle Audition Mix",
-                "Cycles headphone monitoring: My Mix -> Stream -> Both",
+                "Switch What You Hear",
+                "My Mix, Stream or Both",
             ),
             (
                 HotkeyAction::CycleDualOutput,
-                "Cycle Dual Output",
-                "Cycles speakers/headset output: IEM -> Speakers -> Both",
+                "Switch Output",
+                "Headset, speakers or both",
             ),
-            (
-                HotkeyAction::ToggleRecording,
-                "Start / Stop Recording",
-                "Starts or stops the WAV tape recorder immediately",
-            ),
-            (
-                HotkeyAction::ToggleMiniMode,
-                "Toggle Mini Mode",
-                "Switches between compact Mini Mode and full studio",
-            ),
-            (
-                HotkeyAction::ShowHideWindow,
-                "Show / Hide AudTato",
-                "Shows or hides AudTato from any fullscreen app",
-            ),
+            (HotkeyAction::ToggleRecording, "Start / Stop Recording", ""),
+            (HotkeyAction::ToggleMiniMode, "Toggle Mini Mode", ""),
+            (HotkeyAction::ShowHideWindow, "Show / Hide AudTato", ""),
         ];
 
         let render_keybind_row = |idx_tag: String,
@@ -804,7 +755,7 @@ impl MixerView {
             let recording = self.recording_hotkey == Some(action);
             let failure = self.hotkey_failures.get(&action).cloned();
             let pill_text = if recording {
-                "Press shortcut... (Esc to cancel)".to_owned()
+                "Press keys (Esc to cancel)".to_owned()
             } else if let Some(e) = entry.filter(|e| e.vk != 0) {
                 if e.label.trim().is_empty() {
                     format_hotkey_label(e.modifiers, e.vk)
@@ -812,7 +763,7 @@ impl MixerView {
                     e.label.clone()
                 }
             } else {
-                "Click to Record".to_owned()
+                "Not set".to_owned()
             };
 
             div()
@@ -851,13 +802,15 @@ impl MixerView {
                                 .text_color(p.text_primary)
                                 .child(title),
                         )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(TEXT_CAPTION))
-                                .text_color(p.text_muted)
-                                .child(subtitle),
-                        )
+                        .when(!subtitle.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(TEXT_CAPTION))
+                                    .text_color(p.text_muted)
+                                    .child(subtitle),
+                            )
+                        })
                         .when_some(failure.clone(), |d, reason| {
                             d.child(
                                 div()
@@ -959,18 +912,18 @@ impl MixerView {
                 .text_size(px(TEXT_CAPTION))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text_muted)
-                .child("Soundboard Pads (1-6)"),
+                .child("Sound pads"),
         );
         for pad_idx in 0u8..6 {
             let pad_sub = self
                 .sound_pads
                 .get(usize::from(pad_idx))
-                .map(|pad| format!("Triggers \"{}\"", pad.name))
-                .unwrap_or_else(|| "Unassigned soundboard slot".to_owned());
+                .map(|pad| format!("Plays {}", pad.name))
+                .unwrap_or_else(|| "No clip yet".to_owned());
             keybinds_list = keybinds_list.child(render_keybind_row(
                 format!("pad-{pad_idx}"),
                 HotkeyAction::TriggerSoundPad(pad_idx),
-                format!("Soundboard Pad {}", pad_idx + 1),
+                format!("Pad {}", pad_idx + 1),
                 pad_sub,
                 cx,
             ));
@@ -1001,13 +954,13 @@ impl MixerView {
                                     .text_size(px(TEXT_CONTROL))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_primary)
-                                    .child("Global Keybinds"),
+                                    .child("Global Shortcuts"),
                             )
                             .child(
                                 div()
                                     .text_size(px(TEXT_CAPTION))
                                     .text_color(p.text_muted)
-                                    .child("Click any pill to record a system-wide Windows shortcut (supports combos, F1-F24, Numpad, and media keys)."),
+                                    .child("These work while you're in other apps. Click one to change it."),
                             ),
                     )
                     .child(
@@ -1036,7 +989,7 @@ impl MixerView {
                                 .text_size(px(TEXT_CAPTION))
                                 .text_color(p.text_secondary)
                                 .child(format!(
-                                    "{} shortcut(s) could not be registered because another app (e.g. Discord, NVIDIA, or Wave Link) is already using them. Click a highlighted pill to pick a different key, or close that app and click Retry.",
+                                    "Shortcuts already used by another app: {}. Click a highlighted one to change it, or close that app and click Retry.",
                                     self.hotkey_failures.len()
                                 )),
                         )
@@ -1175,23 +1128,13 @@ impl MixerView {
 
         let theme_gallery = THEME_GROUPS.into_iter().fold(
             div().flex().flex_col().gap(px(10.0)).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_size(px(TEXT_CONTROL))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_primary)
-                            .child("Theme"),
-                    )
-                    .child(div().text_size(px(TEXT_CAPTION)).text_color(p.text_muted).child(
-                        format!(
-                            "{} curated themes, including Wave Charcoal, Catppuccin, and glare-free light modes",
-                            ThemeId::ALL.len()
-                        ),
-                    )),
+                div().flex().flex_col().gap(px(2.0)).child(
+                    div()
+                        .text_size(px(TEXT_CONTROL))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_primary)
+                        .child("Theme"),
+                ),
             ),
             |col, (group, themes)| {
                 col.child(
@@ -1266,19 +1209,19 @@ impl MixerView {
         let to_compact_apps: ViewAction =
             Rc::new(|v, cx| v.set_potato_apps_display(PotatoAppsDisplay::CompactPill, cx));
 
-        let appearance_card = settings_group("Appearance & Workspace", &p)
+        let appearance_card = settings_group("Appearance", &p)
             .child(theme_gallery)
             .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
             .child(setting_row(
                 "Accent Color",
-                "Recolors buttons, sliders and highlights; Theme Default keeps each theme's own accent",
+                "",
                 accent_pills,
                 &p,
             ))
             .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
             .child(setting_row(
-                "Workspace Mode",
-                "Wave Link is a calm borderless routing matrix; Potato is an isolated 6-strip studio console with A1-A5 / B1-B3 buses",
+                "Mixer Layout",
+                "Wave Link is a grid of channels and mixes. Potato is a console with A1-A5 and B1-B3",
                 segmented(
                     "set-mixer-layout",
                     vec![
@@ -1292,18 +1235,18 @@ impl MixerView {
             ))
             .when(vm, |d| {
                 d.child(setting_row(
-                    "Virtual Strip Apps Display",
-                    "Show per-app volume sliders inline in each Virtual strip, or use a compact Apps pill that opens the Apps Modal",
+                    "Apps in Virtual Channels",
+                    "Show each app's slider in the channel, or one button that opens them",
                     segmented(
                         "set-potato-apps-display",
                         vec![
                             (
-                                "Inline Bay".into(),
+                                "Sliders".into(),
                                 apps_display == PotatoAppsDisplay::InlineBay,
                                 to_inline_apps,
                             ),
                             (
-                                "Compact Pill".into(),
+                                "Button".into(),
                                 apps_display == PotatoAppsDisplay::CompactPill,
                                 to_compact_apps,
                             ),
@@ -1317,8 +1260,8 @@ impl MixerView {
             .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
             .child(setting_row(
                 "Setup Wizard",
-                "Re-configure headphones/speakers, microphone setup, and Discord stream protection",
-                button("set-rerun-wiz", Some(WAVE), "Re-run Setup Wizard", &p)
+                "Set up your headphones, mic and Discord again",
+                button("set-rerun-wiz", Some(WAVE), "Run Again", &p)
                     .on_click(cx.listener(|view, _, _, cx| view.open_onboarding(cx))),
                 &p,
             ));
@@ -1353,7 +1296,7 @@ impl MixerView {
     fn render_diagnostics_card(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let card = settings_group("Diagnostic Report", p).child(setting_row(
             "Buzzing, crackling or no sound?",
-            "Lists your audio devices, routing, sound gaps and recent log. Nothing leaves this PC until you send it",
+            "A list of your devices, routing and recent errors. Nothing leaves this PC until you send it",
             primary_button("set-diag-create", "Create Report", p)
                 .on_click(cx.listener(|view, _, _, cx| view.create_diagnostic_report(cx))),
             p,
@@ -1458,32 +1401,38 @@ impl MixerView {
     }
 
     fn render_backup_and_migration_card(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let mut card = settings_group("Backup, Export & App Migration", p)
+        let mut card = settings_group("Backup", p)
             .child(setting_row(
-                "Export AudTato Backup (.json)",
-                "Saves settings, mixer channels, workspaces, soundboard pads, and profiles into one portable file",
-                button("set-backup-export", Some(DOWNLOAD), "Export Backup…", p)
+                "Export",
+                "Everything in one file: settings, channels, pads and profiles",
+                button("set-backup-export", Some(DOWNLOAD), "Export…", p)
                     .on_click(cx.listener(|view, _, _, cx| view.pick_and_export_backup(cx))),
                 p,
             ))
             .child(setting_row(
-                "Import Backup or Legacy Settings",
-                "Accepts AudTato backups, standalone settings.json / state.json, or an AudLink / .audlink-data folder",
+                "Import",
+                "An AudTato backup, or an AudLink folder",
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
                     .child(
-                        button("set-backup-import-file", Some(UPLOAD), "Import File…", p)
-                            .on_click(cx.listener(|view, _, _, cx| {
+                        button("set-backup-import-file", Some(UPLOAD), "Import File…", p).on_click(
+                            cx.listener(|view, _, _, cx| {
                                 view.pick_and_import_backup(cx);
-                            })),
+                            }),
+                        ),
                     )
                     .child(
-                        button("set-backup-import-folder", Some(FOLDER), "Import Folder…", p)
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.pick_and_import_legacy_folder(cx);
-                            })),
+                        button(
+                            "set-backup-import-folder",
+                            Some(FOLDER),
+                            "Import Folder…",
+                            p,
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.pick_and_import_legacy_folder(cx);
+                        })),
                     ),
                 p,
             ));
@@ -1502,7 +1451,7 @@ impl MixerView {
                     summary_parts.push("workspaces".to_owned());
                 }
                 if install.profile_count > 0 {
-                    summary_parts.push(format!("{} profile(s)", install.profile_count));
+                    summary_parts.push(format!("profiles: {}", install.profile_count));
                 }
                 let details = if summary_parts.is_empty() {
                     install.data_dir.display().to_string()
@@ -1570,7 +1519,7 @@ impl MixerView {
                         .text_size(px(TEXT_CAPTION))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text_muted)
-                        .child("Detected Previous App Data (AudLink / Audiorist)"),
+                        .child("Found on this PC"),
                 )
                 .child(rows);
         }
@@ -1581,29 +1530,25 @@ impl MixerView {
         let mut card = settings_group("Move from Another App", p)
             .child(setting_row(
                 "Voicemeeter or Wave Link 3 setup",
-                "Shows what comes over and what doesn't before anything changes, and saves your current mixer first",
+                "You see what comes over before anything changes",
                 button("set-move-in-browse", Some(FOLDER), "Choose a file…", p)
                     .on_click(cx.listener(|view, _, _, cx| view.pick_setup_file(cx))),
                 p,
             ))
             .children(self.render_found_setups(true, p, cx))
             .child(setting_row(
-                "Voicemeeter Potato Preset (A1-A5 / B1-B3)",
-                "Loads 6 console strips (3 Hardware + 3 Virtual) + A1-A5 hardware & B1-B3 virtual buses; backs up your current mix first",
-                button(
-                    "set-vm-potato",
-                    Some(SLIDERS),
-                    "Load Voicemeeter Potato (A1-A5 / B1-B3)",
-                    p,
-                )
-                .on_click(cx.listener(|view, _, _, cx| {
-                    view.apply_voicemeeter_potato_preset(cx);
-                })),
+                "Potato Layout",
+                "Six empty channels with A1-A5 and B1-B3. Saves your current mix first",
+                button("set-vm-potato", Some(SLIDERS), "Load Layout", p).on_click(cx.listener(
+                    |view, _, _, cx| {
+                        view.apply_voicemeeter_potato_preset(cx);
+                    },
+                )),
                 p,
             ))
             .child(setting_row(
-                "Import Mic VST Chain (Optional)",
-                "Optional: copy your mic plugins from Wave Link 2, Cantabile, or Light Host.",
+                "Mic Plugins",
+                "From Wave Link 2, Cantabile or Light Host",
                 div()
                     .flex()
                     .items_center()
@@ -1616,7 +1561,7 @@ impl MixerView {
                             } else {
                                 HELP_CIRCLE
                             }),
-                            "Where to find file",
+                            "Where's the file?",
                             p,
                         )
                         .on_click(cx.listener(|view, _, _, cx| {
@@ -1624,12 +1569,13 @@ impl MixerView {
                         })),
                     )
                     .child(
-                        button("set-vst-chain-import", Some(FOLDER), "Import VST Chain...", p)
-                            .on_click(cx.listener(|view, _, _, cx| {
+                        button("set-vst-chain-import", Some(FOLDER), "Choose a file…", p).on_click(
+                            cx.listener(|view, _, _, cx| {
                                 if let Some(id) = view.mic_or_first_channel_id() {
                                     view.pick_and_import_vst_chain(id, cx);
                                 }
-                            })),
+                            }),
+                        ),
                     ),
                 p,
             ))
@@ -1680,7 +1626,7 @@ impl MixerView {
                             button(
                                 ElementId::Name(format!("set-vst-import-auto-{idx}").into()),
                                 Some(DOWNLOAD),
-                                "Import Now",
+                                "Import",
                                 p,
                             )
                             .on_click(cx.listener(
@@ -1700,7 +1646,7 @@ impl MixerView {
                         .text_size(px(TEXT_CAPTION))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text_muted)
-                        .child("Detected Mic VST Chains"),
+                        .child("Mic plugins found on this PC"),
                 )
                 .child(vst_rows);
         }
@@ -1712,17 +1658,11 @@ impl MixerView {
         let checking = self.update_status == UpdateStatus::Checking;
         let status: Option<(String, String)> = match &self.update_status {
             UpdateStatus::Idle | UpdateStatus::Available(_) => None,
-            UpdateStatus::Checking => Some((
-                "Checking GitHub…".into(),
-                "One request to the latest release".into(),
-            )),
-            UpdateStatus::UpToDate => Some((
-                "You're up to date".into(),
-                "No newer release on GitHub".into(),
-            )),
+            UpdateStatus::Checking => Some(("Checking GitHub…".into(), "".into())),
+            UpdateStatus::UpToDate => Some(("You're up to date".into(), "".into())),
             UpdateStatus::Installing => Some((
                 "Downloading update…".into(),
-                "Verifying SHA-256, then AudTato restarts".into(),
+                "AudTato restarts when it's done".into(),
             )),
             UpdateStatus::Failed(err) => Some(("Update failed".into(), err.clone())),
         };
@@ -1731,14 +1671,14 @@ impl MixerView {
             _ => None,
         };
 
-        settings_group("App Updates", p)
+        settings_group("Updates", p)
             .child(setting_row(
                 format!(
                     "AudTato v{} · {}",
                     env!("CARGO_PKG_VERSION"),
                     current_install_mode().label()
                 ),
-                "Releases from github.com/Ry0x7/AudTato, verified by SHA-256 before install",
+                "From GitHub. Each download is checked before it installs",
                 button(
                     "set-check-update",
                     Some(REFRESH),
@@ -1753,8 +1693,8 @@ impl MixerView {
                 p,
             ))
             .child(setting_row(
-                "Check for updates automatically on launch",
-                "One check at startup; AudTato never polls in the background",
+                "Check when AudTato starts",
+                "",
                 switch(
                     "set-auto-update",
                     self.settings.auto_update,
@@ -1809,10 +1749,10 @@ impl MixerView {
 
     fn render_support_card(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let reminders_on = !self.settings.support_prompt.dismissed_forever;
-        settings_group("Support & About", p)
+        settings_group("About", p)
             .child(setting_row(
-                format!("AudTato v{} · MIT Open Source", env!("CARGO_PKG_VERSION")),
-                "Free, standalone Rust + GPUI audio mixer with zero telemetry or hardware lock-in",
+                format!("AudTato v{}", env!("CARGO_PKG_VERSION")),
+                "Free and open source. No tracking",
                 div()
                     .flex()
                     .items_center()
@@ -1830,8 +1770,8 @@ impl MixerView {
             ))
             .child(div().h(px(1.0)).w_full().bg(p.bg_subtle))
             .child(setting_row(
-                "Occasional support reminders",
-                "Show a quiet, dismissible support card after 3+ launches (never interrupts mixing)",
+                "Support reminders",
+                "Asks now and then if you'd like to support AudTato",
                 switch(
                     "set-support-reminders",
                     reminders_on,

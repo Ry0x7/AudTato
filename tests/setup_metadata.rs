@@ -69,6 +69,7 @@ fn app_build_script_embeds_full_version_resource() {
     for required in [
         "VALUE \"CompanyName\", \"Chryypt",
         "VALUE \"ProductName\", \"AudTato",
+        "VALUE \"FileDescription\", \"AudTato\\0",
         "VALUE \"LegalCopyright\", \"Copyright (c) 2026 Chryypt",
         "VALUE \"OriginalFilename\", \"audtato.exe",
         "VALUE \"InternalName\", \"audtato",

@@ -136,22 +136,22 @@ impl BuiltinEffectKind {
             Self::NoiseGate => "Noise Gate",
             Self::Compressor => "Compressor",
             Self::Limiter => "Limiter",
-            Self::Spatial3D => "Spatial / 8D",
-            Self::ToneAndPan => "Tone & Pan",
+            Self::Spatial3D => "3D and 8D",
+            Self::ToneAndPan => "Tone and Pan",
         }
     }
 
     pub(crate) const fn subtitle(self) -> &'static str {
         match self {
-            Self::AntiFeedback => "Kill speaker howl, echo & mic lag",
-            Self::RnNoise => "Neural noise suppression",
-            Self::Eq => "Parametric EQ + HPF",
-            Self::DeEsser => "Split-band sibilance control",
-            Self::NoiseGate => "Silence background floor",
-            Self::Compressor => "Smooth vocal dynamics",
-            Self::Limiter => "Brickwall peak ceiling",
-            Self::Spatial3D => "Binaural 3D / 8D stage",
-            Self::ToneAndPan => "2D Intellipan color & pan",
+            Self::AntiFeedback => "Stops howling and echo",
+            Self::RnNoise => "Removes fans, keyboards and hum",
+            Self::Eq => "Eight bands plus low cut",
+            Self::DeEsser => "Softens sharp S sounds",
+            Self::NoiseGate => "Mutes the mic between words",
+            Self::Compressor => "Evens out loud and quiet",
+            Self::Limiter => "Stops peaks from clipping",
+            Self::Spatial3D => "Places sound around your head",
+            Self::ToneAndPan => "Warmer, brighter, left or right",
         }
     }
 
@@ -619,11 +619,7 @@ impl MixerView {
                 menu_item(
                     "pop-engine",
                     Some(if running { STOP_SQUARE } else { WAVE }),
-                    if running {
-                        "Stop Audio Engine"
-                    } else {
-                        "Start Audio Engine"
-                    },
+                    if running { "Stop Audio" } else { "Start Audio" },
                     false,
                     if running { p.text_primary } else { p.success },
                     p,
@@ -653,9 +649,9 @@ impl MixerView {
                     "pop-reset",
                     Some(SLIDERS),
                     if self.state.master.voicemeeter_mode {
-                        "Reset Potato Workspace"
+                        "Reset Potato Layout"
                     } else {
-                        "Reset Wave Link Defaults"
+                        "Reset Wave Link Layout"
                     },
                     false,
                     p.danger,
@@ -729,7 +725,7 @@ impl MixerView {
                     "pop-add-auto-separate",
                     Some(ROUTING),
                     if self.separating_apps {
-                        "Separating running apps..."
+                        "Separating…"
                     } else {
                         "Auto-Separate Running Apps"
                     },
@@ -749,7 +745,7 @@ impl MixerView {
                 "pop-add-tabs",
                 vec![
                     (
-                        "Running Apps (Isolated)".into(),
+                        "Running Apps".into(),
                         tab == AddChannelTab::RunningApp,
                         to_app,
                     ),
@@ -770,7 +766,7 @@ impl MixerView {
                     "pop-add-search",
                     TextFieldId::SourceSearch,
                     &self.source_search,
-                    "Filter running apps...",
+                    "Search running apps",
                     Some(SEARCH),
                     self.focused_field == Some(TextFieldId::SourceSearch),
                     p,
@@ -787,7 +783,7 @@ impl MixerView {
                                 .text_center()
                                 .text_size(px(TEXT_CONTROL))
                                 .text_color(p.text_muted)
-                                .child("No matching running apps found."),
+                                .child("No matching apps."),
                         );
                     } else {
                         for (idx, app) in apps.into_iter().take(24).enumerate() {
@@ -809,7 +805,7 @@ impl MixerView {
                                         if let Some(ch_name) = in_use.as_ref() {
                                             view.push_toast(
                                                 format!(
-                                                    "{} is already assigned to \"{ch_name}\". Adjust that strip instead of creating a duplicate.",
+                                                    "{} already plays through {ch_name}. Change it there.",
                                                     app_clone.display_name
                                                 ),
                                                 ToastKind::Info,
@@ -856,7 +852,7 @@ impl MixerView {
                         menu_item(
                             "pop-add-sys-loop",
                             Some(SPEAKER),
-                            "System Audio (Loopback)",
+                            "System Audio",
                             false,
                             p.text_primary,
                             p,
@@ -869,7 +865,7 @@ impl MixerView {
                             if let Some(ch_name) = sys_in_use.as_ref() {
                                 view.push_toast(
                                     format!(
-                                        "\"{ch_name}\" already captures System Audio. Adding another System loopback repeats audio; pick a running App or use Auto-Separate Running Apps."
+                                        "{ch_name} already captures System Audio. A second one would play everything twice."
                                     ),
                                     ToastKind::Info,
                                     cx,
@@ -888,7 +884,7 @@ impl MixerView {
                 if !inputs.is_empty() {
                     col = col
                         .child(divider(p))
-                        .child(caption("Hardware Inputs (Mic / Line)", p));
+                        .child(caption("Microphones and Line In", p));
                     for (idx, dev) in inputs.iter().enumerate() {
                         let dev_id = dev.id.clone();
                         let name = dev.name.clone();
@@ -924,7 +920,7 @@ impl MixerView {
                 if !outputs.is_empty() {
                     col = col
                         .child(divider(p))
-                        .child(caption("Virtual / Playback Loopback", p));
+                        .child(caption("What a Device Plays", p));
                     for (idx, dev) in outputs.iter().enumerate() {
                         let dev_id = dev.id.clone();
                         let name = dev.name.clone();
@@ -941,7 +937,7 @@ impl MixerView {
                             .when_some(conflict.as_ref(), |d, c| {
                                 let (pill_lbl, is_warn) = match c {
                                     LoopbackConflict::ActiveOutput(bus) => {
-                                        (format!("Active Output · {bus}"), true)
+                                        (format!("Your {bus} output"), true)
                                     }
                                     LoopbackConflict::InUseBy(ch) => {
                                         (format!("In use · {ch}"), false)
@@ -954,10 +950,10 @@ impl MixerView {
                                     if let Some(c) = conflict.as_ref() {
                                         let msg = match c {
                                             LoopbackConflict::ActiveOutput(bus) => format!(
-                                                "\"{name}\" is already active output {bus}. Capturing an active output causes feedback and repeated audio — pick a running App instead."
+                                                "AudTato plays into {name} as {bus}. Capturing it would repeat the sound. Pick an app instead."
                                             ),
                                             LoopbackConflict::InUseBy(ch) => format!(
-                                                "\"{ch}\" already captures \"{name}\". Reusing one playback interface across multiple channels repeats the same audio — pick a running App or use Auto-Separate."
+                                                "{ch} already captures {name}. A second one would play everything twice."
                                             ),
                                         };
                                         view.push_toast(msg, ToastKind::Info, cx);
@@ -1132,7 +1128,7 @@ impl MixerView {
                 menu_item(
                     "pop-ch-fx-page",
                     Some(EQ_BANDS),
-                    "Effects & Plugins",
+                    "Effects",
                     false,
                     p.text_primary,
                     p,
@@ -1146,7 +1142,7 @@ impl MixerView {
                 menu_item(
                     "pop-ch-fx-sheet",
                     Some(SLIDERS),
-                    "Quick FX Sheet",
+                    "Quick Effects",
                     false,
                     p.text_primary,
                     p,
@@ -1245,7 +1241,7 @@ impl MixerView {
                 "pop-src-tabs",
                 vec![
                     (
-                        "Running Apps (Isolated)".into(),
+                        "Running Apps".into(),
                         tab == SourcePickerTab::RunningApps,
                         to_apps,
                     ),
@@ -1265,7 +1261,7 @@ impl MixerView {
                     "pop-src-search",
                     TextFieldId::SourceSearch,
                     &self.source_search,
-                    "Search running applications...",
+                    "Search running apps",
                     Some(SEARCH),
                     self.focused_field == Some(TextFieldId::SourceSearch),
                     p,
@@ -1283,7 +1279,7 @@ impl MixerView {
                                 .text_center()
                                 .text_size(px(TEXT_CONTROL))
                                 .text_color(p.text_muted)
-                                .child("No matching running apps."),
+                                .child("No matching apps."),
                         );
                     } else {
                         for (idx, app) in apps.into_iter().take(28).enumerate() {
@@ -1311,7 +1307,7 @@ impl MixerView {
                                         if let Some(ch_name) = in_use.as_ref() {
                                             view.push_toast(
                                                 format!(
-                                                    "{display_name} is already assigned to \"{ch_name}\". Adjust that strip instead of duplicating it here."
+                                                    "{display_name} already plays through {ch_name}. Change it there."
                                                 ),
                                                 ToastKind::Info,
                                                 cx,
@@ -1347,7 +1343,7 @@ impl MixerView {
                         menu_item(
                             "pop-src-none",
                             None,
-                            "No Source (Silent)",
+                            "Nothing",
                             matches!(current, AudioSource::None),
                             p.text_secondary,
                             p,
@@ -1376,9 +1372,9 @@ impl MixerView {
                             "pop-src-sys-loop",
                             Some(SPEAKER),
                             if sys_isolated {
-                                "System Audio (Isolated Default)"
+                                "System Audio"
                             } else {
-                                "System Audio (All Apps · Unisolated)"
+                                "System Audio (every app)"
                             },
                             sys_active,
                             p.text_primary,
@@ -1393,7 +1389,7 @@ impl MixerView {
                                 if !sys_active {
                                     view.push_toast(
                                         format!(
-                                            "\"{ch_name}\" already captures System Audio. Assigning a second System loopback repeats audio; pick a running App instead."
+                                            "{ch_name} already captures System Audio. A second one would play everything twice."
                                         ),
                                         ToastKind::Info,
                                         cx,
@@ -1413,7 +1409,7 @@ impl MixerView {
                         menu_item(
                             "pop-src-sys-isolate",
                             Some(ROUTING),
-                            format!("Isolate System → {}", sink.name),
+                            format!("Move System Audio to {}", sink.name),
                             false,
                             p.accent,
                             p,
@@ -1428,7 +1424,7 @@ impl MixerView {
                 if !inputs.is_empty() {
                     col = col
                         .child(divider(p))
-                        .child(caption("Hardware Inputs (Mic / Line)", p));
+                        .child(caption("Microphones and Line In", p));
                     for (idx, dev) in inputs.iter().enumerate() {
                         let dev_id = dev.id.clone();
                         let active = matches!(
@@ -1467,7 +1463,7 @@ impl MixerView {
                 if !outputs.is_empty() {
                     col = col
                         .child(divider(p))
-                        .child(caption("Virtual / Playback Loopback", p));
+                        .child(caption("What a Device Plays", p));
                     for (idx, dev) in outputs.iter().enumerate() {
                         let dev_id = dev.id.clone();
                         let dev_name = dev.name.clone();
@@ -1488,7 +1484,7 @@ impl MixerView {
                             .when_some(conflict.as_ref(), |d, c| {
                                 let (pill_lbl, is_warn) = match c {
                                     LoopbackConflict::ActiveOutput(bus) => {
-                                        (format!("Active Output · {bus}"), true)
+                                        (format!("Your {bus} output"), true)
                                     }
                                     LoopbackConflict::InUseBy(ch) => {
                                         (format!("In use · {ch}"), false)
@@ -1502,10 +1498,10 @@ impl MixerView {
                                     if let Some(c) = conflict.as_ref() {
                                         let msg = match c {
                                             LoopbackConflict::ActiveOutput(bus) => format!(
-                                                "\"{dev_name}\" is already active output {bus}. Capturing an active output causes feedback and repeated audio — pick a running App instead."
+                                                "AudTato plays into {dev_name} as {bus}. Capturing it would repeat the sound. Pick an app instead."
                                             ),
                                             LoopbackConflict::InUseBy(ch) => format!(
-                                                "\"{ch}\" already captures \"{dev_name}\". Reusing one playback interface across multiple channels repeats the same audio — pick a running App instead."
+                                                "{ch} already captures {dev_name}. A second one would play everything twice."
                                             ),
                                         };
                                         view.push_toast(msg, ToastKind::Info, cx);
@@ -1778,12 +1774,12 @@ impl MixerView {
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .child(caption("Secondary Speakers (Dual Output)", p))
+            .child(caption("Second Output", p))
             .child(
                 menu_item(
                     "pop-sec-none",
                     None,
-                    "Disabled (Single Output)",
+                    "Off",
                     current.is_none(),
                     p.text_secondary,
                     p,
@@ -2092,7 +2088,7 @@ impl MixerView {
                 "pop-add-mix-name",
                 TextFieldId::NewMixName,
                 &self.new_mix_name_draft,
-                "e.g. IEM Audio, Speaker, Mic",
+                "Name, like Headset or Mic",
                 Some(PLUS),
                 self.focused_field == Some(TextFieldId::NewMixName),
                 p,
@@ -2201,7 +2197,7 @@ impl MixerView {
                     .text_size(px(TEXT_CONTROL))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_primary)
-                    .child(format!("Audio Effects · {}", ch.name)),
+                    .child(format!("Effects · {}", ch.name)),
             )
             .child(
                 div()
@@ -2218,7 +2214,7 @@ impl MixerView {
                         move |view, cx| view.toggle_fx_bypass(id, cx),
                     ))
                     .child(
-                        button("pop-fx-full", None, "Full FX →", p)
+                        button("pop-fx-full", None, "All effects", p)
                             .h(px(24.0))
                             .px(px(8.0))
                             .text_size(px(TEXT_CAPTION))
@@ -2245,7 +2241,7 @@ impl MixerView {
                     .bg(p.bg_inset)
                     .text_size(px(TEXT_CAPTION))
                     .text_color(p.text_muted)
-                    .child("No effects active — add built-in DSP or VST3/VST2/CLAP plugins below"),
+                    .child("No effects yet. Add one below."),
             );
         } else {
             for kind in active_builtins {
@@ -2477,7 +2473,7 @@ impl MixerView {
                         .text_size(px(TEXT_CAPTION))
                         .text_color(p.text_muted)
                         .child(if catalog.is_empty() {
-                            "No VST3/VST2/CLAP plugins found. Click refresh to scan."
+                            "No plugins found. Click refresh to look again."
                         } else {
                             "No matching effects or plugins."
                         }),
@@ -2490,7 +2486,7 @@ impl MixerView {
             .flex_col()
             .gap(px(5.0))
             .child(header)
-            .child(caption("Active Chain", p))
+            .child(caption("In use", p))
             .child(active_col)
             .child(divider(p))
             .child(
@@ -2512,7 +2508,7 @@ impl MixerView {
                 "pop-fx-search",
                 TextFieldId::PluginSearch,
                 &self.plugin_search,
-                "Search effects or plugins...",
+                "Search effects and plugins",
                 Some(SEARCH),
                 self.focused_field == Some(TextFieldId::PluginSearch),
                 p,
@@ -2568,7 +2564,7 @@ impl MixerView {
                                 div()
                                     .text_size(px(10.0))
                                     .text_color(p.text_muted)
-                                    .child("Per-Mix Sends & Trims"),
+                                    .child("Volume in Each Mix"),
                             ),
                     ),
             )
@@ -2745,7 +2741,7 @@ impl MixerView {
                                 view.set_channel_mix_routed(id, col, true, cx);
                             }))
                             .child(icon(PLUS, 11.0, p.text_muted))
-                            .child(format!("Route to {lbl}")),
+                            .child(format!("Send to {lbl}")),
                     )
             };
 
@@ -2764,7 +2760,7 @@ impl MixerView {
                     .pt(px(2.0))
                     .text_size(px(10.0))
                     .text_color(p.text_muted)
-                    .child("Tip: Right-click any mix chip on a strip to mute it individually."),
+                    .child("Right-click a mix on a channel to mute it there."),
             );
 
         let est_h = (104.0 + visible_mixes.len() as f32 * 36.0).clamp(150.0, 380.0);
@@ -2813,7 +2809,7 @@ impl MixerView {
                     .text_size(px(TEXT_CAPTION))
                     .text_color(p.text_muted)
                     .child(
-                        "Free MIT open source. Support ongoing updates on GitHub Sponsors or Ko-fi.",
+                        "AudTato is free and open source. If it helps you, you can chip in here.",
                     ),
             )
             .child(
@@ -2843,7 +2839,7 @@ impl MixerView {
                 menu_item(
                     "pop-sup-settings",
                     Some(SLIDERS),
-                    "About & Support in Settings",
+                    "About AudTato",
                     false,
                     p.text_secondary,
                     p,
