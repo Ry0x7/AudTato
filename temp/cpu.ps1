@@ -43,8 +43,8 @@ for ($i = 0; $i -lt $n; $i++) { $v = [int16](9000 * [Math]::Sin($i * 2 * [Math]:
 function Tone($on) { if ($on) { $script:tone = Start-Process pwsh -ArgumentList '-NoProfile','-Command',"`$p = New-Object Media.SoundPlayer '$wav'; `$p.PlayLooping(); Start-Sleep 3600" -PassThru -WindowStyle Hidden; Start-Sleep 4 } elseif ($script:tone) { Stop-Process $script:tone -Force; $script:tone = $null; Start-Sleep 4 } }
 function Times { $script:proc.Refresh(); $h = @{}; foreach ($t in $script:proc.Threads) { try { $h[$t.Id] = $t.TotalProcessorTime.TotalMilliseconds } catch {} }; $h }
 $syms = [ordered]@{}
-function Where($a) { foreach ($m in $script:mods) { if ($a -ge $m.b -and $a -lt $m.e) { return "$($m.n)+0x$(($a - $m.b).ToString('x'))" } }; $null }
-function Measure($what, $sec = 15) {
+function Locate($a) { foreach ($m in $script:mods) { if ($a -ge $m.b -and $a -lt $m.e) { return "$($m.n)+0x$(($a - $m.b).ToString('x'))" } }; $null }
+function Gauge($what, $sec = 8) {
   $a = Times; $p0 = $script:proc.TotalProcessorTime.TotalMilliseconds; $sw = [Diagnostics.Stopwatch]::StartNew(); Start-Sleep $sec
   $b = Times; $el = $sw.Elapsed.TotalMilliseconds; $tot = ($script:proc.TotalProcessorTime.TotalMilliseconds - $p0) / $el * 100
   "RESULT {0,-34} {1,6:n2}% of one core  visible={2}" -f $what, $tot, [T]::IsWindowVisible($script:hwnd)
@@ -54,8 +54,8 @@ function Measure($what, $sec = 15) {
     $script:mods = $script:proc.Modules | ForEach-Object { [pscustomobject]@{ n = $_.ModuleName; b = [uint64]$_.BaseAddress.ToInt64(); e = [uint64]($_.BaseAddress.ToInt64() + $_.ModuleMemorySize) } }
     "  HOT THREAD $([T]::Name($rows[0].id))"
     $sm = [T]::Sample($script:proc.Id, $rows[0].id, 60)
-    $sm | ForEach-Object { Where $_[0] } | Group-Object | Sort-Object Count -Descending | Select-Object -First 8 | ForEach-Object { "    IP $($_.Count) $($_.Name)" }
-    $sm | ForEach-Object { $seen = @{}; foreach ($x in $_) { $q = Where $x; if ($q -and $q -like 'audtato*') { $seen[$q] = 1 } }; $seen.Keys } | Group-Object | Sort-Object Count -Descending | Select-Object -First 60 | ForEach-Object { "    ST $($_.Count) $($_.Name)" }
+    $sm | ForEach-Object { Locate $_[0] } | Group-Object | Sort-Object Count -Descending | Select-Object -First 8 | ForEach-Object { "    IP $($_.Count) $($_.Name)" }
+    $sm | ForEach-Object { $seen = @{}; foreach ($x in $_) { $q = Locate $x; if ($q -and $q -like 'audtato*') { $seen[$q] = 1 } }; $seen.Keys } | Group-Object | Sort-Object Count -Descending | Select-Object -First 60 | ForEach-Object { "    ST $($_.Count) $($_.Name)" }
   }
 }
 function Launch($more = @{}, $argv = @()) {
@@ -70,8 +70,8 @@ function Launch($more = @{}, $argv = @()) {
 }
 function Tray { [void][T]::PostMessageW($script:hwnd, 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 4 }
 function Show { [void][T]::ShowWindow($script:hwnd, 5); [void][T]::SetForegroundWindow($script:hwnd); Start-Sleep 4 }
-Launch; Measure 'open, silent'; Tray; Measure 'tray, silent'; Tone $true; Measure 'tray, sound started in tray'
-Show; Measure 'open, sound'; Tray; Measure 'tray, sound'; Tone $false; Measure 'tray, sound stopped'
-[void][T]::ShowWindow($hwnd, 6); Start-Sleep 3; Measure 'minimized, silent'; Tone $true; Measure 'minimized, sound'; Tone $false
-Launch @{} @('--minimized'); Measure 'started in tray, silent'; Tone $true; Measure 'started in tray, sound'; Tone $false
+Launch; Gauge 'open, silent'; Tray; Gauge 'tray, silent'; Tone $true; Gauge 'tray, sound started in tray'
+Show; Gauge 'open, sound'; Tray; Gauge 'tray, sound'; Tone $false; Gauge 'tray, sound stopped'
+[void][T]::ShowWindow($hwnd, 6); Start-Sleep 3; Gauge 'minimized, silent'; Tone $true; Gauge 'minimized, sound'; Tone $false
+Launch @{} @('--minimized'); Gauge 'started in tray, silent'; Tone $true; Gauge 'started in tray, sound'; Tone $false
 Stop-Process $script:proc -Force
