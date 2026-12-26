@@ -104,13 +104,29 @@ for (const [found] of indexHtml.matchAll(/\d+\.\d+\.\d+/g)) {
 for (const url of ["https://github.com/sponsors/Ry0x7", "https://ko-fi.com/ry0x7"]) {
   assert.ok(indexHtml.includes(`href="${url}"`), `site/index.html must link to ${url}`);
 }
-// Browsers can keep an old styles.css after a deploy, so its address must change with its content.
-const stylesCss = readRepoFile("site/styles.css").replaceAll("\r\n", "\n");
-const stylesHash = createHash("sha256").update(stylesCss).digest("hex").slice(0, 8);
-assert.ok(
-  indexHtml.includes(`href="./styles.css?v=${stylesHash}"`),
-  `site/styles.css changed: set its link in site/index.html to ./styles.css?v=${stylesHash}`,
-);
+// Browsers can keep an old file after a deploy, so its address must change with its content.
+for (const file of ["styles.css", "scene.js"]) {
+  const content = readRepoFile(`site/${file}`).replaceAll("\r\n", "\n");
+  const hash = createHash("sha256").update(content).digest("hex").slice(0, 8);
+  assert.ok(
+    indexHtml.includes(`"./${file}?v=${hash}"`),
+    `site/${file} changed: set its address in site/index.html to ./${file}?v=${hash}`,
+  );
+  for (const [, asset] of content.matchAll(/"\.\/(assets\/[^"]+)"/g)) {
+    assert.ok(fs.existsSync(path.join(repoRoot, "site", asset)), `site/${asset} is missing`);
+  }
+}
+// The theme swatches show the app's own colors and pictures.
+const themeColors = readRepoFile("src/ui/design/theme.rs").toLowerCase();
+const themeRows = [...indexHtml.matchAll(/^ +\["([^"]+)", ("#.+)\],$/gm)];
+assert.equal(themeRows.length, 17, "site/index.html must list the app's 17 themes");
+for (const [n, [, name, colors]] of themeRows.entries()) {
+  for (const [, color] of colors.matchAll(/#(\w{6})/g)) {
+    assert.ok(themeColors.includes(`0x${color}`), `theme.rs has no #${color}, which the website uses for ${name}`);
+  }
+  const picture = `site/assets/themes/${name.toLowerCase().replace("é", "e").replace(" ", "-")}.webp`;
+  assert.ok(n === 0 || fs.existsSync(path.join(repoRoot, picture)), `${picture} is missing`);
+}
 for (const [, file] of indexHtml.matchAll(/(?:href|src)="\.\/([^"?]+)[^"]*"/g)) {
   assert.ok(fs.existsSync(path.join(repoRoot, "site", file)), `site/${file} is missing`);
 }
