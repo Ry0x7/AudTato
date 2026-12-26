@@ -1566,7 +1566,9 @@ impl MixerView {
                 }
                 summary
             }
-            TransitionPath::Fresh if wiz.mixer_layout == MixerLayout::Matrix => "Wave Link".to_owned(),
+            TransitionPath::Fresh if wiz.mixer_layout == MixerLayout::Matrix => {
+                "Wave Link".to_owned()
+            }
             TransitionPath::Fresh => "Potato".to_owned(),
         };
 
