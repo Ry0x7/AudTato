@@ -55,22 +55,22 @@ if ($which -eq 'before') {
   Seed; Fresh; Esc; Click 27 322; Click 431 162; Scroll 640 600; Shot 'settings'
   exit 0
 }
-Fresh; Shot 'vm-1-wizard'; Click 858 254 2500; Shot 'vm-2-review'; Scroll 640 500; Shot 'vm-3-review'
+Fresh; Shot 'vm-1-wizard'; Click 858 273 2500; Shot 'vm-2-review'; Scroll 640 500; Shot 'vm-3-review'
 Click 905 (Blue) 4000; Click 440 (Blue) 3000; Shot 'vm-6-undone'
 $u = (State | ConvertFrom-Json -AsHashtable).mixer; $k = (Get-Content "$data\profiles\Before Voicemeeter Import.json" -Raw | ConvertFrom-Json -AsHashtable).snapshot
 $same = $true; foreach ($n in $k.Keys) { if (($k[$n] | ConvertTo-Json -Depth 40) -ne ($u[$n] | ConvertTo-Json -Depth 40)) { $same = $false; "differs: $n" } }
 Check 'undo gives back exactly the old mixer' $same
-Click 858 254 2500; Click 905 (Blue) 4000; Shot 'vm-4-next'; Esc; Start-Sleep 2; Shot 'vm-5-mixer'
+Click 858 273 2500; Click 905 (Blue) 4000; Shot 'vm-4-next'; Esc; Start-Sleep 2; Shot 'vm-5-mixer'
 $s = State; Check 'Voicemeeter names, umlaut included, came over' ($s -match "M.ller's Mic" -and $s -match 'Desktop')
 Check 'Voicemeeter console is on' ($s -match '"voicemeeter_mode":\s*true')
 Check 'old mixer saved' (Test-Path "$data\profiles\Before Voicemeeter Import.json")
 Remove-Item $vmFile; Seed; Remove-Item $vmFile
-Fresh; Shot 'wl-1-wizard'; Click 858 254 2500; Shot 'wl-2-review'; Scroll 640 500; Shot 'wl-3-review'
+Fresh; Shot 'wl-1-wizard'; Click 858 273 2500; Shot 'wl-2-review'; Scroll 640 500; Shot 'wl-3-review'
 Click 905 (Blue) 6000; Shot 'wl-4-next'
 $s = State; Check 'Wave Link apps came over' ($s -match 'Discord.exe' -and $s -match 'Spotify.exe')
 Esc; Shot 'wl-5-mixer'
 # over an existing setup, then undo, then damaged files, from Settings
 Seed; Fresh $true; Click 27 322; Click 431 162; Scroll 640 600; Shot 'settings'
 Check 'a second import on top of a setup keeps both' (Test-Path "$data\profiles\Before Wave Link 3 Import.json")
-Set-Content $vmFile 'not a setup'; Remove-Item $wlDir -Recurse -Force; Fresh; Click 858 254 2500; Shot 'damaged'
+Set-Content $vmFile 'not a setup'; Remove-Item $wlDir -Recurse -Force; Fresh; Click 858 273 2500; Shot 'damaged'
 "FAILED CHECKS: $script:bad"; exit $script:bad
