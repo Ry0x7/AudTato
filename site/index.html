@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>AudTato, a free audio mixer for Windows</title>
     <meta name="description" content="You hear one mix, your stream hears another. AudTato gives every app, mic and device its own fader. Free and open source, for Windows 10 and 11." />
-    <meta name="theme-color" content="#F2F5FA" />
+    <meta name="theme-color" content="#0A84FF" />
     <link rel="canonical" href="https://audtato.ry0x7.dev/" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
 
@@ -25,76 +25,85 @@
     <meta name="twitter:image" content="https://audtato.ry0x7.dev/assets/og-card.png" />
 
     <link rel="preload" href="./assets/gabarito.woff2" as="font" type="font/woff2" crossorigin />
-    <link rel="stylesheet" href="./styles.css?v=a823481a" />
+    <link rel="stylesheet" href="./styles.css?v=e76f38ff" />
   </head>
 
   <body>
     <a class="skip-link" href="#app">Skip to the app</a>
 
-    <!-- The page is cut in two like the logo: above is what you hear, below is what the stream hears. -->
-    <div class="cut">
+    <!-- One desk stands behind these five screens and moves as the page scrolls (scene.js).
+         Without 3D graphics each screen shows its own picture instead. -->
+    <main class="show" id="top">
+      <div class="stand"><canvas id="desk" aria-hidden="true"></canvas></div>
+
       <header class="wrap top">
-        <a class="brand" href="#top" id="top"><img src="./assets/audtato-logo.svg" width="40" height="40" alt="" />AudTato</a>
+        <a class="brand" href="#top"><img src="./assets/audtato-logo.svg" width="40" height="40" alt="" />AudTato</a>
         <nav aria-label="Main">
+          <a href="./demo/">Demo</a>
           <a href="https://github.com/Ry0x7/AudTato">GitHub</a>
           <a href="#sponsor">Sponsor</a>
         </nav>
       </header>
 
-      <main class="wrap hero">
-        <div class="intro">
-          <h1><span>You hear one mix.</span> <span>Your stream hears another.</span></h1>
-          <p>AudTato is a free audio mixer for Windows. Every app, mic and device gets its own fader in both mixes.</p>
-          <div class="start">
-            <a class="button" href="https://github.com/Ry0x7/AudTato/releases/download/v0.2.9/AudTato-Setup-0.2.9-x64.exe">Download for Windows</a>
-            <a class="try" href="./demo/">Try it in your browser</a>
-          </div>
-          <p class="small"><span id="version">v0.2.9</span> for Windows 10 and 11. Installs without admin rights.</p>
-        </div>
-
-        <div class="mixer" role="group" aria-label="Demo: how loud each app is in your headphones and on your stream">
-          <p class="side you" aria-hidden="true">In your headphones</p>
-          <p class="side them" aria-hidden="true">On your stream</p>
-          <div class="app">
-            <span class="up" style="--v: 30"><input type="range" min="0" max="100" value="30" aria-label="Alerts, in your headphones" /><i></i></span>
-            <b>Alerts</b>
-            <span class="down" style="--v: 34"><input type="range" min="0" max="100" value="34" aria-label="Alerts, on your stream" /><i></i></span>
-          </div>
-          <div class="app">
-            <span class="up" style="--v: 52"><input type="range" min="0" max="100" value="52" aria-label="Browser, in your headphones" /><i></i></span>
-            <b>Browser</b>
-            <span class="down" style="--v: 18"><input type="range" min="0" max="100" value="18" aria-label="Browser, on your stream" /><i></i></span>
-          </div>
-          <div class="app">
-            <span class="up" style="--v: 80"><input type="range" min="0" max="100" value="80" aria-label="Music, in your headphones" /><i></i></span>
-            <b>Music</b>
-            <span class="down" style="--v: 0"><input type="range" min="0" max="100" value="0" aria-label="Music, on your stream" /><i></i></span>
-          </div>
-          <div class="app">
-            <span class="up" style="--v: 100"><input type="range" min="0" max="100" value="100" aria-label="Game, in your headphones" /><i></i></span>
-            <b>Game</b>
-            <span class="down" style="--v: 66"><input type="range" min="0" max="100" value="66" aria-label="Game, on your stream" /><i></i></span>
-          </div>
-          <div class="app">
-            <span class="up" style="--v: 70"><input type="range" min="0" max="100" value="70" aria-label="Chat, in your headphones" /><i></i></span>
-            <b>Chat</b>
-            <span class="down" style="--v: 48"><input type="range" min="0" max="100" value="48" aria-label="Chat, on your stream" /><i></i></span>
-          </div>
-          <div class="app">
-            <span class="up" style="--v: 38"><input type="range" min="0" max="100" value="38" aria-label="System, in your headphones" /><i></i></span>
-            <b>System</b>
-            <span class="down" style="--v: 0"><input type="range" min="0" max="100" value="0" aria-label="System, on your stream" /><i></i></span>
-          </div>
-          <div class="app mic">
-            <span class="up" style="--v: 0"><input type="range" min="0" max="100" value="0" aria-label="Mic, in your headphones" /><i></i></span>
-            <b>Mic</b>
-            <span class="down" style="--v: 100"><input type="range" min="0" max="100" value="100" aria-label="Mic, on your stream" /><i></i></span>
+      <section class="hero">
+        <h1><span>You hear one mix.</span> <span>Your stream hears another.</span></h1>
+        <picture class="still">
+          <source media="(max-aspect-ratio: 1)" srcset="./assets/desk-hero-tall.webp" />
+          <img src="./assets/desk-hero.webp" width="1600" height="1000" alt="AudTato drawn as a mixing desk: seven channels cut into a light half and a dark half, with the app on a screen behind" />
+        </picture>
+        <div class="wrap foot">
+          <p>AudTato is a free audio mixer app for Windows. Every app, mic and device gets its own fader in both mixes.</p>
+          <div>
+            <div class="start">
+              <a class="button" href="https://github.com/Ry0x7/AudTato/releases/download/v0.2.9/AudTato-Setup-0.2.9-x64.exe">Download for Windows</a>
+              <a class="try" href="./demo/">Try it in your browser</a>
+            </div>
+            <p class="small"><span id="version">v0.2.9</span> for Windows 10 and 11. Installs without admin rights.</p>
           </div>
         </div>
+      </section>
 
-        <p class="aside">Play music for yourself and keep it off the stream. Send your mic out without hearing it back.</p>
-      </main>
-    </div>
+      <section class="mixes wrap">
+        <div>
+          <h2>Two faders for every app</h2>
+          <p>The light half is what you hear. The dark half is what your stream hears. Play music for yourself and keep it off the stream.</p>
+          <p class="hands">Drag them.</p>
+        </div>
+        <picture class="still">
+          <source media="(max-aspect-ratio: 1)" srcset="./assets/desk-mixes-tall.webp" />
+          <img src="./assets/desk-mixes.webp" width="1600" height="1000" loading="lazy" alt="Faders up close. Music is up on the light half and all the way down on the dark half" />
+        </picture>
+      </section>
+
+      <section class="pads wrap">
+        <div>
+          <h2>Pads for your sounds</h2>
+          <p>Play them into your mix, the stream or both.</p>
+          <p class="hands">Press one.</p>
+        </div>
+        <picture class="still">
+          <source media="(max-aspect-ratio: 1)" srcset="./assets/desk-pads-tall.webp" />
+          <img src="./assets/desk-pads.webp" width="1600" height="1000" loading="lazy" alt="Six colored sound pads" />
+        </picture>
+      </section>
+
+      <section class="themes wrap">
+        <div>
+          <h2>17 themes</h2>
+          <fieldset id="themes"><legend>Theme</legend></fieldset>
+          <p id="theme-name" aria-live="polite"></p>
+        </div>
+        <img class="still" id="theme-picture" src="./assets/themes.webp" width="1280" height="420" loading="lazy" alt="AudTato in several of its themes, from light to dark" />
+      </section>
+
+      <section class="window wrap">
+        <div>
+          <h2>There's no box to buy</h2>
+          <p>All of it runs in this window, on the PC you already have.</p>
+        </div>
+        <img class="still" src="./assets/app-grid.webp" width="1280" height="818" loading="lazy" alt="The AudTato app: a grid with an app on each row and a fader for My Mix and Stream Mix" />
+      </section>
+    </main>
 
     <section class="wrap stage" id="app" tabindex="-1" aria-label="Pictures of the app">
       <input type="radio" name="view" id="view-grid" checked />
@@ -108,7 +117,7 @@
         <label for="view-pads">Soundboard</label>
       </div>
       <figure>
-        <img src="./assets/app-grid.webp" width="1280" height="818" alt="AudTato's mixer: a grid with an app on each row and a fader for My Mix and Stream Mix" />
+        <img src="./assets/app-grid.webp" width="1280" height="818" loading="lazy" alt="AudTato's mixer: a grid with an app on each row and a fader for My Mix and Stream Mix" />
         <figcaption>One row per app, one column per mix. Add up to 8 mixes of your own.</figcaption>
       </figure>
       <figure>
@@ -123,11 +132,7 @@
         <img src="./assets/app-pads.webp" width="1280" height="818" loading="lazy" alt="The Soundboard page with a grid of sound pads" />
         <figcaption>Play your own sounds into your mix, the stream or both.</figcaption>
       </figure>
-    </section>
-
-    <section class="wrap themes">
-      <img src="./assets/themes.webp" width="1280" height="420" loading="lazy" alt="One AudTato window sliced into six of its themes, from light to dark" />
-      <p>17 themes, light ones too. Also inside: a recorder, global hotkeys, a mini mode and a local API for Stream Deck and scripts.</p>
+      <p>Also inside: a recorder, global hotkeys, a mini mode and a local API for Stream Deck and scripts.</p>
     </section>
 
     <section class="wrap get" id="install">
@@ -158,35 +163,70 @@
       </nav>
     </footer>
 
-    <script>
-      for (const fader of document.querySelectorAll(".app input")) {
-        fader.oninput = () => fader.parentElement.style.setProperty("--v", fader.value);
-      }
+    <script type="module">
+      // [name, accent, canvas, card, elevated, text, green, amber], straight from the app's theme.rs
+      const THEMES = [
+        ["Obsidian Pro", "#006ee6", "#101115", "#1c1e26", "#262934", "#f5f6f8", "#30d158", "#ff9f0a"],
+        ["Mocha", "#cba6f7", "#14141f", "#222336", "#313244", "#cdd6f4", "#a6e3a1", "#f9e2af"],
+        ["Macchiato", "#c6a0f6", "#1e2030", "#24273a", "#363a4f", "#cad3f5", "#a6da95", "#eed49f"],
+        ["Frappé", "#ca9ee6", "#292c3c", "#303446", "#414559", "#c6d0f5", "#a6d189", "#e5c890"],
+        ["Latte", "#6e27d9", "#c6cbd7", "#d5dae5", "#c2c8d6", "#181a2b", "#186622", "#8a4a00"],
+        ["Tokyo Night", "#7aa2f7", "#16161e", "#1f2335", "#292e42", "#c0caf5", "#9ece6a", "#e0af68"],
+        ["Nord", "#88c0d0", "#242933", "#3b4252", "#434c5e", "#eceff4", "#a3be8c", "#ebcb8b"],
+        ["Dracula", "#bd93f9", "#1e1f29", "#282a36", "#343746", "#f8f8f2", "#50fa7b", "#ffb86c"],
+        ["Gruvbox Dark", "#fe8019", "#1d2021", "#32302f", "#3c3836", "#ebdbb2", "#b8bb26", "#fabd2f"],
+        ["Rosé Pine", "#ebbcba", "#16141f", "#1f1d2e", "#26233a", "#e0def4", "#9ccfd8", "#f6c177"],
+        ["Everforest Dark", "#a7c080", "#232a2e", "#2d353b", "#343f44", "#d3c6aa", "#83c092", "#dbbc7f"],
+        ["Wave Charcoal", "#22c55e", "#1c1c1c", "#262626", "#333333", "#f2f2f2", "#22c55e", "#f59e0b"],
+        ["Studio Light", "#0052b4", "#c7cdd6", "#d5dbe3", "#c3cad4", "#0f141d", "#116634", "#8a4800"],
+        ["Midnight Slate", "#3b82f6", "#0c111c", "#141d2f", "#1d2940", "#f1f5f9", "#38bdf8", "#fbbf24"],
+        ["Warm Carbon", "#f59e0b", "#141210", "#1f1c18", "#2a2621", "#faf6f0", "#34d399", "#fb923c"],
+        ["Emerald Console", "#10b981", "#0b1411", "#13221d", "#1b2f28", "#ecfdf5", "#34d399", "#f59e0b"],
+        ["Rosewood Studio", "#f43f5e", "#150f16", "#221824", "#2e2131", "#faf5f9", "#34d399", "#fbbf24"],
+      ].map(([name, accent, canvas, card, elevated, ink, mint, amber], n) => ({
+        name, accent, canvas, card, elevated, ink, mint, amber,
+        picture: n ? `./assets/themes/${name.toLowerCase().replace("é", "e").replace(" ", "-")}.webp` : "./assets/app-grid.webp",
+      }));
 
-      // Scrolling plays the bars like level meters. They settle when it stops.
-      const bars = [...document.querySelectorAll(".app i")];
-      const still = matchMedia("(prefers-reduced-motion: reduce)");
-      let level = 0, last = 0, scrolled = scrollY;
-      function play(now) {
-        level *= 0.999 ** Math.min(now - last, 50);
-        last = now;
-        if (level < 0.01 || still.matches) level = 0;
-        bars.forEach((bar, n) => {
-          const app = n >> 1; // one app's two bars move together
-          const beat = Math.abs(Math.sin(now / (150 + app * 17) + app * 2));
-          bar.style.translate = level ? `0 ${(n % 2 ? -45 : 45) * level * beat}%` : "";
-        });
-        if (level) requestAnimationFrame(play);
+      const show = document.querySelector(".show");
+      const section = document.querySelector(".themes");
+      const picture = document.getElementById("theme-picture");
+      let room, chosen = false;
+      function wear(theme) {
+        document.getElementById("theme-name").textContent = theme.name;
+        section.style.setProperty("--paper", theme.accent);
+        section.classList.toggle("deep", ["#006ee6", "#6e27d9", "#0052b4"].includes(theme.accent));
+        if (room) room.wear(theme);
+        else if (chosen) Object.assign(picture, { src: theme.picture, width: 1000, height: 639, alt: `AudTato in the ${theme.name} theme` });
       }
-      function louder(by) {
-        if (!level) requestAnimationFrame((now) => { last = now; play(now); });
-        level = Math.min(1, level + by);
+      const swatches = THEMES.map((theme, n) => {
+        const swatch = Object.assign(document.createElement("input"), { type: "radio", name: "theme", title: theme.name, checked: !n });
+        swatch.setAttribute("aria-label", theme.name);
+        swatch.style.background = `linear-gradient(135deg, ${theme.ink} 33%, ${theme.card} 33% 67%, ${theme.accent} 67%)`;
+        swatch.onchange = () => { chosen = true; wear(theme); };
+        return swatch;
+      });
+      document.getElementById("themes").append(...swatches);
+      wear(THEMES[0]);
+
+      // The desk is an extra: people who want less motion, or have no 3D graphics, keep the pictures.
+      if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        try {
+          const { openShowroom } = await import("./scene.js?v=96c25f06");
+          room = await openShowroom(show, document.getElementById("desk"), THEMES);
+          show.classList.add("live");
+          // Until someone picks a theme, the desk tries a few on by itself.
+          let next = 0;
+          setInterval(() => {
+            if (chosen || document.hidden || Math.abs(room.at - 3) > 0.2) return;
+            next = (next + 4) % THEMES.length;
+            swatches[next].checked = true;
+            wear(THEMES[next]);
+          }, 2200);
+        } catch (error) {
+          console.info("Showing pictures instead of the 3D desk:", error.message);
+        }
       }
-      addEventListener("scroll", () => {
-        louder(Math.abs(scrollY - scrolled) / 150);
-        scrolled = scrollY;
-      }, { passive: true });
-      louder(1);
     </script>
   </body>
 </html>
