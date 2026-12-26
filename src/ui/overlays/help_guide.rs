@@ -40,7 +40,7 @@ const fn card(title: &'static str, body: &'static str) -> HelpCard {
 }
 
 const QUICK_START: [HelpCard; 8] = [
-    card("Run the Setup Wizard", "It sets up your headphones, mic and Discord in four steps. The button below opens it again."),
+    card("Setup Wizard", "It sets up your headphones, mic and Discord in four steps. The button below opens it again."),
     card("My Mix and Stream Mix", "Every channel has two faders. My Mix is what you hear. Stream Mix is what your stream and recordings get. Link them to move both at once."),
     card("Wave Link and Potato", "Two mixer layouts, switched at the top of the Mixer. Each one keeps its own channels, routing and settings."),
     card("Hearing", "Picks what you listen to: My Mix, Stream or Both. Space switches between them."),
@@ -51,7 +51,7 @@ const QUICK_START: [HelpCard; 8] = [
 ];
 
 const MIXER_AUDIO: [HelpCard; 6] = [
-    card("Dual Output", "Play My Mix on your headset, your speakers or both. Ctrl+Shift+O switches between them."),
+    card("Second output", "Play My Mix on your headset, your speakers or both. Ctrl+Shift+O switches between them."),
     card("Audiophile Mode", "Plays music channels without effects, at 48 or 96 kHz where your device allows it."),
     card("More mixes", "Add up to 8 mixes of your own, each with its own device, volume and mute."),
     card("Move from another app", "AudTato finds your Voicemeeter or Wave Link 3 setup and shows what comes over before anything changes. You can undo it. Start in Setup Wizard or Settings."),

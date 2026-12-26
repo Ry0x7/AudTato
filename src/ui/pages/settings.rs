@@ -1526,7 +1526,7 @@ impl MixerView {
             .children(self.render_found_setups(true, p, cx))
             .child(setting_row(
                 "Potato Layout",
-                "Six empty channels with A1-A5 and B1-B3. Saves your current mix first",
+                "Six channels with A1-A5 and B1-B3. Saves your current mix first",
                 button("set-vm-potato", Some(SLIDERS), "Load Layout", p).on_click(cx.listener(
                     |view, _, _, cx| {
                         view.apply_voicemeeter_potato_preset(cx);
