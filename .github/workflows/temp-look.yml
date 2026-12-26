@@ -6,21 +6,21 @@ permissions:
   contents: read
 jobs:
   look:
-    strategy:
-      fail-fast: false
-      matrix:
-        ref: [main, shorter-name-plainer-app]
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with: { path: tools }
       - uses: actions/checkout@v4
-        with: { path: app, ref: "${{ matrix.ref }}" }
+        with: { path: app, ref: main }
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with: { workspaces: app, key: look, save-if: "${{ matrix.ref == 'main' }}" }
-      - run: cargo build -j 4
+        with: { workspaces: app, key: look, save-if: false }
+      - run: cargo build -j 4; Copy-Item target/debug/audtato.exe ../old.exe
+        working-directory: app
+      - uses: actions/checkout@v4
+        with: { path: app, ref: shorter-name-plainer-app, clean: false }
+      - run: cargo build -j 4; Copy-Item target/debug/audtato.exe ../new.exe
         working-directory: app
       - shell: pwsh
         run: ./tools/temp/look.ps1
