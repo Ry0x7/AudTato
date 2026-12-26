@@ -55,8 +55,7 @@ img { display: block; max-width: 100%; height: auto; }
 .show { position: relative; isolation: isolate; background: var(--blue); color: var(--tile); }
 .stand { position: absolute; inset: 0; z-index: 1; display: none; pointer-events: none; }
 .live .stand { display: block; }
-#desk { position: sticky; top: 0; display: block; width: 100%; height: 100vh; height: 100svh; pointer-events: auto; touch-action: pan-y; animation: arrive 500ms ease; }
-@keyframes arrive { from { opacity: 0; } }
+#desk { position: sticky; top: 0; display: block; width: 100%; height: 100vh; height: 100svh; pointer-events: auto; touch-action: pan-y; }
 
 .top { position: absolute; inset: 0 0 auto; z-index: 3; display: flex; align-items: center; justify-content: space-between; height: 88px; color: var(--bar); }
 .top nav { display: flex; gap: 28px; font-weight: 600; }
