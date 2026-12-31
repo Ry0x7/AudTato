@@ -38,12 +38,14 @@ mod win32_window {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, RECT, WPARAM};
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsIconic,
-        IsWindowVisible, IsZoomed, LoadImageW, PostMessageW, SendMessageW, SetClassLongPtrW,
-        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GCLP_HICON, GCLP_HICONSM,
-        GWL_STYLE, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, SC_MAXIMIZE, SC_MINIMIZE,
+        GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect,
+        IsIconic, IsWindowVisible, IsZoomed, LoadImageW, PostMessageW, SendMessageW,
+        SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_NOTOPMOST,
+        HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, SC_MAXIMIZE, SC_MINIMIZE,
         SC_RESTORE, SM_CXICON, SM_CXSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
         SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, WM_SETICON, WM_SYSCOMMAND,
         WS_MAXIMIZEBOX,
@@ -79,28 +81,75 @@ mod win32_window {
         }
     }
 
+    unsafe fn is_window_cloaked(hwnd: HWND) -> bool {
+        let mut cloaked: u32 = 0;
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            core::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+    }
+
+    unsafe fn is_opaque_occluder(candidate: HWND) -> bool {
+        if candidate.0.is_null()
+            || !IsWindowVisible(candidate).as_bool()
+            || IsIconic(candidate).as_bool()
+            || is_window_cloaked(candidate)
+        {
+            return false;
+        }
+        let ex_style = GetWindowLongPtrW(candidate, GWL_EXSTYLE) as u32;
+        super::is_opaque_occluder_ex_style(ex_style)
+    }
+
     pub fn window_render_tier(hwnd: isize) -> super::WindowRenderTier {
+        const MAX_Z_ORDER_STEPS: usize = 32;
         if hwnd == 0 {
             return super::WindowRenderTier::Foreground;
         }
         let h = HWND(hwnd as *mut core::ffi::c_void);
-        // SAFETY: read-only Win32 window state / rect queries on live HWNDs.
+        // SAFETY: read-only Win32/DWM window state, style, Z-order, and rect queries on live HWNDs.
         unsafe {
-            if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+            if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || is_window_cloaked(h) {
                 return super::WindowRenderTier::Hidden;
             }
             let fg = GetForegroundWindow();
             if fg == h {
                 return super::WindowRenderTier::Foreground;
             }
-            if !fg.0.is_null() && IsWindowVisible(fg).as_bool() && !IsIconic(fg).as_bool() {
-                let mut our_r = RECT::default();
+            let mut our_r = RECT::default();
+            if GetWindowRect(h, &mut our_r).is_err() {
+                return super::WindowRenderTier::Background;
+            }
+            let our_rect = (our_r.left, our_r.top, our_r.right, our_r.bottom);
+            if is_opaque_occluder(fg) {
                 let mut fg_r = RECT::default();
-                if GetWindowRect(h, &mut our_r).is_ok()
-                    && GetWindowRect(fg, &mut fg_r).is_ok()
+                if GetWindowRect(fg, &mut fg_r).is_ok()
+                    && super::rect_covers((fg_r.left, fg_r.top, fg_r.right, fg_r.bottom), our_rect)
+                {
+                    return super::WindowRenderTier::Hidden;
+                }
+            }
+            let mut cur = h;
+            for _ in 0..MAX_Z_ORDER_STEPS {
+                let Ok(prev) = GetWindow(cur, GW_HWNDPREV) else {
+                    break;
+                };
+                if prev.0.is_null() || prev == cur {
+                    break;
+                }
+                cur = prev;
+                if cur == fg || !is_opaque_occluder(cur) {
+                    continue;
+                }
+                let mut prev_r = RECT::default();
+                if GetWindowRect(cur, &mut prev_r).is_ok()
                     && super::rect_covers(
-                        (fg_r.left, fg_r.top, fg_r.right, fg_r.bottom),
-                        (our_r.left, our_r.top, our_r.right, our_r.bottom),
+                        (prev_r.left, prev_r.top, prev_r.right, prev_r.bottom),
+                        our_rect,
                     )
                 {
                     return super::WindowRenderTier::Hidden;
@@ -230,6 +279,31 @@ mod win32_window {
         }
     }
 
+    /// Pins or unpins the native Win32 window above normal windows without stealing focus.
+    pub fn sync_always_on_top_hwnd(hwnd: isize, topmost: bool) {
+        if hwnd == 0 {
+            return;
+        }
+        let h = HWND(hwnd as *mut core::ffi::c_void);
+        let z = if topmost {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        // SAFETY: `h` is a live top-level Win32 window handle owned by this process.
+        unsafe {
+            let _ = SetWindowPos(
+                h,
+                Some(z),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
     pub fn hide_hwnd(hwnd: isize) {
         if hwnd == 0 {
             return;
@@ -264,12 +338,22 @@ mod win32_window {
 /// Visibility/focus tier governing how aggressively UI VU meters repaint the D3D11 swapchain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WindowRenderTier {
-    /// Minimized, hidden to tray, or fully covered behind a fullscreen game: 0 meter redraws.
+    /// Minimized, hidden to tray, cloaked on another virtual desktop, or occluded: 0 meter redraws.
     Hidden,
-    /// Visible (e.g. on a second monitor) while another app/game has focus: throttled ~15 Hz meters.
+    /// Visible (e.g. on a second monitor) while another app/game has focus: throttled ~10 Hz meters.
     Background,
     /// Active foreground window: smooth ~30 Hz meters.
     Foreground,
+}
+
+const WIN32_WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+const WIN32_WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+const WIN32_WS_EX_LAYERED: u32 = 0x0008_0000;
+
+/// Pure Win32 `GWL_EXSTYLE` filter: returns `false` for layered, transparent, or tool windows so
+/// overlays/tooltips above AudTato never falsely classify the window as occluded.
+pub(crate) const fn is_opaque_occluder_ex_style(ex_style: u32) -> bool {
+    (ex_style & (WIN32_WS_EX_LAYERED | WIN32_WS_EX_TRANSPARENT | WIN32_WS_EX_TOOLWINDOW)) == 0
 }
 
 /// True when `outer` (`left, top, right, bottom`) completely encloses `inner` with positive area.
@@ -330,6 +414,21 @@ pub(crate) fn sync_window_mini_mode(window: &Window, mini_mode: bool) {
     #[cfg(not(windows))]
     {
         let _ = (window, mini_mode);
+    }
+}
+
+/// Pins or unpins the native window above normal windows (e.g. for Mini Mode).
+pub(crate) fn sync_window_always_on_top(window: &Window, topmost: bool) {
+    #[cfg(windows)]
+    {
+        let hwnd = win32_window::window_hwnd(window);
+        if hwnd != 0 {
+            win32_window::sync_always_on_top_hwnd(hwnd, topmost);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, topmost);
     }
 }
 
@@ -613,6 +712,9 @@ pub fn run_with_application(
                 if settings.mini_mode {
                     win32_window::sync_mini_mode_hwnd(hwnd, true);
                 }
+                if settings.mini_mode && settings.mini_always_on_top {
+                    win32_window::sync_always_on_top_hwnd(hwnd, true);
+                }
                 if effective_minimized {
                     win32_window::hide_hwnd(hwnd);
                 }
@@ -623,7 +725,7 @@ pub fn run_with_application(
             window.on_window_should_close(cx, move |window, cx| {
                 if !quitting_should_close.get() && close_flag_should_close.get() && tray_available {
                     if let Some(ent) = view_should_close.borrow().clone() {
-                        ent.update(cx, |view, cx| view.mark_window_hidden(cx));
+                        ent.update(cx, |view, cx| view.mark_window_hidden_from_user(cx));
                     }
                     hide_window_to_tray(window);
                     return false;
@@ -708,7 +810,7 @@ pub fn run_with_application(
             let hwnd = win_hwnd.get();
             if win32_window::is_foreground_and_visible(hwnd) {
                 if let Some(ent) = view_entity.borrow().clone() {
-                    ent.update(cx, |view, cx| view.mark_window_hidden(cx));
+                    ent.update(cx, |view, cx| view.mark_window_hidden_from_user(cx));
                 }
                 win32_window::hide_hwnd(hwnd);
             } else {
@@ -966,5 +1068,31 @@ mod tests {
             restored, full_style,
             "Leaving Mini Mode must restore WS_MAXIMIZEBOX"
         );
+    }
+
+    #[test]
+    fn opaque_occluder_ex_style_skips_layered_transparent_and_tool_windows() {
+        assert!(is_opaque_occluder_ex_style(0));
+        // Normal top-level window styles (e.g. WS_EX_WINDOWEDGE | WS_EX_APPWINDOW).
+        assert!(is_opaque_occluder_ex_style(0x0004_0100));
+        assert!(!is_opaque_occluder_ex_style(WIN32_WS_EX_LAYERED));
+        assert!(!is_opaque_occluder_ex_style(WIN32_WS_EX_TRANSPARENT));
+        assert!(!is_opaque_occluder_ex_style(WIN32_WS_EX_TOOLWINDOW));
+        assert!(!is_opaque_occluder_ex_style(
+            0x0004_0100 | WIN32_WS_EX_LAYERED
+        ));
+        assert!(!is_opaque_occluder_ex_style(
+            WIN32_WS_EX_TOOLWINDOW | WIN32_WS_EX_TRANSPARENT
+        ));
+
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+            };
+            assert_eq!(WIN32_WS_EX_LAYERED, WS_EX_LAYERED.0);
+            assert_eq!(WIN32_WS_EX_TRANSPARENT, WS_EX_TRANSPARENT.0);
+            assert_eq!(WIN32_WS_EX_TOOLWINDOW, WS_EX_TOOLWINDOW.0);
+        }
     }
 }

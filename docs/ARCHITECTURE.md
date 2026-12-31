@@ -23,10 +23,13 @@ drivers/      optional virtual audio driver
 
 ## Rules that must hold
 
-- **Audio thread:** no heap allocation, blocking locks, syscalls or logging. State arrives through a lock-free ring buffer, plugins are called with `try_lock`, and NaN, Inf and subnormal samples are removed.
-- **No idle work:** meters publish only when values visibly change, meter ticks redraw only the meters, and hidden windows skip the FFT. The one periodic timer runs while recording.
+- **Audio thread:** no heap allocation, blocking locks, syscalls or logging. State arrives through a lock-free ring buffer, plugins are called with `try_lock` (guarded by per-channel active plugin flags), secondary render `write_paced` calls are batched once per hardware wake using pre-sized buffers, ducking coefficients are cached on control-rate updates, and NaN, Inf and subnormal samples are removed.
+- **No idle work:** backend meters publish only when values visibly change (~30 Hz normal / ~12 Hz Eco). UI meter redraws run at 30/10 Hz foreground/background (12/5 Hz in Eco mode), drop to `0 Hz` when hidden, `DWMWA_CLOAKED` on another virtual desktop, or occluded behind an opaque window in Z-order (with a 250 ms minimize-wake suppression guard), and diff quantized per-widget signatures across all 8 live meter/spectrum/badge leaf views so unchanged widgets skip repaints. `set_master_spectrum_active` gates the local 2048-pt master FFT to visible master spectrum widgets or active WebSocket subscribers while keeping the selected-channel EQ spectrum active; spectrum hop scales at `>= 88.2 kHz` (`1024`/`4096`). The one periodic timer runs while recording.
+- **Diagnostics:** `audtato-report.txt` includes privacy-safe per-channel active DSP stages, input channel mode, plugin active/bypassed counts, and low-resource/mini-mode flags without logging plugin names or file paths.
 - **Recovery:** a supervisor loop handles unplugged devices, sleep and stalled clocks, then reattaches your preferred device.
-- **Workspaces:** the Wave Link and Potato layouts are saved separately. Switching resets DSP state and crossfades.
+- **Workspaces:** Wave Link and Potato layouts are saved separately. Switching resets DSP state and crossfades. The `Auto | Simple | Full` mixer mode (`simple_mixer`) changes presentation only; Auto shows the vertical console Simple Mixer (Mic + output strips with short-window horizontal fallback) for one visible hardware capture input and two visible output mixes without modifying channels, mixes, or routing.
+- **Mini Mode:** the adaptive `400×560` overlay (`src/ui/overlays/mini_mode.rs`) switches between a 3-strip vertical mini-console for Simple setups and multi-channel hardware rows with `console_fader` controls for larger setups, with an opt-in Win32 always-on-top pin (`mini_always_on_top`), 1-click mic cleanup toggle, direct FX jump, clickable unity-reset readouts, and keyboard focus/arrow control.
+- **Effects tabs & EQ graph:** `Mic` and `Audio` tabs on the Effects page and quick FX sheet filter mic cleanup/voice tools and playback/spatial tools while keeping the 8-band EQ (`src/ui/pages/effects/eq_graph.rs`: continuous drag with stable grab offset, locked band crossing, outside-bounds release, VSync-coalesced live updates, precomputed curve evaluation, auto-flipping HUD, and keyboard tuning), VST3/VST2/CLAP plugin rack, compressor, limiter, and Intellipan shared for the selected channel.
 - **Echo safety:** `System` and `Mic` stay off `A1` by default, and duplicate captures of one device are dropped. Discord Stream Safe keeps voice chat out of game and screen capture.
 - **Faders:** linked faders apply the same dB change to both buses. Solo affects the monitor bus only.
 
@@ -47,17 +50,17 @@ drivers/      optional virtual audio driver
 
 Each channel runs these in order, then its plugin rack:
 
-1. Noise removal (RNNoise)
-2. Echo cancel and feedback suppression
+1. Noise removal (RNNoise: 10 ms strength slew, zero-delay bypass at 0%, linked speech-tracking hiss reduction, `-54 dBFS` / `2e-3` stereo latching with mono recovery)
+2. Echo cancel and feedback suppression (silent far-end fast path draining history while preserving learned weights, hoisted per-bin NLMS step-size normalization with `32×` fewer divisions, `fast_linear_to_db` notch-bank conversion, `-54 dBFS` / `2e-3` stereo latching with mono recovery)
 3. High-pass filter and 8-band EQ
 4. Auto-gain and voice enhancer
 5. De-esser
 6. Tone, pan and mono
 7. Spatial audio
 8. Audio enhancer
-9. Gate, compressor, limiter and mic ducking
+9. Gate (separated detector envelope, closed-state click clamp, `-96 dB` threshold support), compressor, limiter and mic ducking
 
-Plugin output is clamped, a crashing plugin is skipped on the next start, and plugin editors run on their own thread.
+Plugin output is clamped, a crashing plugin is skipped on the next start, and plugin editors run on their own thread. Bypassed VST3/VST2/CLAP slots deactivate off the RT thread (staying active if their editor window is open), preserving FX order and parameter state and reactivating cleanly on re-enable or editor open.
 
 ## Control API
 

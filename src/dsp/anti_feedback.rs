@@ -23,7 +23,7 @@ use crate::domain::models::{
     AntiFeedbackConfig, MAX_ANTI_FEEDBACK_SHIFT_HZ, MIN_ANTI_FEEDBACK_SHIFT_HZ,
 };
 
-use super::biquad::{sanitize_sample, Biquad, BiquadCoefficients};
+use super::biquad::{fast_linear_to_db, sanitize_sample, Biquad, BiquadCoefficients};
 
 // ---- PBFDAF Acoustic Echo Canceller constants ----
 const AEC_BLOCK: usize = 128;
@@ -34,6 +34,13 @@ const AEC_MU_BASE: f32 = 0.35;
 const AEC_LEAKAGE: f32 = 1.0 - 1e-4;
 const AEC_REG_EPS: f32 = 1e-4;
 const AEC_CONSTRAIN_PER_FRAME: usize = 2;
+const AEC_FAR_SILENT_ENERGY: f32 = 1e-8;
+/// Consecutive silent reference blocks needed to drain `ref_prev` + all `P` partitions.
+const AEC_SILENT_CLEAR_BLOCKS: u16 = (AEC_PARTITIONS + 1) as u16;
+/// Stereo divergence threshold (`2e-3` ~= -54 dBFS) so 2-ch USB mic ADC noise stays mono.
+const AEC_STEREO_DIFF_THRESH: f32 = 2e-3;
+/// Consecutive mono-like 128-sample blocks (~0.5 s at 48 kHz) before relaxing stereo AEC to mono.
+const AEC_MONO_RECOVER_BLOCKS: u16 = 188;
 
 // ---- Adaptive Notch Detector constants ----
 const DET_FFT: usize = 1024;
@@ -205,7 +212,10 @@ struct EchoCancellerState {
     err_r: [f32; AEC_BLOCK],
     mic_l: [f32; AEC_BLOCK],
     mic_r: [f32; AEC_BLOCK],
-    stereo_diff: bool,
+    block_stereo_diff: bool,
+    stereo_active: bool,
+    mono_blocks: u16,
+    far_silent_blocks: u16,
     frame_pos: usize,
     /// Circular ring of the `AEC_PARTITIONS` most recent reference spectra (bins `0..AEC_BINS`).
     x_hist_re: [[f32; AEC_BINS]; AEC_PARTITIONS],
@@ -243,7 +253,10 @@ impl EchoCancellerState {
             err_r: [0.0; AEC_BLOCK],
             mic_l: [0.0; AEC_BLOCK],
             mic_r: [0.0; AEC_BLOCK],
-            stereo_diff: false,
+            block_stereo_diff: false,
+            stereo_active: false,
+            mono_blocks: 0,
+            far_silent_blocks: AEC_SILENT_CLEAR_BLOCKS,
             frame_pos: 0,
             x_hist_re: [[0.0; AEC_BINS]; AEC_PARTITIONS],
             x_hist_im: [[0.0; AEC_BINS]; AEC_PARTITIONS],
@@ -273,7 +286,10 @@ impl EchoCancellerState {
         self.err_r.fill(0.0);
         self.mic_l.fill(0.0);
         self.mic_r.fill(0.0);
-        self.stereo_diff = false;
+        self.block_stereo_diff = false;
+        self.stereo_active = false;
+        self.mono_blocks = 0;
+        self.far_silent_blocks = AEC_SILENT_CLEAR_BLOCKS;
         self.frame_pos = 0;
         for p in 0..AEC_PARTITIONS {
             self.x_hist_re[p].fill(0.0);
@@ -298,19 +314,21 @@ impl EchoCancellerState {
         let r = sanitize_sample(r).clamp(-4.0, 4.0);
         let ref_s = sanitize_sample(ref_s).clamp(-4.0, 4.0);
         let pos = self.frame_pos;
-        if (l - r).abs() > 1e-6 {
-            self.stereo_diff = true;
+        if (l - r).abs() > AEC_STEREO_DIFF_THRESH {
+            self.block_stereo_diff = true;
         }
         self.ref_cur[pos] = ref_s;
         self.mic_l[pos] = l;
         self.mic_r[pos] = r;
 
         let el = sanitize_sample(l - self.echo_est_l[pos]);
-        let er = if self.stereo_diff {
-            sanitize_sample(r - self.echo_est_r[pos])
-        } else {
-            el
-        };
+        let er = sanitize_sample(
+            r - if self.stereo_active {
+                self.echo_est_r[pos]
+            } else {
+                self.echo_est_l[pos]
+            },
+        );
         self.err_l[pos] = el;
         self.err_r[pos] = er;
 
@@ -318,7 +336,7 @@ impl EchoCancellerState {
         if self.frame_pos >= AEC_BLOCK {
             self.finish_frame(strength);
             self.frame_pos = 0;
-            self.stereo_diff = false;
+            self.block_stereo_diff = false;
         }
         (el, er)
     }
@@ -330,12 +348,53 @@ impl EchoCancellerState {
             self.echo_est_l.fill(0.0);
             self.echo_est_r.fill(0.0);
             self.ref_prev.copy_from_slice(&self.ref_cur);
+            self.far_silent_blocks = 0;
             return;
+        }
+
+        // Engage dual-channel AEC only on real stereo divergence and relax back to mono after ~0.5 s.
+        let stereo_just_engaged = if self.block_stereo_diff {
+            self.mono_blocks = 0;
+            let engaged = !self.stereo_active;
+            self.stereo_active = true;
+            engaged
+        } else if self.stereo_active {
+            self.mono_blocks = self.mono_blocks.saturating_add(1);
+            if self.mono_blocks >= AEC_MONO_RECOVER_BLOCKS {
+                self.stereo_active = false;
+                self.mono_blocks = 0;
+            }
+            false
+        } else {
+            false
+        };
+        if stereo_just_engaged {
+            for p in 0..AEC_PARTITIONS {
+                self.w_r_re[p] = self.w_l_re[p];
+                self.w_r_im[p] = self.w_l_im[p];
+            }
+            self.constrain_cursor_r = self.constrain_cursor;
+        }
+
+        let ref_e: f32 = self.ref_cur.iter().map(|&v| v * v).sum();
+        let ref_silent = ref_e.is_finite() && ref_e <= AEC_FAR_SILENT_ENERGY;
+        let was_far_silent = self.far_silent_blocks >= AEC_SILENT_CLEAR_BLOCKS;
+        if ref_silent {
+            self.far_silent_blocks = self.far_silent_blocks.saturating_add(1);
+            // Once ref_prev and all P partitions are silent, bypass far-end FFT, power sums, and IFFT.
+            if self.far_silent_blocks > AEC_SILENT_CLEAR_BLOCKS
+                && self.far_energy_avg <= AEC_FAR_SILENT_ENERGY
+            {
+                self.diverge_streak = 0;
+                return;
+            }
+        } else {
+            self.far_silent_blocks = 0;
         }
 
         let mic_l_e: f32 = self.mic_l.iter().map(|&v| v * v).sum();
         let err_l_e: f32 = self.err_l.iter().map(|&v| v * v).sum();
-        let (err_e, diverged, severe_diverge) = if self.stereo_diff {
+        let (err_e, diverged, severe_diverge) = if self.stereo_active {
             let mic_r_e: f32 = self.mic_r.iter().map(|&v| v * v).sum();
             let err_r_e: f32 = self.err_r.iter().map(|&v| v * v).sum();
             let non_finite = !mic_l_e.is_finite()
@@ -352,7 +411,6 @@ impl EchoCancellerState {
             let div = severe || err_l_e > 4.0 * mic_l_e + 1e-5;
             (err_l_e, div, severe)
         };
-        let ref_e: f32 = self.ref_cur.iter().map(|&v| v * v).sum();
 
         // Update smoothed far-end energy across recent frames (tracks room tail).
         self.far_energy_avg = 0.85 * self.far_energy_avg + 0.15 * ref_e;
@@ -391,22 +449,29 @@ impl EchoCancellerState {
         }
 
         // 1. Adapt weights against the past reference spectra `x_hist` that generated `echo_est`.
-        if !diverged && self.far_energy_avg > 1e-8 {
+        if !diverged && !was_far_silent && self.far_energy_avg > AEC_FAR_SILENT_ENERGY {
             // Double-talk detector: attenuate adaptation when near-end vocal dominates error.
             let dtd = (self.far_energy_avg / (self.far_energy_avg + 2.0 * err_e)).clamp(0.04, 1.0);
             let mu = AEC_MU_BASE * (0.4 + 0.6 * strength) * dtd;
 
             self.adapt_channel_l(mu);
-            if self.stereo_diff {
+            if self.stereo_active {
                 self.adapt_channel_r(mu);
-            } else {
-                // Keep R weights synced cheaply only when stereo is needed; zero-cost on mono mics.
-                for p in 0..AEC_PARTITIONS {
-                    self.w_r_re[p] = self.w_l_re[p];
-                    self.w_r_im[p] = self.w_l_im[p];
-                }
-                self.constrain_cursor_r = self.constrain_cursor;
             }
+        }
+
+        // Final drain block: clear circular history & predicted echo once before bypassing FFTs.
+        if ref_silent && self.far_silent_blocks >= AEC_SILENT_CLEAR_BLOCKS {
+            self.ref_prev.fill(0.0);
+            for p in 0..AEC_PARTITIONS {
+                self.x_hist_re[p].fill(0.0);
+                self.x_hist_im[p].fill(0.0);
+            }
+            self.total_power.fill(0.0);
+            self.echo_est_l.fill(0.0);
+            self.echo_est_r.fill(0.0);
+            self.far_energy_avg = 0.0;
+            return;
         }
 
         // 2. Push the just-completed overlap-save reference block `[ref_prev, ref_cur]` into `x_hist`.
@@ -445,10 +510,8 @@ impl EchoCancellerState {
         // 3. Precompute `echo_est` for the NEXT 128-sample frame (strictly causal, 0 added latency).
         if !hard_reset {
             self.predict_echo_l();
-            if self.stereo_diff {
+            if self.stereo_active {
                 self.predict_echo_r();
-            } else {
-                self.echo_est_r.copy_from_slice(&self.echo_est_l);
             }
         }
     }
@@ -466,10 +529,15 @@ impl EchoCancellerState {
         self.err_re.copy_from_slice(&self.fft_re[..AEC_BINS]);
         self.err_im.copy_from_slice(&self.fft_im[..AEC_BINS]);
 
+        let mut norm_step = [0.0f32; AEC_BINS];
+        for (dst, &power) in norm_step.iter_mut().zip(&self.total_power) {
+            *dst = mu / (power + AEC_REG_EPS);
+        }
+
         for p in 0..AEC_PARTITIONS {
             let h = (self.x_head + p) % AEC_PARTITIONS;
             for f in 0..AEC_BINS {
-                let step = mu / (self.total_power[f] + AEC_REG_EPS);
+                let step = norm_step[f];
                 let xr = self.x_hist_re[h][f];
                 let xi = self.x_hist_im[h][f];
                 let er = self.err_re[f];
@@ -505,10 +573,15 @@ impl EchoCancellerState {
         self.err_re.copy_from_slice(&self.fft_re[..AEC_BINS]);
         self.err_im.copy_from_slice(&self.fft_im[..AEC_BINS]);
 
+        let mut norm_step = [0.0f32; AEC_BINS];
+        for (dst, &power) in norm_step.iter_mut().zip(&self.total_power) {
+            *dst = mu / (power + AEC_REG_EPS);
+        }
+
         for p in 0..AEC_PARTITIONS {
             let h = (self.x_head + p) % AEC_PARTITIONS;
             for f in 0..AEC_BINS {
-                let step = mu / (self.total_power[f] + AEC_REG_EPS);
+                let step = norm_step[f];
                 let xr = self.x_hist_re[h][f];
                 let xi = self.x_hist_im[h][f];
                 let er = self.err_re[f];
@@ -825,7 +898,7 @@ impl NotchBankState {
                 0.0
             };
             self.bin_db[bin] = if mag.is_finite() && mag > 1e-6 {
-                20.0 * mag.log10()
+                fast_linear_to_db(mag)
             } else {
                 -120.0
             };
@@ -1705,5 +1778,229 @@ mod tests {
             .iter()
             .chain(&aec.echo_est_r)
             .all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn aec_silent_far_end_bypass_skips_work_and_resumes_echo_cancellation() {
+        let sr = 48_000u32;
+        let mut af = AntiFeedbackProcessor::new(sr);
+        af.set_config(
+            &AntiFeedbackConfig {
+                enabled: true,
+                strength: 0.8,
+                freq_shift_hz: 0.0,
+                echo_cancel: true,
+                low_latency_mic: true,
+            },
+            sr,
+        );
+        let aec_ptr = std::ptr::from_ref(af.aec.as_deref().unwrap());
+        let notch_ptr = std::ptr::from_ref(af.notches.as_deref().unwrap());
+
+        // Starts already bypassed on silent speaker from frame 0.
+        let head_initial = af.aec.as_ref().unwrap().x_head;
+        let mut sl = vec![0.1f32; 512];
+        let mut sr_buf = sl.clone();
+        let zero_ref = vec![0.0f32; 512];
+        af.process_block(&mut sl, &mut sr_buf, Some(&zero_ref));
+        assert_eq!(
+            af.aec.as_ref().unwrap().x_head,
+            head_initial,
+            "silent far-end must skip AEC FFT/x_hist updates from frame 0"
+        );
+
+        // Phase 1: converge AEC on broadband speaker playback + 280-sample room echo.
+        let converge = 72_000usize; // 1.5 s
+        let mut seed = 0x1357_9BDFu32;
+        let mut next_ref = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (((seed >> 8) as f32 / 16_777_216.0) * 2.0 - 1.0) * 0.45
+        };
+        let spk1: Vec<f32> = (0..converge).map(|_| next_ref()).collect();
+        let mut mic_l1: Vec<f32> = (0..converge)
+            .map(|i| if i >= 280 { 0.55 * spk1[i - 280] } else { 0.0 })
+            .collect();
+        let mut mic_r1 = mic_l1.clone();
+        let in_rms1 = rms(&mic_l1[converge - 12_000..]);
+        for start in (0..converge).step_by(256) {
+            let end = (start + 256).min(converge);
+            af.process_block(
+                &mut mic_l1[start..end],
+                &mut mic_r1[start..end],
+                Some(&spk1[start..end]),
+            );
+        }
+        let erle1 = 20.0 * (in_rms1 / rms(&mic_l1[converge - 12_000..]).max(1e-7)).log10();
+        assert!(
+            erle1 > 15.0,
+            "initial ERLE must exceed 15 dB, got {erle1:.1} dB"
+        );
+        assert_eq!(af.aec.as_ref().unwrap().far_silent_blocks, 0);
+
+        // Phase 2: speaker goes silent for > P+1 blocks while user sings 440 Hz; AEC must enter
+        // silent bypass (x_head stops moving) and keep near-end vocal clean without clicks.
+        let silent_drain = (AEC_SILENT_CLEAR_BLOCKS as usize + 4) * AEC_BLOCK;
+        let mut vocal_l: Vec<f32> = (0..silent_drain)
+            .map(|i| (TAU * 440.0 * i as f32 / sr as f32).sin() * 0.3)
+            .collect();
+        let mut vocal_r = vocal_l.clone();
+        let silent_ref = vec![0.0f32; silent_drain];
+        for start in (0..silent_drain).step_by(256) {
+            let end = (start + 256).min(silent_drain);
+            af.process_block(
+                &mut vocal_l[start..end],
+                &mut vocal_r[start..end],
+                Some(&silent_ref[start..end]),
+            );
+        }
+        let head_bypassed = af.aec.as_ref().unwrap().x_head;
+        assert!(
+            af.aec.as_ref().unwrap().far_silent_blocks > AEC_SILENT_CLEAR_BLOCKS,
+            "expected AEC to enter silent far-end bypass"
+        );
+        let bypass_probe = 20 * AEC_BLOCK;
+        let mut probe_l: Vec<f32> = (0..bypass_probe)
+            .map(|i| (TAU * 440.0 * (silent_drain + i) as f32 / sr as f32).sin() * 0.3)
+            .collect();
+        let mut probe_r = probe_l.clone();
+        let probe_ref = vec![0.0f32; bypass_probe];
+        for start in (0..bypass_probe).step_by(256) {
+            let end = (start + 256).min(bypass_probe);
+            af.process_block(
+                &mut probe_l[start..end],
+                &mut probe_r[start..end],
+                Some(&probe_ref[start..end]),
+            );
+        }
+        assert_eq!(
+            af.aec.as_ref().unwrap().x_head,
+            head_bypassed,
+            "x_head must not advance while far-end silent bypass is active"
+        );
+        assert!(
+            dft_mag(&probe_l, 440.0, sr as f32) > 0.25,
+            "near-end vocal must pass cleanly during silent far-end bypass"
+        );
+
+        // Phase 3: speaker resumes -> learned weights immediately cancel echo by > 15 dB.
+        let resume = 24_000usize; // 0.5 s
+        let spk2: Vec<f32> = (0..resume).map(|_| next_ref()).collect();
+        let mut mic_l2: Vec<f32> = (0..resume)
+            .map(|i| if i >= 280 { 0.55 * spk2[i - 280] } else { 0.0 })
+            .collect();
+        let mut mic_r2 = mic_l2.clone();
+        let in_rms2 = rms(&mic_l2[2_000..]);
+        for start in (0..resume).step_by(256) {
+            let end = (start + 256).min(resume);
+            af.process_block(
+                &mut mic_l2[start..end],
+                &mut mic_r2[start..end],
+                Some(&spk2[start..end]),
+            );
+        }
+        let erle2 = 20.0 * (in_rms2 / rms(&mic_l2[2_000..]).max(1e-7)).log10();
+        assert_eq!(af.aec.as_ref().unwrap().far_silent_blocks, 0);
+        assert_ne!(af.aec.as_ref().unwrap().x_head, head_bypassed);
+        assert!(
+            erle2 > 15.0,
+            "resumed echo cancellation must stay > 15 dB immediately, got {erle2:.1} dB"
+        );
+        assert_eq!(std::ptr::from_ref(af.aec.as_deref().unwrap()), aec_ptr);
+        assert_eq!(
+            std::ptr::from_ref(af.notches.as_deref().unwrap()),
+            notch_ptr
+        );
+    }
+
+    #[test]
+    fn aec_stereo_hysteresis_ignores_usb_mic_adc_mismatch_and_recovers_to_mono() {
+        let mut aec = EchoCancellerState::new();
+        let mut seed = 0x9E37_79B9u32;
+        let mut next_noise = |amp: f32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (((seed >> 8) as f32 / 16_777_216.0) * 2.0 - 1.0) * amp
+        };
+
+        // 2-ch USB mic with ~1e-4 (-80 dBFS) uncorrelated L/R ADC noise must stay mono.
+        for _ in 0..(16 * AEC_BLOCK) {
+            let spk = next_noise(0.3);
+            let voice = next_noise(0.15);
+            let l = voice + next_noise(1e-4);
+            let r = voice + next_noise(1e-4);
+            let (el, er) = aec.process_sample(l, r, spk, 0.8);
+            assert!(el.is_finite() && er.is_finite());
+        }
+        assert!(
+            !aec.stereo_active,
+            "~1e-4 (-80 dBFS) USB mic ADC mismatch must not engage dual-channel stereo AEC"
+        );
+
+        // True stereo signal (> 2e-3 divergence) engages stereo AEC cleanly.
+        for _ in 0..(2 * AEC_BLOCK) {
+            let spk = next_noise(0.3);
+            let (el, er) = aec.process_sample(0.25, -0.25, spk, 0.8);
+            assert!(el.is_finite() && er.is_finite() && el.abs() <= 4.0 && er.abs() <= 4.0);
+        }
+        assert!(aec.stereo_active);
+
+        // Returning to mono-with-ADC-mismatch stays stereo for AEC_MONO_RECOVER_BLOCKS - 1 blocks,
+        // then cleanly relaxes back to single-channel mono AEC on block AEC_MONO_RECOVER_BLOCKS.
+        for blk in 0..AEC_MONO_RECOVER_BLOCKS {
+            for _ in 0..AEC_BLOCK {
+                let spk = next_noise(0.3);
+                let voice = next_noise(0.15);
+                let l = voice + next_noise(1e-4);
+                let r = voice + next_noise(1e-4);
+                let (el, er) = aec.process_sample(l, r, spk, 0.8);
+                assert!(el.is_finite() && er.is_finite());
+            }
+            if blk + 1 < AEC_MONO_RECOVER_BLOCKS {
+                assert!(aec.stereo_active);
+            } else {
+                assert!(!aec.stereo_active);
+            }
+        }
+    }
+
+    #[test]
+    fn notch_bank_fast_linear_to_db_matches_exact_log10_and_tracks_howl() {
+        let sr = 48_000.0f32;
+        let mut bank = NotchBankState::new();
+        let mut seed = 0x2468_ACE1u32;
+        let total = DET_FFT * 4;
+        for i in 0..total {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let floor = (((seed >> 8) as f32 / 16_777_216.0) * 2.0 - 1.0) * 0.005;
+            let howl = (TAU * 2_450.0 * i as f32 / sr).sin() * 0.35;
+            let _ = bank.process_sample(howl + floor, howl + floor, sr, 0.85);
+        }
+
+        // Verify bin_db matches exact 20*log10(mag) within 0.005 dB across all analyzed bins.
+        let scale = 4.0 / DET_FFT as f32;
+        let df = sr / DET_FFT as f32;
+        let min_bin = ((NOTCH_MIN_HZ / df).ceil() as usize).clamp(10, DET_HALF - 12);
+        let max_bin = ((NOTCH_MAX_HZ / df).floor() as usize).clamp(min_bin, DET_HALF - 12);
+        let mut max_err_db = 0.0f32;
+        for bin in (min_bin - 9)..=(max_bin + 9) {
+            let mag = (bank.fft_re[bin].hypot(bank.fft_im[bin])) * scale;
+            let exact = if mag > 1e-6 {
+                20.0 * mag.log10()
+            } else {
+                -120.0
+            };
+            max_err_db = max_err_db.max((bank.bin_db[bin] - exact).abs());
+        }
+        assert!(
+            max_err_db < 0.005,
+            "fast_linear_to_db notch bin error {max_err_db} dB >= 0.005 dB"
+        );
+        let locked = bank
+            .notches
+            .iter()
+            .find(|s| s.active && (s.freq_hz - 2_450.0).abs() < 15.0);
+        assert!(
+            locked.is_some(),
+            "expected adaptive notch locked near 2450 Hz"
+        );
     }
 }

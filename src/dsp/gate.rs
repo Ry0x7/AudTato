@@ -19,6 +19,8 @@ pub struct NoiseGate {
     floor_gain: f32,
     sidechain_hpf: bool,
     hpf: [Biquad; 2],
+    detector_attack: f32,
+    detector_release: f32,
     attack_coeff: f32,
     release_coeff: f32,
     hold_samples: usize,
@@ -43,6 +45,8 @@ impl NoiseGate {
             floor_gain: 0.0,
             sidechain_hpf: true,
             hpf: [Biquad::new(); 2],
+            detector_attack: 0.0,
+            detector_release: 0.0,
             attack_coeff: 0.0,
             release_coeff: 0.0,
             hold_samples: 0,
@@ -78,8 +82,9 @@ impl NoiseGate {
         } else {
             -60.0
         };
-        self.threshold_linear = db_to_linear(thr_db);
-        self.close_threshold_linear = db_to_linear((thr_db - hyst_db).clamp(MIN_GAIN_DB, 0.0));
+        // The minimum fader gain maps to mute, but -96 dB is a valid detector threshold.
+        self.threshold_linear = 10.0_f32.powf(thr_db / 20.0);
+        self.close_threshold_linear = 10.0_f32.powf((thr_db - hyst_db) / 20.0);
         self.floor_gain = if range_db <= -78.0 {
             0.0
         } else {
@@ -92,6 +97,10 @@ impl NoiseGate {
         }
         self.attack_coeff = time_coeff(cfg.attack_ms, sr);
         self.release_coeff = time_coeff(cfg.release_ms, sr);
+        // Follow syllables independently of the gain ramp. Bound peak memory so a loud
+        // word cannot hold the gate open for several times the configured release.
+        self.detector_attack = self.attack_coeff.min(time_coeff(0.5, sr));
+        self.detector_release = self.release_coeff.min(time_coeff(30.0, sr));
         let hold_ms = if cfg.hold_ms.is_finite() {
             cfg.hold_ms.clamp(0.0, 2_000.0)
         } else {
@@ -144,28 +153,34 @@ impl NoiseGate {
             self.gain = 1.0;
             return (l, r);
         }
+        let input_peak = l.abs().max(r.abs());
         let peak = if self.sidechain_hpf {
             let dl = self.hpf[0].process(l).abs();
             let dr = self.hpf[1].process(r).abs();
             dl.max(dr)
         } else {
-            l.abs().max(r.abs())
+            input_peak
         };
-        // Envelope follower: fast attack toward peaks, slower release decay.
-        if peak > self.envelope {
-            self.envelope = self.attack_coeff * self.envelope + (1.0 - self.attack_coeff) * peak;
+        // A single click or its HPF ringing should not open the gate. Allow
+        // headroom for the filter's phase shift on sustained signals.
+        let peak = if self.gate_triggered {
+            peak
         } else {
-            self.envelope = self.release_coeff * self.envelope + (1.0 - self.release_coeff) * peak;
-        }
-        self.envelope = sanitize_sample(self.envelope);
+            peak.min(4.0 * self.threshold_linear).min(2.0 * input_peak)
+        };
+        let detector = if peak > self.envelope {
+            self.detector_attack
+        } else {
+            self.detector_release
+        };
+        self.envelope = sanitize_sample(self.envelope + (1.0 - detector) * (peak - self.envelope));
 
         if !self.gate_triggered {
-            if self.envelope >= self.threshold_linear && self.threshold_linear > 0.0 {
+            if self.envelope >= self.threshold_linear {
                 self.gate_triggered = true;
                 self.hold_remaining = self.hold_samples;
             }
-        } else if self.envelope >= self.close_threshold_linear && self.close_threshold_linear > 0.0
-        {
+        } else if self.envelope >= self.close_threshold_linear {
             self.hold_remaining = self.hold_samples;
         } else if self.hold_remaining > 0 {
             self.hold_remaining -= 1;
@@ -217,6 +232,79 @@ mod tests {
             hysteresis_db: 4.0,
             range_db: -60.0,
             sidechain_hpf: true,
+        }
+    }
+
+    #[test]
+    fn soft_onset_opens_promptly_and_a_loud_word_does_not_extend_release() {
+        for sr in [48_000, 96_000] {
+            let mut gate = NoiseGate::new(sr);
+            gate.set_config(
+                &NoiseGateConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+                sr,
+            );
+            let ms = sr / 1000;
+            // A right-only onset 4 dB above threshold must open both channels.
+            for i in 0..5 * ms {
+                let voice = 0.009 * (std::f32::consts::TAU * 650.0 * i as f32 / sr as f32).sin();
+                gate.process_sample(0.0, voice);
+            }
+            assert!(gate.is_open(), "gain at 5 ms: {}", gate.current_gain());
+            for i in 0..100 * ms {
+                let voice = 0.1 * (std::f32::consts::TAU * 650.0 * i as f32 / sr as f32).sin();
+                gate.process_sample(voice, voice);
+            }
+            for _ in 0..50 * ms {
+                gate.process_sample(0.0, 0.0);
+            }
+            assert!(gate.current_gain() > 0.99, "hold must protect the tail");
+            for _ in 0..210 * ms {
+                gate.process_sample(0.0, 0.0);
+            }
+            assert!(!gate.is_open(), "gain at 260 ms: {}", gate.current_gain());
+        }
+    }
+
+    #[test]
+    fn isolated_click_and_its_sidechain_ringing_stay_closed() {
+        for sidechain_hpf in [false, true] {
+            let mut gate = NoiseGate::default();
+            gate.set_config(
+                &NoiseGateConfig {
+                    sidechain_hpf,
+                    ..cfg()
+                },
+                48_000,
+            );
+            gate.process_sample(1.0, 0.0);
+            for _ in 0..480 {
+                gate.process_sample(0.0, 0.0);
+            }
+            assert_eq!(gate.current_gain(), gate.floor_gain());
+        }
+    }
+
+    #[test]
+    fn minimum_threshold_keeps_hysteresis() {
+        let mut gate = NoiseGate::default();
+        gate.set_config(
+            &NoiseGateConfig {
+                threshold_db: MIN_GAIN_DB,
+                sidechain_hpf: false,
+                ..cfg()
+            },
+            48_000,
+        );
+        for _ in 0..480 {
+            gate.process_sample(0.00002, 0.0);
+        }
+        assert!(gate.is_open());
+        for _ in 0..9_600 {
+            gate.process_sample(0.000012, 0.0);
+            assert!(gate.is_open());
         }
     }
 

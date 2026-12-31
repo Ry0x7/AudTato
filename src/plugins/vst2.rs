@@ -236,6 +236,7 @@ pub struct Vst2Plugin {
     effect: *mut AEffect,
     ctx: Box<HostCtx>,
     name: String,
+    active: bool,
     max_block: usize,
     in_bufs: Vec<Vec<f32>>,
     out_bufs: Vec<Vec<f32>>,
@@ -284,6 +285,7 @@ impl Vst2Plugin {
             effect,
             ctx,
             name,
+            active: false,
             max_block: 0,
             in_bufs: vec![Vec::new(); ins],
             out_bufs: vec![Vec::new(); outs],
@@ -291,11 +293,14 @@ impl Vst2Plugin {
             out_ptrs: Vec::new(),
             _lib: loaded.lib,
         };
-        plugin.activate(sample_rate, max_block);
+        plugin.activate_inner(sample_rate, max_block);
         Ok(plugin)
     }
 
-    fn activate(&mut self, sample_rate: u32, max_block: u32) {
+    fn activate_inner(&mut self, sample_rate: u32, max_block: u32) {
+        if self.active {
+            return;
+        }
         let block = max_block.max(1) as usize;
         self.ctx.sample_rate = sample_rate as f32;
         self.ctx.block = block as isize;
@@ -325,12 +330,17 @@ impl Vst2Plugin {
         );
         dispatch(self.effect, EFF_MAINS_CHANGED, 0, 1, null, 0.0);
         dispatch(self.effect, EFF_START_PROCESS, 0, 0, null, 0.0);
+        self.active = true;
     }
 
-    fn deactivate(&mut self) {
+    fn deactivate_inner(&mut self) {
+        if !self.active {
+            return;
+        }
         let null = std::ptr::null_mut();
         dispatch(self.effect, EFF_STOP_PROCESS, 0, 0, null, 0.0);
         dispatch(self.effect, EFF_MAINS_CHANGED, 0, 0, null, 0.0);
+        self.active = false;
     }
 
     pub fn num_params(&self) -> u32 {
@@ -346,7 +356,7 @@ impl PluginInstance for Vst2Plugin {
 
     fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         let n = left.len().min(right.len()).min(self.max_block);
-        if n == 0 {
+        if n == 0 || !self.active {
             return;
         }
         let Some(process) = (unsafe { (*self.effect).process_replacing }) else {
@@ -394,9 +404,22 @@ impl PluginInstance for Vst2Plugin {
     }
 
     fn set_format(&mut self, sample_rate: u32, max_block: u32) -> Result<()> {
-        self.deactivate();
-        self.activate(sample_rate, max_block);
+        self.deactivate_inner();
+        self.activate_inner(sample_rate, max_block);
         Ok(())
+    }
+
+    fn is_active(&self) -> bool {
+        self.active
+    }
+
+    fn activate(&mut self, sample_rate: u32, max_block: u32) -> Result<()> {
+        self.activate_inner(sample_rate, max_block);
+        Ok(())
+    }
+
+    fn deactivate(&mut self) {
+        self.deactivate_inner();
     }
 
     fn parameters(&mut self) -> Vec<PluginParamValue> {
@@ -438,7 +461,7 @@ impl PluginInstance for Vst2Plugin {
 
 impl Drop for Vst2Plugin {
     fn drop(&mut self) {
-        self.deactivate();
+        self.deactivate_inner();
         dispatch(self.effect, EFF_CLOSE, 0, 0, std::ptr::null_mut(), 0.0);
     }
 }

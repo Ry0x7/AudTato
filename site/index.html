@@ -25,7 +25,7 @@
     <meta name="twitter:image" content="https://audtato.ry0x7.dev/assets/og-card.png" />
 
     <link rel="preload" href="./assets/gabarito.woff2" as="font" type="font/woff2" crossorigin />
-    <link rel="stylesheet" href="./styles.css?v=c3ed950e" />
+    <link rel="stylesheet" href="./styles.css?v=a02db2d0" />
   </head>
 
   <body>
@@ -55,10 +55,10 @@
           <p>AudTato is a free audio mixer app for Windows. Every app, mic and device gets its own fader in both mixes.</p>
           <div>
             <div class="start">
-              <a class="button" href="https://github.com/Ry0x7/AudTato/releases/download/v0.3.2/AudTato-Setup-0.3.2-x64.exe">Download for Windows</a>
+              <a class="button" href="https://github.com/Ry0x7/AudTato/releases/download/v0.4.0/AudTato-Setup-0.4.0-x64.exe">Download for Windows</a>
               <a class="try" href="./demo/">Try it in your browser</a>
             </div>
-            <p class="small"><span id="version">v0.3.2</span> for Windows 10 and 11. Installs without admin rights.</p>
+            <p class="small"><span id="version">v0.4.0</span> for Windows 10 and 11. Installs without admin rights.</p>
           </div>
         </div>
       </section>
@@ -107,11 +107,13 @@
 
     <section class="wrap stage" id="app" tabindex="-1" aria-label="Pictures of the app">
       <input type="radio" name="view" id="view-grid" checked />
+      <input type="radio" name="view" id="view-simple" />
       <input type="radio" name="view" id="view-strips" />
       <input type="radio" name="view" id="view-effects" />
       <input type="radio" name="view" id="view-pads" />
       <div class="tabs">
         <label for="view-grid">Wave Link layout</label>
+        <label for="view-simple">Simple Mixer</label>
         <label for="view-strips">Voicemeeter layout</label>
         <label for="view-effects">Effects</label>
         <label for="view-pads">Soundboard</label>
@@ -121,28 +123,32 @@
         <figcaption>One row per app, one column per mix. Add up to 8 mixes of your own.</figcaption>
       </figure>
       <figure>
+        <img src="./assets/app-simple.webp" width="1280" height="818" loading="lazy" alt="AudTato's Simple Mixer: centered three-strip vertical studio console for Mic, My Mix and Stream Mix" />
+        <figcaption>A focused vertical studio console for single-mic setups, with Auto, Simple and Full switching.</figcaption>
+      </figure>
+      <figure>
         <img src="./assets/app-strips.webp" width="1280" height="818" loading="lazy" alt="AudTato's mixer as Voicemeeter Potato style channel strips and buses" />
         <figcaption>Strips and buses, if you already know Voicemeeter Potato. AudTato can bring your setup over, from Wave Link 3 too.</figcaption>
       </figure>
       <figure>
-        <img src="./assets/app-effects.webp" width="1280" height="818" loading="lazy" alt="The Effects page with noise removal, equalizer and voice presets" />
-        <figcaption>Noise removal, EQ, compressor and more on any channel. Your VST3, VST2 and CLAP plugins work too.</figcaption>
+        <img src="./assets/app-effects.webp" width="1280" height="818" loading="lazy" alt="The Effects page with Mic and Audio tabs, room cleanup presets, live gate readout and smooth 8-band EQ" />
+        <figcaption>Split Mic and Audio tabs with room cleanup presets, smooth 8-band EQ, noise gate, compressor and VST3, VST2 and CLAP plugins.</figcaption>
       </figure>
       <figure>
         <img src="./assets/app-pads.webp" width="1280" height="818" loading="lazy" alt="The Soundboard page with a grid of sound pads" />
         <figcaption>Play your own sounds into your mix, the stream or both.</figcaption>
       </figure>
-      <p>Also inside: a recorder, global hotkeys, a mini mode and a local API for Stream Deck and scripts.</p>
+      <p>Also inside: a recorder, global hotkeys, an always-on-top mini mode and a local API for Stream Deck and scripts.</p>
     </section>
 
     <section class="wrap get" id="install">
       <div>
         <h2>Get AudTato</h2>
-        <a class="button" href="https://github.com/Ry0x7/AudTato/releases/download/v0.3.2/AudTato-Setup-0.3.2-x64.exe">Download for Windows</a>
+        <a class="button" href="https://github.com/Ry0x7/AudTato/releases/download/v0.4.0/AudTato-Setup-0.4.0-x64.exe">Download for Windows</a>
         <ul>
-          <li><a href="https://github.com/Ry0x7/AudTato/releases/download/v0.3.2/AudTato-0.3.2-win64-portable.zip">Portable zip</a></li>
-          <li><a href="https://github.com/Ry0x7/AudTato/releases/download/v0.3.2/audtato.exe">Just the exe</a></li>
-          <li><a href="https://github.com/Ry0x7/AudTato/releases/download/v0.3.2/SHA256SUMS.txt">Checksums</a></li>
+          <li><a href="https://github.com/Ry0x7/AudTato/releases/download/v0.4.0/AudTato-0.4.0-win64-portable.zip">Portable zip</a></li>
+          <li><a href="https://github.com/Ry0x7/AudTato/releases/download/v0.4.0/audtato.exe">Just the exe</a></li>
+          <li><a href="https://github.com/Ry0x7/AudTato/releases/download/v0.4.0/SHA256SUMS.txt">Checksums</a></li>
           <li><a href="https://github.com/Ry0x7/AudTato/releases/latest">Release notes</a></li>
         </ul>
       </div>

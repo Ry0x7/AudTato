@@ -1,4 +1,4 @@
-//! Floating Sound FX & Voicemeeter Banana 2D Intellipan sheet (`Easy FX` | `Advanced DSP`).
+//! Quick Mic and Audio controls, advanced DSP, and a route to the full channel rack.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -11,15 +11,13 @@ use gpui::{
 
 use crate::domain::models::{
     AudioEnhancerPreset, ChannelState, IntellipanMode, SpatialMode, SpatialPreset, VoicePreset,
-    MAX_COMP_MAKEUP_DB, MAX_COMP_RATIO, MAX_COMP_THRESHOLD_DB, MAX_EQ_FREQ_HZ, MAX_EQ_GAIN_DB,
-    MAX_GATE_THRESHOLD_DB, MAX_LIMITER_CEILING_DB, MIN_COMP_MAKEUP_DB, MIN_COMP_RATIO,
-    MIN_COMP_THRESHOLD_DB, MIN_EQ_FREQ_HZ, MIN_EQ_GAIN_DB, MIN_GATE_THRESHOLD_DB,
-    MIN_LIMITER_CEILING_DB,
+    LEGACY_4_BAND_SLOTS, MAX_COMP_MAKEUP_DB, MAX_COMP_RATIO, MAX_COMP_THRESHOLD_DB, MAX_EQ_FREQ_HZ,
+    MAX_EQ_GAIN_DB, MAX_LIMITER_CEILING_DB, MIN_COMP_MAKEUP_DB, MIN_COMP_RATIO,
+    MIN_COMP_THRESHOLD_DB, MIN_EQ_FREQ_HZ, MIN_EQ_GAIN_DB, MIN_LIMITER_CEILING_DB,
 };
 use crate::ui::components::app_avatar::channel_avatar;
 use crate::ui::components::controls::{
-    button, icon_button, segmented, slider, switch, toggle_pill, ActivePointerDrag, SliderInput,
-    ViewAction,
+    button, icon_button, slider, toggle_pill, ActivePointerDrag, SliderHandler, SliderInput,
 };
 use crate::ui::design::icons::WIN_CLOSE;
 use crate::ui::design::theme::{alpha, modal_shadows, opaque, specular_top_rim, Palette};
@@ -32,9 +30,9 @@ use crate::ui::model::{
     ratio_to_range, VOICE_PRESETS,
 };
 use crate::ui::pages::effects::{
-    apply_audio_enhancer_preset, audio_enhancer_preset_pill_active, is_hardware_input_channel,
-    render_input_mode_selector, spatial_preset_label, toggle_auto_gain_enabled,
-    toggle_sidechain_duck_enabled, toggle_voice_enhancer_enabled,
+    apply_audio_enhancer_preset, audio_enhancer_preset_pill_active, fx_focus, fx_switch as switch,
+    is_hardware_input_channel, render_input_mode_selector, spatial_preset_label, stop_fx_shortcuts,
+    toggle_auto_gain_enabled, toggle_sidechain_duck_enabled, toggle_voice_enhancer_enabled,
 };
 use crate::ui::state::{clamp_scroll_y, MixerView};
 
@@ -42,7 +40,6 @@ const HPF_MIN_HZ: f32 = 20.0;
 const HPF_MAX_HZ: f32 = 500.0;
 const PAD_SIZE_PX: f32 = 180.0;
 const BAND_NAMES: [&str; 4] = ["Low Shelf", "Low Mid", "High Mid", "High Shelf"];
-const BAND_DEFAULT_HZ: [f32; 4] = [100.0, 400.0, 2_500.0, 8_000.0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FxTab {
@@ -91,20 +88,67 @@ pub(crate) fn next_hz(input: SliderInput, cur: f32, min: f32, max: f32, reset: f
 impl MixerView {
     pub(crate) fn render_fx_sheet(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let (id, tab) = self.fx_sheet?;
-        let ch = self.channel(id)?.clone();
+        let ch = self.channel(id)?;
         let p = self.palette();
         let fx_on = !ch.dsp_chain.dsp_bypass;
 
-        let easy_tab: ViewAction = Rc::new(move |v, cx| {
-            v.fx_sheet = Some((id, FxTab::Easy));
-            v.reset_fx_sheet_scroll();
-            cx.notify();
-        });
-        let adv_tab: ViewAction = Rc::new(move |v, cx| {
-            v.fx_sheet = Some((id, FxTab::Advanced));
-            v.reset_fx_sheet_scroll();
-            cx.notify();
-        });
+        let mic = self.effects_mic_tab();
+        let navigation = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .when(tab == FxTab::Easy, |d| {
+                d.child(self.render_effects_tabs(&p, cx))
+            })
+            .when(tab == FxTab::Advanced, |d| {
+                d.child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Advanced DSP"),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .child(
+                        fx_focus(
+                            button(
+                                "fx-tab",
+                                None,
+                                if tab == FxTab::Easy {
+                                    "Advanced DSP"
+                                } else {
+                                    "Quick controls"
+                                },
+                                &p,
+                            ),
+                            &p,
+                        )
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            let next = if tab == FxTab::Easy {
+                                FxTab::Advanced
+                            } else {
+                                FxTab::Easy
+                            };
+                            v.fx_sheet = Some((id, next));
+                            v.reset_fx_sheet_scroll();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        fx_focus(button("fx-full", None, "EQ & plugins", &p), &p).on_click(
+                            cx.listener(move |v, _, window, cx| {
+                                v.fx_sheet = None;
+                                window.focus(&v.focus_handle, cx);
+                                v.open_effects_for_channel(id, cx);
+                                v.set_effects_mic_tab(mic, cx);
+                            }),
+                        ),
+                    ),
+            );
 
         let header = div()
             .flex_none()
@@ -114,7 +158,7 @@ impl MixerView {
             .pb(px(12.0))
             .border_b_1()
             .border_color(p.border_subtle)
-            .child(channel_avatar(&ch, 32.0, &p))
+            .child(channel_avatar(ch, 32.0, &p))
             .child(
                 div()
                     .flex_1()
@@ -137,38 +181,34 @@ impl MixerView {
                             } else {
                                 p.text_muted
                             })
-                            .child(if fx_on { "On" } else { "Off" }),
+                            .child(if fx_on {
+                                "Built-in effects on"
+                            } else {
+                                "Built-in effects bypassed"
+                            }),
                     )
                     .child(switch(
                         "fx-master-sw",
                         fx_on,
-                        p.accent,
+                        "Built-in effects",
                         &p,
                         cx,
                         move |v, cx| v.toggle_fx_bypass(id, cx),
                     )),
             )
-            .child(segmented(
-                "fx-tab",
-                vec![
-                    ("Simple".into(), tab == FxTab::Easy, easy_tab),
-                    ("Advanced".into(), tab == FxTab::Advanced, adv_tab),
-                ],
-                &p,
-                cx,
-            ))
             .child(
-                icon_button("fx-close", WIN_CLOSE, p.text_secondary, &p).on_click(cx.listener(
-                    |view, _, _, cx| {
+                fx_focus(icon_button("fx-close", WIN_CLOSE, p.text_secondary, &p), &p)
+                    .aria_label("Close effects")
+                    .on_click(cx.listener(|view, _, window, cx| {
                         view.fx_sheet = None;
+                        window.focus(&view.focus_handle, cx);
                         cx.notify();
-                    },
-                )),
+                    })),
             );
 
         let body = match tab {
-            FxTab::Easy => self.render_easy_fx(&ch, &p, cx).into_any_element(),
-            FxTab::Advanced => self.render_advanced_dsp(&ch, &p, cx).into_any_element(),
+            FxTab::Easy => self.render_easy_fx(ch, &p, cx).into_any_element(),
+            FxTab::Advanced => self.render_advanced_dsp(ch, &p, cx).into_any_element(),
         };
 
         let dark = self.is_dark();
@@ -176,6 +216,18 @@ impl MixerView {
         Some(
             div()
                 .id("fx-layer")
+                .tab_group()
+                .child(self.fx_keyboard_navigation(cx))
+                .on_key_down(cx.listener(|v, event: &gpui::KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" && v.popover.is_none() && v.help.is_none() {
+                        v.fx_sheet = None;
+                        window.focus(&v.focus_handle, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else {
+                        stop_fx_shortcuts(event, window, cx);
+                    }
+                }))
                 .absolute()
                 .inset_0()
                 .child(
@@ -204,8 +256,9 @@ impl MixerView {
                         .child(
                             div()
                                 .id("fx-sheet-card")
-                                .w(px(640.0))
-                                .max_h(px(620.0))
+                                .w(px(660.0))
+                                .max_w(relative(0.96))
+                                .max_h(relative(0.94))
                                 .overflow_hidden()
                                 .rounded(px(14.0))
                                 .bg(opaque(p.bg_surface))
@@ -226,15 +279,18 @@ impl MixerView {
                                     div()
                                         .w_full()
                                         .p(px(18.0))
+                                        .min_h(px(0.0))
                                         .flex()
                                         .flex_col()
                                         .gap(px(14.0))
                                         .child(header)
+                                        .child(navigation)
                                         .child(
                                             div()
                                                 .id("fx-sheet-body")
                                                 .w_full()
-                                                .max_h(px(510.0))
+                                                .min_h(px(0.0))
+                                                .max_h(px(455.0))
                                                 .overflow_y_scroll()
                                                 .track_scroll(&self.fx_sheet_scroll)
                                                 .on_scroll(cx.listener(|view, _, _, cx| {
@@ -242,7 +298,6 @@ impl MixerView {
                                                     cx.stop_propagation();
                                                 }))
                                                 .pr(px(4.0))
-                                                .when(!fx_on, |d| d.opacity(0.55))
                                                 .child(body),
                                         ),
                                 )
@@ -261,6 +316,7 @@ impl MixerView {
 
     fn render_easy_fx(&self, ch: &ChannelState, p: &Palette, cx: &mut Context<Self>) -> Div {
         let id = ch.id;
+        let mic = self.effects_mic_tab();
         let dsp_engaged = ch.dsp_chain.eq.enabled
             || ch.dsp_chain.compressor.enabled
             || ch.dsp_chain.noise_gate.enabled
@@ -280,6 +336,7 @@ impl MixerView {
                     p.accent,
                     p,
                 )
+                .map(|d| fx_focus(d, p))
                 .h(px(30.0))
                 .px(px(12.0))
                 .text_size(px(TEXT_CONTROL))
@@ -318,129 +375,13 @@ impl MixerView {
         // Left column: 2D Intellipan pad
         let pad_card = self.render_intellipan_card(ch, p, cx);
 
-        // Right column: Voice Smoothness, Noise Reduction, Mono Mix
-        let comp = ch.simple_fx.comp_amount;
-        let gate = ch.simple_fx.gate_amount;
-        let comp_pct = (comp * 100.0).round() as u8;
-        let gate_pct = (gate * 100.0).round() as u8;
-
         let controls_col = div()
             .flex_1()
-            .min_w(px(0.0))
+            .min_w(px(244.0))
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .child(
-                section_card(p)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_CONTROL))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Voice Smoothness"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_CONTROL))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_secondary)
-                                    .child(format!("{comp_pct}%")),
-                            ),
-                    )
-                    .child(slider(
-                        "fx-easy-comp",
-                        false,
-                        comp,
-                        p.accent,
-                        p,
-                        cx,
-                        move |v, input, cx| {
-                            let cur_gate = v
-                                .channel(id)
-                                .map(|c| c.simple_fx.gate_amount)
-                                .unwrap_or(gate);
-                            let cur_comp = v
-                                .channel(id)
-                                .map(|c| c.simple_fx.comp_amount)
-                                .unwrap_or(comp);
-                            let next = match input {
-                                SliderInput::Set(r) => (r * 100.0).round() / 100.0,
-                                SliderInput::Step(d) => (cur_comp + d * 0.05).clamp(0.0, 1.0),
-                                SliderInput::Reset => 0.0,
-                            };
-                            v.set_simple_macros(id, next, cur_gate, cx);
-                        },
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(TEXT_CAPTION))
-                            .text_color(p.text_muted)
-                            .child("Evens out loud peaks and quiet words"),
-                    ),
-            )
-            .child(
-                section_card(p)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_CONTROL))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Noise Reduction"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(self.meter_cache.live_gate_badge(id, cx))
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_CONTROL))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.text_secondary)
-                                            .child(format!("{gate_pct}%")),
-                                    ),
-                            ),
-                    )
-                    .child(slider(
-                        "fx-easy-gate",
-                        false,
-                        gate,
-                        p.success,
-                        p,
-                        cx,
-                        move |v, input, cx| {
-                            let cur_comp = v
-                                .channel(id)
-                                .map(|c| c.simple_fx.comp_amount)
-                                .unwrap_or(comp);
-                            let cur_gate = v
-                                .channel(id)
-                                .map(|c| c.simple_fx.gate_amount)
-                                .unwrap_or(gate);
-                            let next = match input {
-                                SliderInput::Set(r) => (r * 100.0).round() / 100.0,
-                                SliderInput::Step(d) => (cur_gate + d * 0.05).clamp(0.0, 1.0),
-                                SliderInput::Reset => 0.0,
-                            };
-                            v.set_simple_macros(id, cur_comp, next, cx);
-                        },
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(TEXT_CAPTION))
-                            .text_color(p.text_muted)
-                            .child("Removes keyboards, fans and room hum"),
-                    ),
-            )
+            .child(self.render_linked_macros(ch, p, cx))
             .child(
                 section_card(p).child(
                     div()
@@ -469,14 +410,14 @@ impl MixerView {
                         .child(switch(
                             "fx-easy-mono",
                             ch.mono,
-                            p.accent,
+                            "Mono mix",
                             p,
                             cx,
                             move |v, cx| v.toggle_channel_mono(id, cx),
                         )),
                 ),
             )
-            .child({
+            .children(mic.then(|| {
                 let af = ch.dsp_chain.anti_feedback;
                 section_card(p).child(
                     div()
@@ -500,14 +441,14 @@ impl MixerView {
                                         .text_size(px(TEXT_CAPTION))
                                         .text_color(p.text_muted)
                                         .child(
-                                        "Stops howling and echo when your mic hears your speakers",
-                                    ),
+                                            "Reduce feedback when your mic picks up your speakers.",
+                                        ),
                                 ),
                         )
                         .child(switch(
                             "fx-easy-af",
                             af.enabled,
-                            p.success,
+                            "Speaker anti-feedback",
                             p,
                             cx,
                             move |v, cx| {
@@ -524,9 +465,9 @@ impl MixerView {
                             },
                         )),
                 )
-            });
+            }));
 
-        let input_mode_card = is_hardware_input_channel(ch)
+        let input_mode_card = (mic && is_hardware_input_channel(ch))
             .then(|| section_card(p).child(render_input_mode_selector(ch, "fx-in-mode", p, cx)));
 
         // 1-click Spatial & 8D Audio quick presets
@@ -539,16 +480,10 @@ impl MixerView {
                     ElementId::Name(format!("fx-sp-{preset:?}").into()),
                     spatial_preset_label(preset),
                     active,
-                    if matches!(
-                        preset,
-                        SpatialPreset::Orbit8DSlow | SpatialPreset::Orbit8DClub
-                    ) {
-                        p.success
-                    } else {
-                        p.accent
-                    },
+                    p.accent,
                     p,
                 )
+                .map(|d| fx_focus(d, p))
                 .h(px(26.0))
                 .px(px(10.0))
                 .text_size(px(TEXT_CAPTION))
@@ -587,7 +522,7 @@ impl MixerView {
             )
             .child(spatial_row);
 
-        let quick_enhance_card = if is_hardware_input_channel(ch) {
+        let quick_enhance_card = if mic {
             let agc_on = ch.dsp_chain.auto_gain.enabled;
             let ve_on = ch.dsp_chain.voice_enhancer.enabled;
             section_card(p)
@@ -595,7 +530,7 @@ impl MixerView {
                     div()
                         .text_size(px(TEXT_CONTROL))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("Mic"),
+                        .child("Voice controls"),
                 )
                 .child(
                     div()
@@ -604,6 +539,7 @@ impl MixerView {
                         .gap(px(8.0))
                         .child(
                             toggle_pill("fx-easy-agc", "Auto Gain", agc_on, p.accent, p)
+                                .map(|d| fx_focus(d, p))
                                 .h(px(28.0))
                                 .px(px(11.0))
                                 .text_size(px(TEXT_CAPTION))
@@ -612,7 +548,8 @@ impl MixerView {
                                 })),
                         )
                         .child(
-                            toggle_pill("fx-easy-ve", "Voice Enhancer", ve_on, p.success, p)
+                            toggle_pill("fx-easy-ve", "Voice Enhancer", ve_on, p.accent, p)
+                                .map(|d| fx_focus(d, p))
                                 .h(px(28.0))
                                 .px(px(11.0))
                                 .text_size(px(TEXT_CAPTION))
@@ -635,6 +572,7 @@ impl MixerView {
                         p.accent,
                         p,
                     )
+                    .map(|d| fx_focus(d, p))
                     .h(px(26.0))
                     .px(px(10.0))
                     .text_size(px(TEXT_CAPTION))
@@ -673,17 +611,20 @@ impl MixerView {
                             div()
                                 .text_size(px(TEXT_CONTROL))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child("Sound"),
+                                .child("Audio Enhancer"),
                         )
-                        .child(
-                            toggle_pill("fx-easy-duck", "Duck Under Mic", duck_on, p.warn, p)
-                                .h(px(24.0))
-                                .px(px(10.0))
-                                .text_size(px(TEXT_CAPTION))
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    v.mutate_channel_dsp(id, toggle_sidechain_duck_enabled, cx);
-                                })),
-                        ),
+                        .when(!is_hardware_input_channel(ch), |d| {
+                            d.child(
+                                toggle_pill("fx-easy-duck", "Duck Under Mic", duck_on, p.accent, p)
+                                    .map(|d| fx_focus(d, p))
+                                    .h(px(24.0))
+                                    .px(px(10.0))
+                                    .text_size(px(TEXT_CAPTION))
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.mutate_channel_dsp(id, toggle_sidechain_duck_enabled, cx);
+                                    })),
+                            )
+                        }),
                 )
                 .child(ae_row)
         };
@@ -692,19 +633,69 @@ impl MixerView {
             .flex()
             .flex_col()
             .gap(px(12.0))
+            .when(mic, |d| {
+                d.child(self.render_mic_cleanup(ch, p, cx).bg(p.bg_elevated))
+            })
             .children(input_mode_card)
-            .child(presets_card)
             .child(quick_enhance_card)
-            .child(spatial_card)
+            .child(if mic { presets_card } else { spatial_card })
             .child(
                 div()
                     .flex()
-                    .flex_row()
+                    .flex_wrap()
                     .items_stretch()
                     .gap(px(12.0))
                     .child(pad_card)
                     .child(controls_col),
             )
+    }
+
+    fn render_linked_macros(&self, ch: &ChannelState, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let id = ch.id;
+        let mut card = section_card(p)
+            .child(
+                div()
+                    .text_size(px(TEXT_CONTROL))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Linked macros"),
+            )
+            .child(
+                div()
+                    .text_size(px(TEXT_CAPTION))
+                    .text_color(p.text_secondary)
+                    .child("Either slider reapplies both compression and gate threshold."),
+            );
+        for (compressor, label, amount) in [
+            (true, "Compressor", ch.simple_fx.comp_amount),
+            (false, "Gate", ch.simple_fx.gate_amount),
+        ] {
+            card = card.child(param_slider_row(
+                ("fx-macro", compressor as usize),
+                label,
+                format!("{:.0}%", amount * 100.0),
+                amount,
+                p.accent,
+                p,
+                cx,
+                move |v, input, cx| {
+                    let Some(mut fx) = v.channel(id).map(|c| c.simple_fx) else {
+                        return;
+                    };
+                    let value = if compressor {
+                        &mut fx.comp_amount
+                    } else {
+                        &mut fx.gate_amount
+                    };
+                    *value = match input {
+                        SliderInput::Set(r) => (r * 100.0).round() / 100.0,
+                        SliderInput::Step(d) => (*value + d * 0.05).clamp(0.0, 1.0),
+                        SliderInput::Reset => 0.0,
+                    };
+                    v.set_simple_macros(id, fx.comp_amount, fx.gate_amount, cx);
+                },
+            ));
+        }
+        card
     }
 
     pub(crate) fn render_intellipan_card(
@@ -718,7 +709,7 @@ impl MixerView {
         let is_color = ip.mode == IntellipanMode::ColorPanel;
         let color_active = ip.enabled && (ip.color_x.abs() > 0.01 || ip.color_y.abs() > 0.01);
         let pan_active = ip.enabled && (ip.pan_x.abs() > 0.01 || ip.pan_y.abs() > 0.01);
-        let pad_accent = if is_color { p.accent } else { p.success };
+        let pad_accent = p.accent;
 
         let (left_lbl, right_lbl, top_lbl, bottom_lbl) = if is_color {
             ("Warm", "Bright", "Presence", "Smooth")
@@ -739,6 +730,7 @@ impl MixerView {
                       dot_color: gpui::Hsla| {
             div()
                 .id(tab_id)
+                .map(|d| fx_focus(d, p))
                 .flex_1()
                 .h(px(24.0))
                 .px(px(8.0))
@@ -810,7 +802,7 @@ impl MixerView {
                     "Stereo Pan",
                     !is_color,
                     pan_active,
-                    p.success,
+                    p.accent,
                 )
                 .on_click(cx.listener(move |v, _, _, cx| {
                     let mut next = v.channel(id).map(|c| c.intellipan).unwrap_or(ip);
@@ -990,7 +982,7 @@ impl MixerView {
                     .child(switch(
                         "fx-ip-en",
                         ip.enabled,
-                        p.accent,
+                        "Tone and pan",
                         p,
                         cx,
                         move |v, cx| {
@@ -1098,7 +1090,7 @@ impl MixerView {
                     .child(switch(
                         "dsp-hpf-sw",
                         hpf.enabled,
-                        p.accent,
+                        "Low cut",
                         p,
                         cx,
                         move |v, cx| {
@@ -1135,18 +1127,20 @@ impl MixerView {
                 },
             ));
 
-        // 2. 4-Band Parametric EQ
+        // The compact editor uses the same shelves and mid bands as the voice presets.
+        let defaults = crate::domain::models::default_eq_bands();
         let mut bands_grid = div().flex().flex_col().gap(px(8.0));
         for row_idx in 0..2 {
-            let mut row = div().flex().gap(px(8.0));
+            let mut row = div().flex().flex_wrap().gap(px(8.0));
             for col_idx in 0..2 {
-                let idx = row_idx * 2 + col_idx;
+                let position = row_idx * 2 + col_idx;
+                let idx = LEGACY_4_BAND_SLOTS[position];
                 let band = dsp.eq.bands[idx];
-                let default_hz = BAND_DEFAULT_HZ[idx];
+                let default_hz = defaults[idx].freq_hz;
                 row = row.child(
                     div()
                         .flex_1()
-                        .min_w(px(0.0))
+                        .min_w(px(244.0))
                         .p(px(10.0))
                         .rounded(px(RADIUS_CONTROL))
                         .bg(p.bg_inset)
@@ -1169,7 +1163,7 @@ impl MixerView {
                                         } else {
                                             p.text_muted
                                         })
-                                        .child(BAND_NAMES[idx]),
+                                        .child(BAND_NAMES[position]),
                                 )
                                 .child(
                                     toggle_pill(
@@ -1179,6 +1173,7 @@ impl MixerView {
                                         p.accent,
                                         p,
                                     )
+                                    .map(|d| fx_focus(d, p))
                                     .h(px(18.0))
                                     .px(px(7.0))
                                     .text_size(px(10.0))
@@ -1225,7 +1220,7 @@ impl MixerView {
                             "Gain",
                             format_db(band.gain_db),
                             range_to_ratio(band.gain_db, MIN_EQ_GAIN_DB, MAX_EQ_GAIN_DB),
-                            p.success,
+                            p.accent,
                             p,
                             cx,
                             move |v, input, cx| {
@@ -1260,12 +1255,12 @@ impl MixerView {
                         div()
                             .text_size(px(TEXT_CONTROL))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("EQ"),
+                            .child("EQ · 4 of 8 bands"),
                     )
                     .child(switch(
                         "dsp-eq-sw",
                         dsp.eq.enabled,
-                        p.accent,
+                        "Equalizer",
                         p,
                         cx,
                         move |v, cx| {
@@ -1275,71 +1270,7 @@ impl MixerView {
             )
             .child(bands_grid);
 
-        // 3. Noise Gate
-        let gate = dsp.noise_gate;
-        let gate_card = section_card(p)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_CONTROL))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Noise Gate"),
-                            )
-                            .child(self.meter_cache.live_gate_badge(id, cx)),
-                    )
-                    .child(switch(
-                        "dsp-gate-sw",
-                        gate.enabled,
-                        p.success,
-                        p,
-                        cx,
-                        move |v, cx| {
-                            v.mutate_channel_dsp(
-                                id,
-                                |d| d.noise_gate.enabled = !d.noise_gate.enabled,
-                                cx,
-                            );
-                        },
-                    )),
-            )
-            .child(param_slider_row(
-                "dsp-gate-th",
-                "Threshold",
-                format_db(gate.threshold_db),
-                range_to_ratio(
-                    gate.threshold_db,
-                    MIN_GATE_THRESHOLD_DB,
-                    MAX_GATE_THRESHOLD_DB,
-                ),
-                p.success,
-                p,
-                cx,
-                move |v, input, cx| {
-                    v.mutate_channel_dsp(
-                        id,
-                        |d| {
-                            d.noise_gate.threshold_db = next_linear(
-                                input,
-                                d.noise_gate.threshold_db,
-                                MIN_GATE_THRESHOLD_DB,
-                                MAX_GATE_THRESHOLD_DB,
-                                1.0,
-                                -45.0,
-                            );
-                        },
-                        cx,
-                    );
-                },
-            ));
+        let gate_card = self.render_mic_cleanup(ch, p, cx).bg(p.bg_elevated);
 
         // 4. Compressor
         let comp = dsp.compressor;
@@ -1358,7 +1289,7 @@ impl MixerView {
                     .child(switch(
                         "dsp-comp-sw",
                         comp.enabled,
-                        p.accent,
+                        "Compressor",
                         p,
                         cx,
                         move |v, cx| {
@@ -1481,7 +1412,7 @@ impl MixerView {
                     .child(switch(
                         "dsp-lim-sw",
                         lim.enabled,
-                        p.warn,
+                        "Limiter",
                         p,
                         cx,
                         move |v, cx| {
@@ -1502,7 +1433,7 @@ impl MixerView {
                     MIN_LIMITER_CEILING_DB,
                     MAX_LIMITER_CEILING_DB,
                 ),
-                p.warn,
+                p.accent,
                 p,
                 cx,
                 move |v, input, cx| {
@@ -1546,6 +1477,32 @@ pub(crate) fn param_slider_row(
     cx: &mut Context<MixerView>,
     on_input: impl Fn(&mut MixerView, SliderInput, &mut Context<MixerView>) + 'static,
 ) -> Div {
+    let handler: SliderHandler = Rc::new(on_input);
+    let pointer = handler.clone();
+    let control = slider(id, false, ratio, fill, p, cx, move |v, input, cx| {
+        pointer(v, input, cx)
+    });
+    let control = fx_focus(control, p)
+        .role(gpui::Role::Slider)
+        .aria_label(label)
+        .aria_value(value.clone())
+        .aria_description("Arrow keys adjust. Home and End set limits. Backspace resets.")
+        .on_key_down(cx.listener(move |v, event: &gpui::KeyDownEvent, _, cx| {
+            let key = &event.keystroke;
+            if key.modifiers.control || key.modifiers.alt || key.modifiers.platform {
+                return;
+            }
+            let input = match key.key.as_str() {
+                "left" | "down" => SliderInput::Step(-1.0),
+                "right" | "up" => SliderInput::Step(1.0),
+                "home" => SliderInput::Set(0.0),
+                "end" => SliderInput::Set(1.0),
+                "backspace" => SliderInput::Reset,
+                _ => return,
+            };
+            cx.stop_propagation();
+            handler(v, input, cx);
+        }));
     div()
         .flex()
         .items_center()
@@ -1558,15 +1515,10 @@ pub(crate) fn param_slider_row(
                 .text_color(p.text_secondary)
                 .child(label),
         )
+        .child(div().flex_1().min_w(px(60.0)).child(control))
         .child(
             div()
-                .flex_1()
-                .min_w(px(60.0))
-                .child(slider(id, false, ratio, fill, p, cx, on_input)),
-        )
-        .child(
-            div()
-                .w(px(58.0))
+                .w(px(70.0))
                 .flex_none()
                 .text_right()
                 .text_size(px(TEXT_CAPTION))

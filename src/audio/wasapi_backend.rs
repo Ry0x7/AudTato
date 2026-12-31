@@ -128,6 +128,129 @@ fn meters_changed(prev: &MeterSnapshot, next: &MeterSnapshot) -> bool {
             .any(|(p, n)| p.mix_id != n.mix_id || reading_changed(&p.reading, &n.reading))
 }
 
+/// Normal (~30 Hz) and Eco Mode (~12 Hz) meter snapshot publish intervals in samples.
+#[cfg(any(windows, test))]
+fn meter_publish_intervals(sample_rate: u32, frames: usize) -> (usize, usize) {
+    let sr = sample_rate.max(1) as usize;
+    ((sr / 30).max(frames), (sr / 12).max(frames))
+}
+
+/// Resolves `(master_spectrum_hop, selected_spectrum_hop)` scaled by sample rate so
+/// 88.2/96 kHz does not double FFT rate and unviewed master spectrums run zero FFTs.
+#[cfg(any(windows, test))]
+fn compute_spectrum_hops(
+    sample_rate: u32,
+    has_meter_subs: bool,
+    is_eco: bool,
+    master_spectrum_active: bool,
+    receiver_count: usize,
+    has_selected_channel: bool,
+) -> (Option<usize>, Option<usize>) {
+    if !has_meter_subs {
+        return (None, None);
+    }
+    let base_hop = if sample_rate >= 88_200 { 1024 } else { 512 };
+    let eco_hop = if sample_rate >= 88_200 { 4096 } else { 2048 };
+    let master_hop = if is_eco {
+        (receiver_count > 1).then_some(eco_hop)
+    } else if master_spectrum_active || receiver_count > 1 {
+        Some(base_hop)
+    } else {
+        None
+    };
+    let selected_hop = if !has_selected_channel {
+        None
+    } else if is_eco {
+        Some(eco_hop)
+    } else {
+        Some(base_hop)
+    };
+    (master_hop, selected_hop)
+}
+
+/// Pre-allocated per-output wake accumulator so secondary renders write once per hardware wake
+/// with zero RT heap allocations and zero sample copies across pure-silence wakes.
+#[cfg(any(windows, test))]
+#[derive(Debug, Default)]
+struct SecondaryBatch {
+    l: Vec<f32>,
+    r: Vec<f32>,
+    frames: usize,
+    all_silent: bool,
+}
+
+#[cfg(any(windows, test))]
+impl SecondaryBatch {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            l: Vec::with_capacity(cap),
+            r: Vec::with_capacity(cap),
+            frames: 0,
+            all_silent: true,
+        }
+    }
+
+    #[cfg(windows)]
+    fn ensure_capacity(&mut self, cap: usize) {
+        if self.l.capacity() < cap {
+            self.l.reserve(cap.saturating_sub(self.l.len()));
+        }
+        if self.r.capacity() < cap {
+            self.r.reserve(cap.saturating_sub(self.r.len()));
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.l.clear();
+        self.r.clear();
+        self.frames = 0;
+        self.all_silent = true;
+    }
+
+    #[inline]
+    fn push_silence(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        if !self.all_silent {
+            let new_len = self.l.len() + n;
+            self.l.resize(new_len, 0.0);
+            self.r.resize(new_len, 0.0);
+        }
+        self.frames += n;
+    }
+
+    #[inline]
+    fn push_audio(&mut self, l: &[f32], r: &[f32]) {
+        let n = l.len().min(r.len());
+        if n == 0 {
+            return;
+        }
+        if self.all_silent {
+            if self.frames > 0 {
+                self.l.resize(self.frames, 0.0);
+                self.r.resize(self.frames, 0.0);
+            }
+            self.all_silent = false;
+        }
+        self.l.extend_from_slice(&l[..n]);
+        self.r.extend_from_slice(&r[..n]);
+        self.frames += n;
+    }
+
+    /// Returns stereo slices of length `self.frames`, materializing zeros only if needed
+    /// (e.g. a silent wake finishing an active crossfade ramp).
+    #[inline]
+    fn materialize_slices(&mut self) -> (&[f32], &[f32]) {
+        if self.l.len() < self.frames {
+            self.l.resize(self.frames, 0.0);
+            self.r.resize(self.frames, 0.0);
+        }
+        (&self.l[..self.frames], &self.r[..self.frames])
+    }
+}
+
 /// Lock-free / control-rate runtime telemetry shared from the WASAPI render thread.
 #[derive(Default)]
 struct EngineTelemetry {
@@ -392,6 +515,7 @@ pub struct WasapiAudioBackend {
     reconnect_count: Arc<AtomicU64>,
     eco_mode: Arc<AtomicBool>,
     ui_hidden: Arc<AtomicBool>,
+    master_spectrum_active: Arc<AtomicBool>,
     telemetry: Arc<EngineTelemetry>,
     thread: Mutex<Option<JoinHandle<()>>>,
     recorder: Arc<RecorderController>,
@@ -430,6 +554,7 @@ impl WasapiAudioBackend {
             reconnect_count: Arc::new(AtomicU64::new(0)),
             eco_mode: Arc::new(AtomicBool::new(false)),
             ui_hidden: Arc::new(AtomicBool::new(false)),
+            master_spectrum_active: Arc::new(AtomicBool::new(false)),
             telemetry: Arc::new(EngineTelemetry::default()),
             thread: Mutex::new(None),
             recorder: Arc::new(RecorderController::new()),
@@ -491,6 +616,7 @@ impl WasapiAudioBackend {
         let cached_state = Arc::clone(&self.cached_state);
         let eco_mode = Arc::clone(&self.eco_mode);
         let ui_hidden = Arc::clone(&self.ui_hidden);
+        let master_spectrum_active = Arc::clone(&self.master_spectrum_active);
         let telemetry = Arc::clone(&self.telemetry);
         let meter_tx = self.meter_tx.clone();
         let recorder = Arc::clone(&self.recorder);
@@ -512,6 +638,7 @@ impl WasapiAudioBackend {
                     cached_state,
                     eco_mode,
                     ui_hidden,
+                    master_spectrum_active,
                     telemetry,
                     meter_tx,
                     init_tx,
@@ -802,6 +929,10 @@ impl AudioBackend for WasapiAudioBackend {
         self.eco_mode.store(eco_mode, Ordering::Relaxed);
         self.ui_hidden.store(ui_hidden, Ordering::Relaxed);
     }
+
+    fn set_master_spectrum_active(&self, active: bool) {
+        self.master_spectrum_active.store(active, Ordering::Relaxed);
+    }
 }
 
 #[cfg(windows)]
@@ -934,6 +1065,7 @@ fn worker_main(
     _cached_state: Arc<Mutex<Option<MixerState>>>,
     _eco_mode: Arc<AtomicBool>,
     _ui_hidden: Arc<AtomicBool>,
+    _master_spectrum_active: Arc<AtomicBool>,
     _telemetry: Arc<EngineTelemetry>,
     _meter_tx: watch::Sender<MeterSnapshot>,
     init_tx: std::sync::mpsc::Sender<std::result::Result<(), String>>,
@@ -957,6 +1089,7 @@ fn worker_main(
     cached_state: Arc<Mutex<Option<MixerState>>>,
     eco_mode: Arc<AtomicBool>,
     ui_hidden: Arc<AtomicBool>,
+    master_spectrum_active: Arc<AtomicBool>,
     telemetry: Arc<EngineTelemetry>,
     meter_tx: watch::Sender<MeterSnapshot>,
     init_tx: std::sync::mpsc::Sender<std::result::Result<(), String>>,
@@ -995,6 +1128,7 @@ fn worker_main(
             &xrun,
             &eco_mode,
             &ui_hidden,
+            &master_spectrum_active,
             &telemetry,
             &meter_tx,
             &mut init_tx,
@@ -1532,19 +1666,19 @@ impl RenderStream {
     #[allow(clippy::too_many_arguments)]
     fn write_paced(
         &mut self,
-        l: &[f32],
-        r: &[f32],
-        is_silent: bool,
+        batch: &mut SecondaryBatch,
         update_clock: bool,
         scratch_l: &mut Vec<f32>,
         scratch_r: &mut Vec<f32>,
         buf: &mut Vec<u8>,
     ) -> std::result::Result<(), wasapi::WasapiError> {
+        if batch.frames == 0 {
+            return Ok(());
+        }
         let padding = self.client.get_current_padding()? as usize;
-        if is_silent && !self.pacer.is_crossfading() {
-            let block_len = l.len().min(r.len());
+        if batch.all_silent && !self.pacer.is_crossfading() {
             let out_frames = self.pacer.pace_silent_frames(
-                block_len,
+                batch.frames,
                 padding,
                 self.buffer_size_frames,
                 self.target_padding_frames,
@@ -1557,6 +1691,7 @@ impl RenderStream {
             buf.resize(out_frames * self.wire_format.frame_bytes(), 0);
             return self.render.write_to_device(buf, None);
         }
+        let (l, r) = batch.materialize_slices();
         self.pacer.pace_block(
             l,
             r,
@@ -1978,6 +2113,7 @@ struct OutputSlot {
     device_is_virtual: bool,
     is_virtual: bool,
     stream: Option<RenderStream>,
+    batch: SecondaryBatch,
 }
 
 #[cfg(windows)]
@@ -1985,6 +2121,7 @@ struct RenderCtx {
     enumerator: wasapi::DeviceEnumerator,
     sample_rate: u32,
     frames: usize,
+    primary_buffer_frames: usize,
     buffer_hns: i64,
     format: wasapi::WaveFormat,
     /// Endpoint id the primary (A1) stream plays on.
@@ -2633,6 +2770,7 @@ fn rebind_outputs(
                 device_is_virtual,
                 is_virtual,
                 stream,
+                batch: SecondaryBatch::with_capacity(ctx.primary_buffer_frames.max(ctx.frames)),
             });
         }
     }
@@ -2640,6 +2778,30 @@ fn rebind_outputs(
         .iter()
         .any(|o| o.is_virtual && o.stream.as_ref().is_some_and(|s| s.exclusive));
     telemetry.set_virtual_mic_isolated(any_virt_excl);
+}
+
+#[cfg(windows)]
+fn ensure_secondary_scratch_capacity(
+    outputs: &[OutputSlot],
+    frames: usize,
+    sec_out_l: &mut Vec<f32>,
+    sec_out_r: &mut Vec<f32>,
+    byte_buf: &mut Vec<u8>,
+) {
+    let max_frames = outputs
+        .iter()
+        .filter_map(|o| o.stream.as_ref().map(|s| s.buffer_size_frames))
+        .fold((frames * 4).max(2_048), usize::max);
+    if sec_out_l.capacity() < max_frames {
+        sec_out_l.reserve(max_frames.saturating_sub(sec_out_l.len()));
+    }
+    if sec_out_r.capacity() < max_frames {
+        sec_out_r.reserve(max_frames.saturating_sub(sec_out_r.len()));
+    }
+    let want_bytes = max_frames * 8;
+    if byte_buf.capacity() < want_bytes {
+        byte_buf.reserve(want_bytes.saturating_sub(byte_buf.len()));
+    }
 }
 
 #[cfg(windows)]
@@ -2652,6 +2814,7 @@ fn run_stream(
     xrun: &AtomicU64,
     eco_mode: &AtomicBool,
     ui_hidden: &AtomicBool,
+    master_spectrum_active: &AtomicBool,
     telemetry: &EngineTelemetry,
     meter_tx: &watch::Sender<MeterSnapshot>,
     init_tx: &mut Option<std::sync::mpsc::Sender<std::result::Result<(), String>>>,
@@ -2761,6 +2924,7 @@ fn run_stream(
         enumerator,
         sample_rate: sr,
         frames,
+        primary_buffer_frames: primary.buffer_size_frames,
         buffer_hns,
         format,
         primary_id,
@@ -2802,15 +2966,21 @@ fn run_stream(
     let mut out_r = vec![0.0f32; frames];
     let mut stream_l = vec![0.0f32; frames];
     let mut stream_r = vec![0.0f32; frames];
-    let silent_buf = vec![0.0f32; frames];
-    // Pre-sized for worst-case underrun cushion + full stereo block: zero RT reallocations.
+    // Pre-sized for worst-case underrun cushion + full stereo wake: zero RT reallocations.
     let sec_cap = (frames * 4).max(2_048);
     let mut sec_out_l: Vec<f32> = Vec::with_capacity(sec_cap);
     let mut sec_out_r: Vec<f32> = Vec::with_capacity(sec_cap);
     let mut byte_buf: Vec<u8> = Vec::with_capacity(sec_cap * 8);
+    ensure_secondary_scratch_capacity(
+        &outputs,
+        frames,
+        &mut sec_out_l,
+        &mut sec_out_r,
+        &mut byte_buf,
+    );
     let init_primary_frames = primary.buffer_size_frames.max(frames);
     let mut primary_byte_buf: Vec<u8> = Vec::with_capacity(init_primary_frames * 8);
-    // Pre-allocated meter snapshot scratch reused across ~65 Hz / ~15 Hz publishes (zero per-block allocs).
+    // Pre-allocated meter snapshot scratch reused across ~30 Hz / ~12 Hz publishes (zero per-block allocs).
     let mut meter_scratch = MeterSnapshot {
         timestamp_ms: 0,
         active: true,
@@ -2822,10 +2992,9 @@ fn run_stream(
         selected_spectrum: SpectrumData::default(),
         system_paused: false,
     };
-    // Publish at ~65 Hz normally or ~15 Hz in Eco Mode while audio is moving,
+    // Publish at ~30 Hz normally or ~12 Hz in Eco Mode while audio is moving,
     // staying strictly zero-wakeup when silent via `send_if_modified`.
-    let publish_interval_samples = (sr as usize / 65).max(frames);
-    let eco_publish_interval = (sr as usize / 15).max(frames);
+    let (publish_interval_samples, eco_publish_interval) = meter_publish_intervals(sr, frames);
     let mut publish_samples = 0usize;
     let mut consecutive_timeouts: u32 = 0;
     let mut started = false;
@@ -2837,19 +3006,25 @@ fn run_stream(
                            primary: &mut RenderStream,
                            event: &mut wasapi::Handle,
                            ctx: &mut RenderCtx,
+                           outputs: &mut [OutputSlot],
                            primary_byte_buf: &mut Vec<u8>,
                            consecutive_timeouts: &mut u32,
                            started: &mut bool,
                            last_primary_write: &mut Option<std::time::Instant>,
                            primary_crossfader: &mut PrimaryCrossfader| {
         ctx.primary_id = p.device_id.clone();
+        ctx.primary_buffer_frames = p.buffer_size_frames;
         if let Ok(mut id) = shared_primary_id.lock() {
             *id = p.device_id.clone();
         }
         primary._session_events = None;
         p.attach_session_disconnect(Arc::clone(&primary_invalidated));
         telemetry.set_primary(p.wire_format.label(), p.exclusive);
-        let want_cap = p.buffer_size_frames.max(frames) * 8;
+        let batch_cap = p.buffer_size_frames.max(frames);
+        for o in outputs.iter_mut() {
+            o.batch.ensure_capacity(batch_cap);
+        }
+        let want_cap = batch_cap * 8;
         if primary_byte_buf.capacity() < want_cap {
             primary_byte_buf.reserve(want_cap - primary_byte_buf.capacity());
         }
@@ -2944,6 +3119,7 @@ fn run_stream(
                             &mut primary,
                             &mut event,
                             &mut ctx,
+                            &mut outputs,
                             &mut primary_byte_buf,
                             &mut consecutive_timeouts,
                             &mut started,
@@ -2977,6 +3153,13 @@ fn run_stream(
             let prev_out_len = outputs.len();
             let prev_unresolved = outputs.iter().filter(|o| o.stream.is_none()).count();
             rebind_outputs(&mut outputs, state, &ctx, telemetry, false);
+            ensure_secondary_scratch_capacity(
+                &outputs,
+                frames,
+                &mut sec_out_l,
+                &mut sec_out_r,
+                &mut byte_buf,
+            );
             if outputs_changed
                 || outputs.len() != prev_out_len
                 || outputs.iter().filter(|o| o.stream.is_none()).count() != prev_unresolved
@@ -3071,6 +3254,7 @@ fn run_stream(
                         &mut primary,
                         &mut event,
                         &mut ctx,
+                        &mut outputs,
                         &mut primary_byte_buf,
                         &mut consecutive_timeouts,
                         &mut started,
@@ -3102,6 +3286,13 @@ fn run_stream(
             let prev_len = outputs.len();
             let before = outputs.iter().filter(|o| o.stream.is_none()).count();
             rebind_outputs(&mut outputs, state, &ctx, telemetry, true);
+            ensure_secondary_scratch_capacity(
+                &outputs,
+                frames,
+                &mut sec_out_l,
+                &mut sec_out_r,
+                &mut byte_buf,
+            );
             if outputs.len() != prev_len
                 || outputs.iter().filter(|o| o.stream.is_none()).count() != before
             {
@@ -3216,6 +3407,9 @@ fn run_stream(
         }
         started = true;
         primary_byte_buf.clear();
+        for o in &mut outputs {
+            o.batch.reset();
+        }
         let mut written = 0usize;
         let receiver_count = meter_tx.receiver_count();
         let has_meter_subs =
@@ -3229,15 +3423,102 @@ fn run_stream(
         } else {
             publish_interval_samples
         };
-        // 75% overlapping Hann FFT (512-sample hop on 2048-pt FFT = 10.7 ms @ 48 kHz) eliminates
-        // window-edge amplitude modulation flicker; Eco Mode drops to 2048-pt only for selected channel.
-        let spectrum_hop = if !has_meter_subs {
-            None
-        } else if is_eco {
-            state.selected_spectrum_channel.map(|_| 2048)
-        } else {
-            Some(512)
+        let (master_spectrum_hop, selected_spectrum_hop) = compute_spectrum_hops(
+            sr,
+            has_meter_subs,
+            is_eco,
+            master_spectrum_active.load(Ordering::Relaxed),
+            receiver_count,
+            state.selected_spectrum_channel.is_some(),
+        );
+        let mut slot_meta = [(OutputSource::Bus(BananaBus::A2), false); 4 + MAX_CUSTOM_MIXES];
+        let mut secondary_feeds = [SecondaryFeed::Silent; 4 + MAX_CUSTOM_MIXES];
+        let slot_count = outputs.len().min(slot_meta.len());
+        for (k, o) in outputs.iter().take(slot_count).enumerate() {
+            slot_meta[k] = (o.source, o.is_virtual);
+        }
+        let primary_feed = resolve_listening_routing_into(
+            state,
+            &ctx.primary_id,
+            &slot_meta[..slot_count],
+            &mut secondary_feeds[..slot_count],
+        );
+        let audition_target = state.master.effective_audition_target(&state.custom_mixes);
+        let mut sinks = ActiveSinkMask::none(has_meter_subs);
+        let mark_audition = |sinks: &mut ActiveSinkMask| match audition_target {
+            AuditionTarget::Monitor => sinks.monitor_consumed = true,
+            AuditionTarget::Stream => sinks.stream_consumed = true,
+            AuditionTarget::Both => sinks.both_consumed = true,
+            AuditionTarget::Custom { id } => {
+                if let Some(k) = state.custom_mixes.iter().position(|m| m.id == id) {
+                    sinks.mark_custom_mix_index(k);
+                } else {
+                    match state.master.effective_audition_mode() {
+                        AuditionMode::Monitor => sinks.monitor_consumed = true,
+                        AuditionMode::Stream => sinks.stream_consumed = true,
+                        AuditionMode::Both => sinks.both_consumed = true,
+                    }
+                }
+            }
         };
+        match primary_feed {
+            PrimaryFeed::OwnMonitor => sinks.monitor_consumed = true,
+            PrimaryFeed::Audition => mark_audition(&mut sinks),
+            PrimaryFeed::Silent => {}
+        }
+        for (idx, o) in outputs.iter().enumerate() {
+            if o.stream.is_none() {
+                continue;
+            }
+            match secondary_feeds
+                .get(idx)
+                .copied()
+                .unwrap_or(SecondaryFeed::Silent)
+            {
+                SecondaryFeed::Silent => {}
+                SecondaryFeed::Monitor => sinks.monitor_consumed = true,
+                SecondaryFeed::Audition => mark_audition(&mut sinks),
+                SecondaryFeed::OwnSource => match o.source {
+                    OutputSource::Bus(bus) => sinks.mark_bus(bus),
+                    OutputSource::Mix(id) => {
+                        if let Some(k) = state.custom_mixes.iter().position(|m| m.id == id) {
+                            sinks.mark_custom_mix_index(k);
+                        }
+                    }
+                },
+            }
+        }
+        if tap
+            .as_ref()
+            .is_some_and(super::recorder::RecorderTap::is_active)
+        {
+            sinks.monitor_consumed = true;
+            sinks.stream_consumed = true;
+            sinks.both_consumed = true;
+            for k in 0..state.custom_mixes.len().min(MAX_CUSTOM_MIXES) {
+                sinks.mark_custom_mix_index(k);
+            }
+        }
+        if available > 0 {
+            let audition_target_switched = audition_target != primary_crossfader.prev_target;
+            for (idx, o) in outputs.iter_mut().enumerate() {
+                let Some(stream) = o.stream.as_mut() else {
+                    continue;
+                };
+                let feed = secondary_feeds
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(SecondaryFeed::Silent);
+                if o.last_feed != feed
+                    || (feed == SecondaryFeed::OwnSource && o.last_source != o.source)
+                    || (feed == SecondaryFeed::Audition && audition_target_switched)
+                {
+                    stream.pacer.trigger_crossfade(64);
+                    o.last_feed = feed;
+                    o.last_source = o.source;
+                }
+            }
+        }
         while written < available {
             if stop.load(Ordering::SeqCst) {
                 break;
@@ -3292,74 +3573,6 @@ fn run_stream(
                         && s.source == AudioSource::DefaultSystemLoopback
                 });
             }
-            let mut slot_meta = [(OutputSource::Bus(BananaBus::A2), false); 4 + MAX_CUSTOM_MIXES];
-            let mut secondary_feeds = [SecondaryFeed::Silent; 4 + MAX_CUSTOM_MIXES];
-            let slot_count = outputs.len().min(slot_meta.len());
-            for (k, o) in outputs.iter().take(slot_count).enumerate() {
-                slot_meta[k] = (o.source, o.is_virtual);
-            }
-            let primary_feed = resolve_listening_routing_into(
-                state,
-                &ctx.primary_id,
-                &slot_meta[..slot_count],
-                &mut secondary_feeds[..slot_count],
-            );
-            let audition_target = state.master.effective_audition_target(&state.custom_mixes);
-            let mut sinks = ActiveSinkMask::none(has_meter_subs);
-            let mark_audition = |sinks: &mut ActiveSinkMask| match audition_target {
-                AuditionTarget::Monitor => sinks.monitor_consumed = true,
-                AuditionTarget::Stream => sinks.stream_consumed = true,
-                AuditionTarget::Both => sinks.both_consumed = true,
-                AuditionTarget::Custom { id } => {
-                    if let Some(k) = state.custom_mixes.iter().position(|m| m.id == id) {
-                        sinks.mark_custom_mix_index(k);
-                    } else {
-                        match state.master.effective_audition_mode() {
-                            AuditionMode::Monitor => sinks.monitor_consumed = true,
-                            AuditionMode::Stream => sinks.stream_consumed = true,
-                            AuditionMode::Both => sinks.both_consumed = true,
-                        }
-                    }
-                }
-            };
-            match primary_feed {
-                PrimaryFeed::OwnMonitor => sinks.monitor_consumed = true,
-                PrimaryFeed::Audition => mark_audition(&mut sinks),
-                PrimaryFeed::Silent => {}
-            }
-            for (idx, o) in outputs.iter().enumerate() {
-                if o.stream.is_none() {
-                    continue;
-                }
-                match secondary_feeds
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(SecondaryFeed::Silent)
-                {
-                    SecondaryFeed::Silent => {}
-                    SecondaryFeed::Monitor => sinks.monitor_consumed = true,
-                    SecondaryFeed::Audition => mark_audition(&mut sinks),
-                    SecondaryFeed::OwnSource => match o.source {
-                        OutputSource::Bus(bus) => sinks.mark_bus(bus),
-                        OutputSource::Mix(id) => {
-                            if let Some(k) = state.custom_mixes.iter().position(|m| m.id == id) {
-                                sinks.mark_custom_mix_index(k);
-                            }
-                        }
-                    },
-                }
-            }
-            if tap
-                .as_ref()
-                .is_some_and(super::recorder::RecorderTap::is_active)
-            {
-                sinks.monitor_consumed = true;
-                sinks.stream_consumed = true;
-                sinks.both_consumed = true;
-                for k in 0..state.custom_mixes.len().min(MAX_CUSTOM_MIXES) {
-                    sinks.mark_custom_mix_index(k);
-                }
-            }
 
             engine.process_block_into_with_sinks(
                 &inputs[..channel_count],
@@ -3367,7 +3580,8 @@ fn run_stream(
                 &mut out_r[..n],
                 &mut stream_l[..n],
                 &mut stream_r[..n],
-                spectrum_hop,
+                master_spectrum_hop,
+                selected_spectrum_hop,
                 publish_now.then_some(&mut meter_scratch),
                 sinks,
             );
@@ -3380,59 +3594,53 @@ fn run_stream(
                     |id| engine.custom_mix_output(id),
                 );
             }
-            let audition_target_switched = audition_target != primary_crossfader.prev_target;
             for (idx, o) in outputs.iter_mut().enumerate() {
-                let Some(stream) = o.stream.as_mut() else {
+                if o.stream.is_none() {
                     continue;
-                };
+                }
                 let feed = secondary_feeds
                     .get(idx)
                     .copied()
                     .unwrap_or(SecondaryFeed::Silent);
-                if o.last_feed != feed
-                    || (feed == SecondaryFeed::OwnSource && o.last_source != o.source)
-                    || (feed == SecondaryFeed::Audition && audition_target_switched)
-                {
-                    stream.pacer.trigger_crossfade(64);
-                    o.last_feed = feed;
-                    o.last_source = o.source;
-                }
-                let (l, r, sec_silent) = match feed {
-                    SecondaryFeed::Silent => (&silent_buf[..n], &silent_buf[..n], true),
+                match feed {
+                    SecondaryFeed::Silent => o.batch.push_silence(n),
                     SecondaryFeed::Audition => {
-                        let (l, r) = engine.audition_output();
-                        (l, r, !engine.audition_has_signal())
+                        if engine.audition_has_signal() {
+                            let (l, r) = engine.audition_output();
+                            o.batch.push_audio(l, r);
+                        } else {
+                            o.batch.push_silence(n);
+                        }
                     }
                     SecondaryFeed::Monitor => {
-                        let (l, r) = engine.bus_output(BananaBus::A1);
-                        (l, r, !engine.monitor_has_signal())
+                        if engine.monitor_has_signal() {
+                            let (l, r) = engine.bus_output(BananaBus::A1);
+                            o.batch.push_audio(l, r);
+                        } else {
+                            o.batch.push_silence(n);
+                        }
                     }
                     SecondaryFeed::OwnSource => match o.source {
                         OutputSource::Bus(bus) => {
-                            let (l, r) = engine.bus_output(bus);
-                            (l, r, !engine.bus_has_signal(bus))
+                            if engine.bus_has_signal(bus) {
+                                let (l, r) = engine.bus_output(bus);
+                                o.batch.push_audio(l, r);
+                            } else {
+                                o.batch.push_silence(n);
+                            }
                         }
-                        OutputSource::Mix(id) => match engine.custom_mix_output(id) {
-                            Some((l, r)) => (l, r, !engine.custom_mix_has_signal(id)),
-                            None => (&silent_buf[..n], &silent_buf[..n], true),
-                        },
+                        OutputSource::Mix(id) => {
+                            if engine.custom_mix_has_signal(id) {
+                                if let Some((l, r)) = engine.custom_mix_output(id) {
+                                    o.batch.push_audio(l, r);
+                                } else {
+                                    o.batch.push_silence(n);
+                                }
+                            } else {
+                                o.batch.push_silence(n);
+                            }
+                        }
                     },
-                };
-                if stream
-                    .write_paced(
-                        l,
-                        r,
-                        sec_silent,
-                        written == 0,
-                        &mut sec_out_l,
-                        &mut sec_out_r,
-                        &mut byte_buf,
-                    )
-                    .is_err()
-                {
-                    o.stream = None;
-                    o.last_feed = SecondaryFeed::Silent;
-                    monitor_spec_dirty = true;
                 }
             }
             let primary_has_signal = match primary_feed {
@@ -3489,6 +3697,28 @@ fn run_stream(
                 .write_to_device(&primary_byte_buf, None)
                 .map_err(|e| e.to_string())?;
             last_primary_write = Some(std::time::Instant::now());
+        }
+        for o in outputs.iter_mut() {
+            if o.batch.frames == 0 {
+                continue;
+            }
+            let Some(stream) = o.stream.as_mut() else {
+                continue;
+            };
+            if stream
+                .write_paced(
+                    &mut o.batch,
+                    true,
+                    &mut sec_out_l,
+                    &mut sec_out_r,
+                    &mut byte_buf,
+                )
+                .is_err()
+            {
+                o.stream = None;
+                o.last_feed = SecondaryFeed::Silent;
+                monitor_spec_dirty = true;
+            }
         }
         if monitor_spec_dirty {
             if let Some(mon) = bg_monitor.as_ref() {
@@ -3961,5 +4191,147 @@ mod tests {
             t_start.elapsed()
         );
         wake_thread.join().unwrap();
+    }
+
+    #[test]
+    fn spectrum_hops_gate_master_and_scale_at_96khz() {
+        let backend = WasapiAudioBackend::new();
+        assert!(!backend.master_spectrum_active.load(Ordering::Relaxed));
+        backend.set_master_spectrum_active(true);
+        assert!(backend.master_spectrum_active.load(Ordering::Relaxed));
+        backend.set_master_spectrum_active(false);
+        assert!(!backend.master_spectrum_active.load(Ordering::Relaxed));
+
+        // 30 Hz normal and 12 Hz Eco meter publish intervals.
+        assert_eq!(meter_publish_intervals(48_000, 256), (1_600, 4_000));
+        assert_eq!(meter_publish_intervals(96_000, 512), (3_200, 8_000));
+        assert_eq!(meter_publish_intervals(48_000, 2_048), (2_048, 4_000));
+
+        // No meter subscribers (or hidden UI with no WS clients): zero FFTs.
+        assert_eq!(
+            compute_spectrum_hops(48_000, false, false, true, 2, true),
+            (None, None)
+        );
+
+        // Default local UI with no master spectrum visible: master skips FFTs, selected runs.
+        assert_eq!(
+            compute_spectrum_hops(48_000, true, false, false, 1, false),
+            (None, None)
+        );
+        assert_eq!(
+            compute_spectrum_hops(48_000, true, false, false, 1, true),
+            (None, Some(512))
+        );
+
+        // External WebSocket / Stream Deck client (`receiver_count > 1`) keeps master active.
+        assert_eq!(
+            compute_spectrum_hops(48_000, true, false, false, 2, false),
+            (Some(512), None)
+        );
+        // Active local master spectrum runs at base hop.
+        assert_eq!(
+            compute_spectrum_hops(48_000, true, false, true, 1, true),
+            (Some(512), Some(512))
+        );
+
+        // 88.2 kHz and 96 kHz double hop so FFT rate stays constant.
+        assert_eq!(
+            compute_spectrum_hops(88_200, true, false, true, 1, true),
+            (Some(1_024), Some(1_024))
+        );
+        assert_eq!(
+            compute_spectrum_hops(96_000, true, false, false, 1, true),
+            (None, Some(1_024))
+        );
+        assert_eq!(
+            compute_spectrum_hops(96_000, true, false, false, 2, true),
+            (Some(1_024), Some(1_024))
+        );
+
+        // Eco mode skips local master spectrum and scales eco hop at 48 kHz vs 96 kHz.
+        assert_eq!(
+            compute_spectrum_hops(48_000, true, true, true, 1, true),
+            (None, Some(2_048))
+        );
+        assert_eq!(
+            compute_spectrum_hops(96_000, true, true, true, 1, true),
+            (None, Some(4_096))
+        );
+        assert_eq!(
+            compute_spectrum_hops(96_000, true, true, false, 2, false),
+            (Some(4_096), None)
+        );
+    }
+
+    #[test]
+    fn secondary_batch_preserves_frame_counts_silence_and_pacing() {
+        let mut batch = SecondaryBatch::with_capacity(960);
+        let cap_l = batch.l.capacity();
+        let cap_r = batch.r.capacity();
+        let mut pacer = SecondaryPacer::new();
+        let mut out_l = Vec::with_capacity(1_920);
+        let mut out_r = Vec::with_capacity(1_920);
+
+        // 1) Pure-silence wake across 2 chunks (256 + 224 = 480 frames): zero sample copies.
+        batch.reset();
+        batch.push_silence(256);
+        batch.push_silence(224);
+        assert_eq!(batch.frames, 480);
+        assert!(batch.all_silent);
+        assert!(batch.l.is_empty() && batch.r.is_empty());
+        assert!(!pacer.is_crossfading());
+        assert_eq!(
+            pacer.pace_silent_frames(batch.frames, 827, 1_920, 827, true),
+            480
+        );
+        assert_eq!(batch.l.capacity(), cap_l);
+        assert_eq!(batch.r.capacity(), cap_r);
+
+        // 2) Mixed silent -> audio -> silent chunks preserve exact framing and sample values.
+        batch.reset();
+        let audio_l: Vec<f32> = (0..128).map(|i| 0.25 + (i as f32) * 0.001).collect();
+        let audio_r: Vec<f32> = (0..128).map(|i| -0.25 - (i as f32) * 0.001).collect();
+        batch.push_silence(128);
+        batch.push_audio(&audio_l, &audio_r);
+        batch.push_silence(224);
+        assert_eq!(batch.frames, 480);
+        assert!(!batch.all_silent);
+        let (sl, sr) = batch.materialize_slices();
+        assert_eq!(sl.len(), 480);
+        assert_eq!(sr.len(), 480);
+        assert!(sl[..128].iter().all(|&x| x == 0.0));
+        assert_eq!(&sl[128..256], &audio_l[..]);
+        assert!(sl[256..].iter().all(|&x| x == 0.0));
+        assert_eq!(&sr[128..256], &audio_r[..]);
+        pacer.pace_block(sl, sr, 827, 1_920, 827, true, &mut out_l, &mut out_r);
+        assert_eq!(out_l.len(), 480);
+        assert_eq!(&out_l[128..256], &audio_l[..]);
+        assert_eq!(&out_r[128..256], &audio_r[..]);
+        assert_eq!(batch.l.capacity(), cap_l);
+        assert_eq!(batch.r.capacity(), cap_r);
+
+        // 3) Silent wake while crossfading materializes zeros without reallocating and ramps smoothly.
+        batch.reset();
+        let hot = vec![0.5f32; 256];
+        batch.push_audio(&hot, &hot);
+        let (hl, hr) = batch.materialize_slices();
+        pacer.pace_block(hl, hr, 827, 1_920, 827, true, &mut out_l, &mut out_r);
+        pacer.trigger_crossfade(64);
+        assert!(pacer.is_crossfading());
+
+        batch.reset();
+        batch.push_silence(256);
+        batch.push_silence(224);
+        assert!(batch.all_silent);
+        assert_eq!(batch.frames, 480);
+        let (zl, zr) = batch.materialize_slices();
+        assert_eq!(zl.len(), 480);
+        assert!(zl.iter().chain(zr).all(|&x| x == 0.0));
+        pacer.pace_block(zl, zr, 827, 1_920, 827, true, &mut out_l, &mut out_r);
+        assert_eq!(out_l.len(), 480);
+        assert!(out_l[0] > 0.4 && out_l[32] > 0.1 && out_l[64] == 0.0 && out_l[479] == 0.0);
+        assert!(!pacer.is_crossfading());
+        assert_eq!(batch.l.capacity(), cap_l);
+        assert_eq!(batch.r.capacity(), cap_r);
     }
 }

@@ -168,6 +168,9 @@ pub trait AudioBackend: Send + Sync {
     /// when Low-Resource Eco Mode is active or the desktop UI is hidden/minimized.
     fn set_telemetry_power_mode(&self, _eco_mode: bool, _ui_hidden: bool) {}
 
+    /// Hints the audio backend whether a local UI surface currently renders the master FFT spectrum.
+    fn set_master_spectrum_active(&self, _active: bool) {}
+
     #[doc(hidden)]
     fn unsupported(&self, what: &str) -> AudTatoError {
         AudTatoError::AudioBackend(format!(

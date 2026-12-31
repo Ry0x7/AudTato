@@ -1,7 +1,7 @@
 //! Decoupled, event-driven GPUI entities for live VU meters, 32-band FFT spectrums,
 //! capsule fader overlays, Pro peak-hold badges, compressor GR bars, and recorder meters.
 //!
-//! Incoming 60 Hz audio meter snapshots update ONLY [`MeterStore`] and its mounted leaf
+//! Incoming ~30 Hz audio meter snapshots update ONLY [`MeterStore`] and its mounted leaf
 //! canvas entities — `MixerView::render` is never woken on meter ticks, eliminating
 //! full-window DOM rebuilds, hover/click glitches, and spectrum jitter while keeping
 //! silent/hidden idle CPU strictly at zero.
@@ -19,7 +19,7 @@ use gpui::{
 
 use crate::domain::models::{
     ChannelId, MeterReading, MeterSnapshot, MixColumnId, MixId, MixerState, OutputBus,
-    RecordingSource, SpectrumData, MIN_GAIN_DB,
+    RecordingSource, SpectrumData, MIN_GAIN_DB, SPECTRUM_BANDS,
 };
 use crate::domain::service::MixerService;
 use crate::system::settings::SpectrumStyle;
@@ -29,7 +29,7 @@ use crate::ui::components::capsule_fader::{
 use crate::ui::components::controls::{slider_gestures, SliderHandler, SliderInput};
 use crate::ui::components::meter_bar::{gr_bar, horizontal_meter, vertical_meter};
 use crate::ui::components::spectrum_view::{
-    paint_eco_spectrum_floor, paint_spectrum_bands, paint_studio_spectrum,
+    paint_eco_spectrum_floor, paint_spectrum_bands, paint_studio_spectrum, spectrum_db_to_ratio,
 };
 use crate::ui::design::theme::{alpha, Palette};
 use crate::ui::design::tokens::RADIUS_PILL;
@@ -53,6 +53,269 @@ struct TelemetryWake {
     ui_hidden: Rc<Cell<bool>>,
     ui_hidden_flag: Arc<AtomicBool>,
     ui_visibility_notify: Arc<tokio::sync::Notify>,
+    suppress_wake_until: Rc<Cell<Option<web_time::Instant>>>,
+}
+
+/// Returns `true` when paint-driven telemetry wakeups are temporarily suppressed, clearing an
+/// expired deadline automatically so steady-state frames avoid clock syscalls.
+pub(crate) fn is_wake_suppressed(
+    suppress_until: &Cell<Option<web_time::Instant>>,
+    now: web_time::Instant,
+) -> bool {
+    let Some(deadline) = suppress_until.get() else {
+        return false;
+    };
+    if now < deadline {
+        true
+    } else {
+        suppress_until.set(None);
+        false
+    }
+}
+
+#[inline]
+pub(crate) fn should_notify_sig<T: Copy + PartialEq>(last: &mut Option<T>, next: T) -> bool {
+    if *last == Some(next) {
+        return false;
+    }
+    *last = Some(next);
+    true
+}
+
+#[inline]
+pub(crate) fn quantize_meter_pct(db: f32) -> u16 {
+    (meter_db_to_height_pct(db) * 400.0).round() as u16
+}
+
+#[inline]
+pub(crate) fn quantize_peak_tenths_db(db: f32) -> i16 {
+    if !db.is_finite() || db <= MIN_GAIN_DB + 0.05 {
+        i16::MIN
+    } else {
+        (db.clamp(MIN_GAIN_DB, 24.0) * 10.0).round() as i16
+    }
+}
+
+#[inline]
+pub(crate) fn quantize_gr_tenths_db(comp_gain_reduction_db: f32) -> u16 {
+    if !comp_gain_reduction_db.is_finite() {
+        0
+    } else {
+        (comp_gain_reduction_db.abs().clamp(0.0, 96.0) * 10.0).round() as u16
+    }
+}
+
+#[inline]
+pub(crate) fn quantize_spectrum_ratio(ratio: f32) -> u8 {
+    if !ratio.is_finite() || ratio <= 0.0 {
+        0
+    } else {
+        (ratio.clamp(0.0, 1.0) * 128.0).round() as u8
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct QuantizedSpectrum {
+    pub bands: [u8; SPECTRUM_BANDS],
+    pub peaks: [u8; SPECTRUM_BANDS],
+}
+
+pub(crate) fn quantize_spectrum(data: &SpectrumData) -> QuantizedSpectrum {
+    let mut bands = [0u8; SPECTRUM_BANDS];
+    let mut peaks = [0u8; SPECTRUM_BANDS];
+    for i in 0..SPECTRUM_BANDS {
+        bands[i] = quantize_spectrum_ratio(spectrum_db_to_ratio(data.bands_db[i]));
+        peaks[i] = quantize_spectrum_ratio(spectrum_db_to_ratio(data.peaks_db[i]));
+    }
+    QuantizedSpectrum { bands, peaks }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MeterReadingSig {
+    pub peak_l: u16,
+    pub peak_r: u16,
+    pub rms_l: u16,
+    pub rms_r: u16,
+    pub clipping: bool,
+}
+
+pub(crate) fn meter_reading_sig(reading: MeterReading) -> MeterReadingSig {
+    MeterReadingSig {
+        peak_l: quantize_meter_pct(reading.peak_left_db),
+        peak_r: quantize_meter_pct(reading.peak_right_db),
+        rms_l: quantize_meter_pct(reading.rms_left_db),
+        rms_r: quantize_meter_pct(reading.rms_right_db),
+        clipping: reading.clipping,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LiveMeterSig {
+    pub visual_epoch: u64,
+    pub source: MeterSource,
+    pub reading: MeterReadingSig,
+}
+
+pub(crate) fn live_meter_sig(
+    visual_epoch: u64,
+    source: MeterSource,
+    reading: MeterReading,
+) -> LiveMeterSig {
+    LiveMeterSig {
+        visual_epoch,
+        source,
+        reading: meter_reading_sig(reading),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PeakBadgeSig {
+    pub visual_epoch: u64,
+    pub peak_tenths_db: i16,
+    pub warn: bool,
+    pub clips: u32,
+}
+
+pub(crate) fn peak_badge_sig(visual_epoch: u64, peak_hold_db: f32, clips: u32) -> PeakBadgeSig {
+    PeakBadgeSig {
+        visual_epoch,
+        peak_tenths_db: quantize_peak_tenths_db(peak_hold_db),
+        warn: peak_hold_db.is_finite() && peak_hold_db > -6.0,
+        clips,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GateBadgeSig {
+    pub visual_epoch: u64,
+    pub gate_open: bool,
+}
+
+pub(crate) const fn gate_badge_sig(visual_epoch: u64, gate_open: bool) -> GateBadgeSig {
+    GateBadgeSig {
+        visual_epoch,
+        gate_open,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GrBarSig {
+    pub visual_epoch: u64,
+    pub gr_tenths_db: u16,
+}
+
+pub(crate) fn gr_bar_sig(visual_epoch: u64, comp_gain_reduction_db: f32) -> GrBarSig {
+    GrBarSig {
+        visual_epoch,
+        gr_tenths_db: quantize_gr_tenths_db(comp_gain_reduction_db),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CapsuleSig {
+    pub visual_epoch: u64,
+    pub source: Option<MeterSource>,
+    pub ratio_bits: u32,
+    pub dimmed: bool,
+    pub compact: bool,
+    pub meter_pct: Option<(u16, u16)>,
+}
+
+pub(crate) fn capsule_sig(
+    visual_epoch: u64,
+    vis: CapsuleVisual,
+    reading: Option<MeterReading>,
+) -> CapsuleSig {
+    let normalized_ratio = if vis.ratio == 0.0 { 0.0 } else { vis.ratio };
+    let meter_pct = vis.source.and_then(|_| {
+        reading.map(|m| {
+            (
+                quantize_meter_pct(m.rms_left_db.max(m.rms_right_db)),
+                quantize_meter_pct(m.peak_left_db.max(m.peak_right_db)),
+            )
+        })
+    });
+    CapsuleSig {
+        visual_epoch,
+        source: vis.source,
+        ratio_bits: normalized_ratio.to_bits(),
+        dimmed: vis.dimmed,
+        compact: vis.compact,
+        meter_pct,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecorderMeterSig {
+    pub visual_epoch: u64,
+    pub cfg: RecorderMeterCfg,
+    pub reading: MeterReadingSig,
+    pub pro_tenths_db: Option<(i16, i16, i16, i16)>,
+}
+
+pub(crate) fn recorder_meter_sig(
+    visual_epoch: u64,
+    cfg: RecorderMeterCfg,
+    reading: MeterReading,
+) -> RecorderMeterSig {
+    let pro_tenths_db = cfg.pro.then(|| {
+        (
+            quantize_peak_tenths_db(reading.peak_left_db),
+            quantize_peak_tenths_db(reading.peak_right_db),
+            quantize_peak_tenths_db(reading.rms_left_db),
+            quantize_peak_tenths_db(reading.rms_right_db),
+        )
+    });
+    RecorderMeterSig {
+        visual_epoch,
+        cfg,
+        reading: meter_reading_sig(reading),
+        pro_tenths_db,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LiveSpectrumSig {
+    pub visual_epoch: u64,
+    pub eco_mode: bool,
+    pub selected_channel: bool,
+    pub spectrum: Option<QuantizedSpectrum>,
+}
+
+pub(crate) fn live_spectrum_sig(
+    visual_epoch: u64,
+    eco_mode: bool,
+    selected_channel: bool,
+    data: &SpectrumData,
+) -> LiveSpectrumSig {
+    LiveSpectrumSig {
+        visual_epoch,
+        eco_mode,
+        selected_channel,
+        spectrum: (!eco_mode).then(|| quantize_spectrum(data)),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LiveStudioSpectrumSig {
+    pub visual_epoch: u64,
+    pub eco_mode: bool,
+    pub cfg: StudioSpectrumCfg,
+    pub spectrum: Option<QuantizedSpectrum>,
+}
+
+pub(crate) fn live_studio_spectrum_sig(
+    visual_epoch: u64,
+    eco_mode: bool,
+    cfg: StudioSpectrumCfg,
+    data: &SpectrumData,
+) -> LiveStudioSpectrumSig {
+    LiveStudioSpectrumSig {
+        visual_epoch,
+        eco_mode,
+        cfg,
+        spectrum: (!eco_mode).then(|| quantize_spectrum(data)),
+    }
 }
 
 /// Shared reactive store holding the latest `MeterSnapshot`, Pro peak-hold/clip counters,
@@ -65,6 +328,7 @@ pub(crate) struct MeterStore {
     pub master_spectrum_accent: Hsla,
     pub eq_spectrum_accent: Hsla,
     pub eco_mode: bool,
+    pub visual_epoch: u64,
     telemetry_wake: Option<TelemetryWake>,
 }
 
@@ -78,12 +342,20 @@ impl MeterStore {
             eq_spectrum_accent: palette.accent,
             palette,
             eco_mode: false,
+            visual_epoch: 0,
             telemetry_wake: None,
         }
     }
 
+    pub fn bump_visual_epoch(&mut self) {
+        self.visual_epoch = self.visual_epoch.wrapping_add(1);
+    }
+
     pub fn set_eco_mode(&mut self, eco: bool) {
-        self.eco_mode = eco;
+        if self.eco_mode != eco {
+            self.eco_mode = eco;
+            self.bump_visual_epoch();
+        }
     }
 
     pub fn attach_telemetry_wake(
@@ -93,6 +365,7 @@ impl MeterStore {
         ui_hidden: Rc<Cell<bool>>,
         ui_hidden_flag: Arc<AtomicBool>,
         ui_visibility_notify: Arc<tokio::sync::Notify>,
+        suppress_wake_until: Rc<Cell<Option<web_time::Instant>>>,
     ) {
         self.telemetry_wake = Some(TelemetryWake {
             service,
@@ -100,12 +373,18 @@ impl MeterStore {
             ui_hidden,
             ui_hidden_flag,
             ui_visibility_notify,
+            suppress_wake_until,
         });
     }
 
     /// Re-enables backend telemetry immediately on the first painted meter frame after tray/taskbar restore.
     pub fn wake_telemetry_if_visible(&self) {
         if let Some(wake) = &self.telemetry_wake {
+            if wake.suppress_wake_until.get().is_some()
+                && is_wake_suppressed(&wake.suppress_wake_until, web_time::Instant::now())
+            {
+                return;
+            }
             if wake.ui_hidden.get()
                 && crate::ui::window_render_tier(wake.window_hwnd.get())
                     != crate::ui::WindowRenderTier::Hidden
@@ -138,11 +417,13 @@ impl MeterStore {
 
     pub fn clear_snapshot(&mut self) {
         self.snapshot = MeterSnapshot::default();
+        self.bump_visual_epoch();
     }
 
     pub fn reset_channel_peak_hold(&mut self, id: ChannelId) {
         self.channel_peak_hold.insert(id, MIN_GAIN_DB);
         self.channel_clips.insert(id, 0);
+        self.bump_visual_epoch();
     }
 
     pub fn sync_visuals(&mut self, palette: Palette, master_accent: Hsla, eq_accent: Hsla) -> bool {
@@ -153,6 +434,7 @@ impl MeterStore {
             self.palette = palette;
             self.master_spectrum_accent = master_accent;
             self.eq_spectrum_accent = eq_accent;
+            self.bump_visual_epoch();
         }
         changed
     }
@@ -224,12 +506,16 @@ impl MeterStore {
         (peak_hold, clips)
     }
 
-    pub fn spectrum(&self, selected_channel: bool) -> SpectrumData {
+    pub fn spectrum_ref(&self, selected_channel: bool) -> &SpectrumData {
         if selected_channel {
-            self.snapshot.selected_spectrum
+            &self.snapshot.selected_spectrum
         } else {
-            self.snapshot.master_spectrum
+            &self.snapshot.master_spectrum
         }
+    }
+
+    pub fn spectrum(&self, selected_channel: bool) -> SpectrumData {
+        *self.spectrum_ref(selected_channel)
     }
 }
 
@@ -240,6 +526,7 @@ pub(crate) struct LiveSpectrumView {
     height_px: Option<f32>,
     compact: bool,
     eq_backdrop: bool,
+    last_sig: Option<LiveSpectrumSig>,
 }
 
 impl LiveSpectrumView {
@@ -251,14 +538,39 @@ impl LiveSpectrumView {
         eq_backdrop: bool,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        let initial_sig = {
+            let s = store.read(cx);
+            live_spectrum_sig(
+                s.visual_epoch,
+                s.eco_mode,
+                selected_channel,
+                s.spectrum_ref(selected_channel),
+            )
+        };
+        cx.observe(&store, |this, store, cx| {
+            let next = this.current_sig(store.read(cx));
+            if should_notify_sig(&mut this.last_sig, next) {
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
             store,
             selected_channel,
             height_px,
             compact,
             eq_backdrop,
+            last_sig: Some(initial_sig),
         }
+    }
+
+    fn current_sig(&self, store: &MeterStore) -> LiveSpectrumSig {
+        live_spectrum_sig(
+            store.visual_epoch,
+            store.eco_mode,
+            self.selected_channel,
+            store.spectrum_ref(self.selected_channel),
+        )
     }
 }
 
@@ -266,6 +578,7 @@ impl Render for LiveSpectrumView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
         store.wake_telemetry_if_visible();
+        self.last_sig = Some(self.current_sig(store));
         let palette = store.palette;
         let compact = self.compact;
         let eq_backdrop = self.eq_backdrop;
@@ -320,6 +633,7 @@ pub(crate) struct StudioSpectrumCfg {
 pub(crate) struct LiveStudioSpectrumView {
     store: Entity<MeterStore>,
     cfg: Rc<Cell<StudioSpectrumCfg>>,
+    last_sig: Option<LiveStudioSpectrumSig>,
 }
 
 impl LiveStudioSpectrumView {
@@ -328,8 +642,38 @@ impl LiveStudioSpectrumView {
         cfg: Rc<Cell<StudioSpectrumCfg>>,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe(&store, |_, _, cx| cx.notify()).detach();
-        Self { store, cfg }
+        let initial_sig = {
+            let s = store.read(cx);
+            let cur_cfg = cfg.get();
+            live_studio_spectrum_sig(
+                s.visual_epoch,
+                s.eco_mode,
+                cur_cfg,
+                s.spectrum_ref(cur_cfg.selected_channel),
+            )
+        };
+        cx.observe(&store, |this, store, cx| {
+            let next = this.current_sig(store.read(cx));
+            if should_notify_sig(&mut this.last_sig, next) {
+                cx.notify();
+            }
+        })
+        .detach();
+        Self {
+            store,
+            cfg,
+            last_sig: Some(initial_sig),
+        }
+    }
+
+    fn current_sig(&self, store: &MeterStore) -> LiveStudioSpectrumSig {
+        let cfg = self.cfg.get();
+        live_studio_spectrum_sig(
+            store.visual_epoch,
+            store.eco_mode,
+            cfg,
+            store.spectrum_ref(cfg.selected_channel),
+        )
     }
 }
 
@@ -337,6 +681,7 @@ impl Render for LiveStudioSpectrumView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
         store.wake_telemetry_if_visible();
+        self.last_sig = Some(self.current_sig(store));
         let palette = store.palette;
         let cfg = self.cfg.get();
 
@@ -374,6 +719,7 @@ pub(crate) struct LiveMeterView {
     store: Entity<MeterStore>,
     source: Rc<Cell<MeterSource>>,
     vertical: bool,
+    last_sig: Option<LiveMeterSig>,
 }
 
 impl LiveMeterView {
@@ -383,12 +729,29 @@ impl LiveMeterView {
         vertical: bool,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        let initial_sig = {
+            let s = store.read(cx);
+            let src = source.get();
+            live_meter_sig(s.visual_epoch, src, s.reading_for(src))
+        };
+        cx.observe(&store, |this, store, cx| {
+            let next = this.current_sig(store.read(cx));
+            if should_notify_sig(&mut this.last_sig, next) {
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
             store,
             source,
             vertical,
+            last_sig: Some(initial_sig),
         }
+    }
+
+    fn current_sig(&self, store: &MeterStore) -> LiveMeterSig {
+        let src = self.source.get();
+        live_meter_sig(store.visual_epoch, src, store.reading_for(src))
     }
 }
 
@@ -396,7 +759,9 @@ impl Render for LiveMeterView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
         store.wake_telemetry_if_visible();
-        let reading = store.reading_for(self.source.get());
+        let src = self.source.get();
+        let reading = store.reading_for(src);
+        self.last_sig = Some(live_meter_sig(store.visual_epoch, src, reading));
         let p = store.palette;
         if self.vertical {
             div().h_full().child(vertical_meter(reading, &p))
@@ -410,12 +775,39 @@ impl Render for LiveMeterView {
 pub(crate) struct LiveGrBarView {
     store: Entity<MeterStore>,
     channel_id: ChannelId,
+    last_sig: Option<GrBarSig>,
 }
 
 impl LiveGrBarView {
     pub fn new(store: Entity<MeterStore>, channel_id: ChannelId, cx: &mut Context<Self>) -> Self {
-        cx.observe(&store, |_, _, cx| cx.notify()).detach();
-        Self { store, channel_id }
+        let initial_sig = {
+            let s = store.read(cx);
+            gr_bar_sig(
+                s.visual_epoch,
+                s.reading_for_channel(channel_id).comp_gain_reduction_db,
+            )
+        };
+        cx.observe(&store, |this, store, cx| {
+            let next = this.current_sig(store.read(cx));
+            if should_notify_sig(&mut this.last_sig, next) {
+                cx.notify();
+            }
+        })
+        .detach();
+        Self {
+            store,
+            channel_id,
+            last_sig: Some(initial_sig),
+        }
+    }
+
+    fn current_sig(&self, store: &MeterStore) -> GrBarSig {
+        gr_bar_sig(
+            store.visual_epoch,
+            store
+                .reading_for_channel(self.channel_id)
+                .comp_gain_reduction_db,
+        )
     }
 }
 
@@ -424,6 +816,10 @@ impl Render for LiveGrBarView {
         let store = self.store.read(cx);
         let p = store.palette;
         let reading = store.reading_for_channel(self.channel_id);
+        self.last_sig = Some(gr_bar_sig(
+            store.visual_epoch,
+            reading.comp_gain_reduction_db,
+        ));
         div()
             .w_full()
             .flex()
@@ -451,12 +847,34 @@ impl Render for LiveGrBarView {
 pub(crate) struct LiveGateBadgeView {
     store: Entity<MeterStore>,
     channel_id: ChannelId,
+    last_sig: Option<GateBadgeSig>,
 }
 
 impl LiveGateBadgeView {
     pub fn new(store: Entity<MeterStore>, channel_id: ChannelId, cx: &mut Context<Self>) -> Self {
-        cx.observe(&store, |_, _, cx| cx.notify()).detach();
-        Self { store, channel_id }
+        let initial_sig = {
+            let s = store.read(cx);
+            gate_badge_sig(s.visual_epoch, s.reading_for_channel(channel_id).gate_open)
+        };
+        cx.observe(&store, |this, store, cx| {
+            let next = this.current_sig(store.read(cx));
+            if should_notify_sig(&mut this.last_sig, next) {
+                cx.notify();
+            }
+        })
+        .detach();
+        Self {
+            store,
+            channel_id,
+            last_sig: Some(initial_sig),
+        }
+    }
+
+    fn current_sig(&self, store: &MeterStore) -> GateBadgeSig {
+        gate_badge_sig(
+            store.visual_epoch,
+            store.reading_for_channel(self.channel_id).gate_open,
+        )
     }
 }
 
@@ -465,6 +883,7 @@ impl Render for LiveGateBadgeView {
         let store = self.store.read(cx);
         let p = store.palette;
         let open = store.reading_for_channel(self.channel_id).gate_open;
+        self.last_sig = Some(gate_badge_sig(store.visual_epoch, open));
         div()
             .px(px(7.0))
             .h(px(20.0))
@@ -498,6 +917,7 @@ pub(crate) struct LivePeakBadgeView {
     store: Entity<MeterStore>,
     channel_id: ChannelId,
     variant: PeakBadgeVariant,
+    last_sig: Option<PeakBadgeSig>,
 }
 
 impl LivePeakBadgeView {
@@ -507,12 +927,29 @@ impl LivePeakBadgeView {
         variant: PeakBadgeVariant,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        let initial_sig = {
+            let s = store.read(cx);
+            let (peak_hold, clips) = s.peak_hold_and_clips(channel_id);
+            peak_badge_sig(s.visual_epoch, peak_hold, clips)
+        };
+        cx.observe(&store, |this, store, cx| {
+            let next = this.current_sig(store.read(cx));
+            if should_notify_sig(&mut this.last_sig, next) {
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
             store,
             channel_id,
             variant,
+            last_sig: Some(initial_sig),
         }
+    }
+
+    fn current_sig(&self, store: &MeterStore) -> PeakBadgeSig {
+        let (peak_hold, clips) = store.peak_hold_and_clips(self.channel_id);
+        peak_badge_sig(store.visual_epoch, peak_hold, clips)
     }
 }
 
@@ -521,6 +958,7 @@ impl Render for LivePeakBadgeView {
         let store = self.store.read(cx);
         let p = store.palette;
         let (peak_hold, clips) = store.peak_hold_and_clips(self.channel_id);
+        self.last_sig = Some(peak_badge_sig(store.visual_epoch, peak_hold, clips));
         let id = self.channel_id;
         let label = if clips > 0 {
             format!("CLIP {clips}")
@@ -613,6 +1051,7 @@ pub(crate) struct LiveCapsuleView {
     store: Entity<MeterStore>,
     visual: Rc<Cell<CapsuleVisual>>,
     bounds: Rc<Cell<Bounds<Pixels>>>,
+    last_sig: Option<CapsuleSig>,
 }
 
 impl LiveCapsuleView {
@@ -622,12 +1061,31 @@ impl LiveCapsuleView {
         bounds: Rc<Cell<Bounds<Pixels>>>,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        let initial_sig = {
+            let s = store.read(cx);
+            let vis = visual.get();
+            let reading = vis.source.map(|src| s.reading_for(src));
+            capsule_sig(s.visual_epoch, vis, reading)
+        };
+        cx.observe(&store, |this, store, cx| {
+            let next = this.current_sig(store.read(cx));
+            if should_notify_sig(&mut this.last_sig, next) {
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
             store,
             visual,
             bounds,
+            last_sig: Some(initial_sig),
         }
+    }
+
+    fn current_sig(&self, store: &MeterStore) -> CapsuleSig {
+        let vis = self.visual.get();
+        let reading = vis.source.map(|src| store.reading_for(src));
+        capsule_sig(store.visual_epoch, vis, reading)
     }
 }
 
@@ -637,8 +1095,9 @@ impl Render for LiveCapsuleView {
         store.wake_telemetry_if_visible();
         let p = store.palette;
         let vis = self.visual.get();
-        let meter = vis.source.map(|src| {
-            let m = store.reading_for(src);
+        let reading = vis.source.map(|src| store.reading_for(src));
+        self.last_sig = Some(capsule_sig(store.visual_epoch, vis, reading));
+        let meter = reading.map(|m| {
             (
                 meter_db_to_height_pct(m.rms_left_db.max(m.rms_right_db)),
                 meter_db_to_height_pct(m.peak_left_db.max(m.peak_right_db)),
@@ -672,6 +1131,7 @@ pub(crate) struct RecorderMeterCfg {
 pub(crate) struct LiveRecorderMeterView {
     store: Entity<MeterStore>,
     cfg: Rc<Cell<RecorderMeterCfg>>,
+    last_sig: Option<RecorderMeterSig>,
 }
 
 impl LiveRecorderMeterView {
@@ -680,8 +1140,36 @@ impl LiveRecorderMeterView {
         cfg: Rc<Cell<RecorderMeterCfg>>,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe(&store, |_, _, cx| cx.notify()).detach();
-        Self { store, cfg }
+        let initial_sig = {
+            let s = store.read(cx);
+            let cur_cfg = cfg.get();
+            recorder_meter_sig(
+                s.visual_epoch,
+                cur_cfg,
+                s.reading_for(MeterSource::Recording(cur_cfg.source)),
+            )
+        };
+        cx.observe(&store, |this, store, cx| {
+            let next = this.current_sig(store.read(cx));
+            if should_notify_sig(&mut this.last_sig, next) {
+                cx.notify();
+            }
+        })
+        .detach();
+        Self {
+            store,
+            cfg,
+            last_sig: Some(initial_sig),
+        }
+    }
+
+    fn current_sig(&self, store: &MeterStore) -> RecorderMeterSig {
+        let cfg = self.cfg.get();
+        recorder_meter_sig(
+            store.visual_epoch,
+            cfg,
+            store.reading_for(MeterSource::Recording(cfg.source)),
+        )
     }
 }
 
@@ -692,6 +1180,7 @@ impl Render for LiveRecorderMeterView {
         let p = store.palette;
         let cfg = self.cfg.get();
         let meter = store.reading_for(MeterSource::Recording(cfg.source));
+        self.last_sig = Some(recorder_meter_sig(store.visual_epoch, cfg, meter));
         div()
             .w_full()
             .flex()
@@ -1039,19 +1528,215 @@ impl MeterViewCache {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::system::settings::ThemeId;
 
     #[test]
-    fn meter_store_eco_mode_defaults_false_and_toggles() {
-        let mut store = MeterStore::new(
-            MeterSnapshot::default(),
-            Palette::for_theme(ThemeId::ObsidianPro),
-        );
+    fn meter_store_eco_mode_defaults_false_and_visual_epoch_tracks_mutations() {
+        let dark = Palette::for_theme(ThemeId::ObsidianPro);
+        let light = Palette::for_theme(ThemeId::StudioLight);
+        let mut store = MeterStore::new(MeterSnapshot::default(), dark);
         assert!(!store.eco_mode);
+        assert_eq!(store.visual_epoch, 0);
+
+        // No-op eco / visual syncs must NOT bump visual_epoch.
+        store.set_eco_mode(false);
+        assert_eq!(store.visual_epoch, 0);
+        assert!(!store.sync_visuals(dark, dark.accent, dark.accent));
+        assert_eq!(store.visual_epoch, 0);
+
+        // Real eco, visual, peak-reset, and clear mutations each bump visual_epoch.
         store.set_eco_mode(true);
         assert!(store.eco_mode);
+        assert_eq!(store.visual_epoch, 1);
+
         store.set_eco_mode(false);
         assert!(!store.eco_mode);
+        assert_eq!(store.visual_epoch, 2);
+
+        assert!(store.sync_visuals(light, light.accent, light.accent));
+        assert_eq!(store.visual_epoch, 3);
+
+        store.reset_channel_peak_hold(ChannelId::new());
+        assert_eq!(store.visual_epoch, 4);
+
+        store.clear_snapshot();
+        assert_eq!(store.visual_epoch, 5);
+    }
+
+    #[test]
+    fn per_widget_diff_skips_silent_and_unchanged_and_notifies_on_real_changes() {
+        let silent = MeterReading::default();
+        let mut active = MeterReading {
+            peak_left_db: -18.0,
+            peak_right_db: -20.0,
+            rms_left_db: -24.0,
+            rms_right_db: -26.0,
+            clipping: false,
+            gate_open: true,
+            comp_gain_reduction_db: -3.4,
+            agc_gain_db: 0.0,
+            duck_gain_reduction_db: 0.0,
+        };
+
+        // LiveMeterView: silent stays quiet, meaningful level/clip/epoch changes notify.
+        let mut meter_last = Some(live_meter_sig(0, MeterSource::MonitorMaster, silent));
+        assert!(!should_notify_sig(
+            &mut meter_last,
+            live_meter_sig(0, MeterSource::MonitorMaster, silent),
+        ));
+        assert!(should_notify_sig(
+            &mut meter_last,
+            live_meter_sig(0, MeterSource::MonitorMaster, active),
+        ));
+        assert!(!should_notify_sig(
+            &mut meter_last,
+            live_meter_sig(0, MeterSource::MonitorMaster, active),
+        ));
+        active.clipping = true;
+        assert!(should_notify_sig(
+            &mut meter_last,
+            live_meter_sig(0, MeterSource::MonitorMaster, active),
+        ));
+        assert!(should_notify_sig(
+            &mut meter_last,
+            live_meter_sig(1, MeterSource::MonitorMaster, active),
+        ));
+
+        // LivePeakBadgeView: silent & sub-0.1 dB noise skip; 0.1 dB / clips / epoch notify.
+        let mut peak_last = Some(peak_badge_sig(0, MIN_GAIN_DB, 0));
+        assert!(!should_notify_sig(
+            &mut peak_last,
+            peak_badge_sig(0, -120.0, 0),
+        ));
+        assert!(should_notify_sig(
+            &mut peak_last,
+            peak_badge_sig(0, -12.4, 0),
+        ));
+        assert!(!should_notify_sig(
+            &mut peak_last,
+            peak_badge_sig(0, -12.42, 0),
+        ));
+        assert!(should_notify_sig(
+            &mut peak_last,
+            peak_badge_sig(0, -12.2, 0),
+        ));
+        assert!(should_notify_sig(
+            &mut peak_last,
+            peak_badge_sig(0, -12.2, 1),
+        ));
+        assert!(should_notify_sig(
+            &mut peak_last,
+            peak_badge_sig(1, -12.2, 1),
+        ));
+
+        // LiveGateBadgeView: skips unchanged gate state, notifies on flip or epoch.
+        let mut gate_last = Some(gate_badge_sig(0, false));
+        assert!(!should_notify_sig(&mut gate_last, gate_badge_sig(0, false)));
+        assert!(should_notify_sig(&mut gate_last, gate_badge_sig(0, true)));
+        assert!(!should_notify_sig(&mut gate_last, gate_badge_sig(0, true)));
+        assert!(should_notify_sig(&mut gate_last, gate_badge_sig(1, true)));
+
+        // LiveGrBarView: skips sub-0.1 dB jitter, notifies on >= 0.1 dB change or epoch.
+        let mut gr_last = Some(gr_bar_sig(0, 0.0));
+        assert!(!should_notify_sig(&mut gr_last, gr_bar_sig(0, -0.02)));
+        assert!(should_notify_sig(&mut gr_last, gr_bar_sig(0, -2.5)));
+        assert!(!should_notify_sig(&mut gr_last, gr_bar_sig(0, -2.52)));
+        assert!(should_notify_sig(&mut gr_last, gr_bar_sig(1, -2.52)));
+
+        // LiveCapsuleView: source=None never repaints on meter ticks unless visual/epoch changes.
+        let mut vis = CapsuleVisual {
+            source: None,
+            ratio: 0.75,
+            dimmed: false,
+            compact: false,
+        };
+        let mut cap_last = Some(capsule_sig(0, vis, Some(silent)));
+        assert!(!should_notify_sig(
+            &mut cap_last,
+            capsule_sig(0, vis, Some(active)),
+        ));
+        vis.ratio = 0.5;
+        assert!(should_notify_sig(
+            &mut cap_last,
+            capsule_sig(0, vis, Some(active)),
+        ));
+        vis.source = Some(MeterSource::MonitorMaster);
+        assert!(should_notify_sig(
+            &mut cap_last,
+            capsule_sig(0, vis, Some(silent)),
+        ));
+        assert!(should_notify_sig(
+            &mut cap_last,
+            capsule_sig(0, vis, Some(active)),
+        ));
+
+        // LiveRecorderMeterView: silent stays quiet, level or cfg changes notify.
+        let rec_cfg = RecorderMeterCfg {
+            source: RecordingSource::Stream,
+            pro: true,
+        };
+        let mut rec_last = Some(recorder_meter_sig(0, rec_cfg, silent));
+        assert!(!should_notify_sig(
+            &mut rec_last,
+            recorder_meter_sig(0, rec_cfg, silent),
+        ));
+        assert!(should_notify_sig(
+            &mut rec_last,
+            recorder_meter_sig(0, rec_cfg, active),
+        ));
+
+        // LiveSpectrumView & LiveStudioSpectrumView: silent & Eco stay quiet, band energy notifies.
+        let zero_spec = SpectrumData::default();
+        let mut hot_spec = SpectrumData::default();
+        hot_spec.bands_db[4] = -18.0;
+        hot_spec.peaks_db[4] = -15.0;
+
+        let mut spec_last = Some(live_spectrum_sig(0, false, false, &zero_spec));
+        assert!(!should_notify_sig(
+            &mut spec_last,
+            live_spectrum_sig(0, false, false, &zero_spec),
+        ));
+        assert!(should_notify_sig(
+            &mut spec_last,
+            live_spectrum_sig(0, false, false, &hot_spec),
+        ));
+        assert!(!should_notify_sig(
+            &mut spec_last,
+            live_spectrum_sig(0, false, false, &hot_spec),
+        ));
+
+        let studio_cfg = StudioSpectrumCfg {
+            selected_channel: false,
+            style: SpectrumStyle::Bars,
+        };
+        let mut studio_last = Some(live_studio_spectrum_sig(0, true, studio_cfg, &zero_spec));
+        // Eco mode ignores live FFT data completely.
+        assert!(!should_notify_sig(
+            &mut studio_last,
+            live_studio_spectrum_sig(0, true, studio_cfg, &hot_spec),
+        ));
+        // Switching out of Eco mode or changing style/epoch notifies immediately.
+        assert!(should_notify_sig(
+            &mut studio_last,
+            live_studio_spectrum_sig(1, false, studio_cfg, &hot_spec),
+        ));
+    }
+
+    #[test]
+    fn wake_suppression_blocks_before_deadline_and_clears_after_expiry() {
+        let now = web_time::Instant::now();
+        let cell = Cell::new(None);
+        assert!(!is_wake_suppressed(&cell, now));
+
+        let deadline = now + Duration::from_millis(250);
+        cell.set(Some(deadline));
+        assert!(is_wake_suppressed(&cell, now + Duration::from_millis(100)));
+        assert_eq!(cell.get(), Some(deadline));
+
+        assert!(!is_wake_suppressed(&cell, deadline));
+        assert_eq!(cell.get(), None);
     }
 }

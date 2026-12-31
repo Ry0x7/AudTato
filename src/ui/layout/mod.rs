@@ -92,7 +92,17 @@ impl Render for MixerView {
             return div()
                 .id("audtato-mini-root")
                 .track_focus(&self.focus_handle)
-                .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
+                .tab_group()
+                .child(self.fx_keyboard_navigation(cx))
+                .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                    // Let focused Mini Mode controls handle Space without also toggling audition.
+                    if matches!(event.keystroke.key.as_str(), "space" | " ")
+                        && view.focused_field.is_none()
+                        && !view.focus_handle.is_focused(window)
+                    {
+                        cx.stop_propagation();
+                        return;
+                    }
                     view.handle_key_down(event, cx);
                 }))
                 .relative()

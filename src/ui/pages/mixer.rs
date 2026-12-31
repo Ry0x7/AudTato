@@ -2,6 +2,8 @@
 //! (tactile Voicemeeter-inspired strips with a Vertical/Horizontal orientation toggle,
 //! right-side Master Bus Rack in Vertical, and slim bottom Master Bar in Horizontal).
 
+mod simple;
+
 use std::rc::Rc;
 
 use gpui::{
@@ -230,6 +232,61 @@ impl MixerView {
             )
     }
 
+    /// Switching detail levels leaves both the active workspace and its routing intact.
+    fn render_simple_mode_switcher(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let preference = self.simple_mixer_preference();
+        let mut group = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .p(px(3.0))
+            .gap(px(2.0))
+            .rounded(px(RADIUS_CONTROL + 2.0))
+            .bg(p.bg_surface)
+            .border_1()
+            .border_color(p.border_subtle);
+        for (id, label, value) in [
+            ("mix-mode-auto", "Auto", None),
+            ("mix-mode-simple", "Simple", Some(true)),
+            ("mix-mode-full", "Full", Some(false)),
+        ] {
+            let active = preference == value;
+            let control = div()
+                .id(id)
+                .aria_label(format!("{label} mixer mode"))
+                .aria_selected(active)
+                .h(px(28.0))
+                .px(px(10.0))
+                .flex()
+                .items_center()
+                .rounded(px(RADIUS_CONTROL))
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .text_size(px(TEXT_CAPTION))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_secondary)
+                .when(active, |d| {
+                    d.bg(alpha(p.accent, 0.16))
+                        .border_color(alpha(p.accent, 0.5))
+                        .text_color(p.text_primary)
+                })
+                .when(!active, |d| {
+                    d.hover(|s| s.bg(p.bg_hover).text_color(p.text_primary))
+                })
+                .active(|s| s.bg(p.bg_active))
+                .cursor_pointer()
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if view.simple_mixer_preference() != value {
+                        window.focus(&view.focus_handle, cx);
+                        view.set_simple_mixer_preference(value, cx);
+                    }
+                }))
+                .child(label);
+            group = group.child(self.mixer_focus(control, p));
+        }
+        group
+    }
+
     /// Clean two-tab workspace switcher (`Wave Link | Potato`).
     pub(crate) fn render_layout_switcher(
         &self,
@@ -273,7 +330,7 @@ impl MixerView {
                     .child(label)
             };
 
-        div()
+        let look_switcher = div()
             .flex()
             .items_center()
             .p(px(3.0))
@@ -299,7 +356,20 @@ impl MixerView {
                         view.switch_to_voicemeeter_workspace(cx);
                     }),
                 ),
-            )
+            );
+
+        if layout == MixerLayout::Matrix {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.0))
+                .flex_col()
+                .child(self.render_simple_mode_switcher(&p, cx))
+                .child(look_switcher)
+        } else {
+            look_switcher
+        }
     }
 
     /// Calm matte diagnostic banner shared by Console and Wave Link Matrix when a real
@@ -494,7 +564,25 @@ impl MixerView {
         )
     }
 
-    pub(crate) fn render_mixer_page(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn render_mixer_page(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let page = if self.simple_mixer_active() {
+            self.render_simple_mixer_page(window, cx)
+        } else {
+            self.render_full_mixer_page(window, cx)
+        };
+        page.id("mixer-page")
+            .tab_group()
+            .when(self.mixer_keyboard_active(), |d| {
+                d.child(self.fx_keyboard_navigation(cx))
+                    .on_key_down(crate::ui::pages::effects::stop_fx_shortcuts)
+            })
+    }
+
+    fn render_full_mixer_page(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let layout = self.settings.effective_mixer_layout();
         if layout == MixerLayout::Matrix {
             return self.render_matrix_page(window, cx);
@@ -719,15 +807,20 @@ impl MixerView {
 
         let header_controls = div()
             .flex()
+            .min_w(px(0.0))
+            .flex_wrap()
+            .justify_end()
             .items_center()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .child(discord_safe_toggle)
             .children(apps_mode_toggle)
             .children(dock_toggle)
             .children(scroll_btns)
+            .child(self.render_simple_mode_switcher(&p, cx))
             .child(layout_toggle);
 
         let mixer_header = div()
+            .flex_wrap()
             .flex_none()
             .w_full()
             .px(px(16.0))
