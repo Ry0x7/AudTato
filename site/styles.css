@@ -118,16 +118,19 @@ fieldset input:checked { box-shadow: 0 0 0 3px var(--paper), 0 0 0 6px var(--til
 .stage figcaption { margin-top: 20px; max-width: 34em; }
 
 #view-grid:checked ~ .tabs [for="view-grid"],
+#view-simple:checked ~ .tabs [for="view-simple"],
 #view-strips:checked ~ .tabs [for="view-strips"],
 #view-effects:checked ~ .tabs [for="view-effects"],
 #view-pads:checked ~ .tabs [for="view-pads"] { color: var(--bar); border-color: var(--blue); }
 
 #view-grid:checked ~ figure:nth-of-type(1),
-#view-strips:checked ~ figure:nth-of-type(2),
-#view-effects:checked ~ figure:nth-of-type(3),
-#view-pads:checked ~ figure:nth-of-type(4) { display: block; }
+#view-simple:checked ~ figure:nth-of-type(2),
+#view-strips:checked ~ figure:nth-of-type(3),
+#view-effects:checked ~ figure:nth-of-type(4),
+#view-pads:checked ~ figure:nth-of-type(5) { display: block; }
 
 #view-grid:focus-visible ~ .tabs [for="view-grid"],
+#view-simple:focus-visible ~ .tabs [for="view-simple"],
 #view-strips:focus-visible ~ .tabs [for="view-strips"],
 #view-effects:focus-visible ~ .tabs [for="view-effects"],
 #view-pads:focus-visible ~ .tabs [for="view-pads"] { outline: 3px solid var(--blue); outline-offset: 4px; }

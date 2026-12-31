@@ -3,6 +3,12 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  resolvePublicVersion,
+  verifyInstallerVersionLinks,
+  verifyReadmeVersionLinks,
+  verifySiteVersionLinks,
+} from "./verify-site-checks.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, "..");
@@ -55,52 +61,14 @@ assert.ok(fs.existsSync(path.join(repoRoot, "site/.nojekyll")), "site/.nojekyll 
 const cargoToml = readRepoFile("Cargo.toml");
 const cargoVersionMatch = cargoToml.match(/^version\s*=\s*"([^"]+)"/m);
 assert.ok(cargoVersionMatch, "Cargo.toml must declare package version");
-const cargoVersion = cargoVersionMatch[1];
-const escapedVersion = cargoVersion.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const versionTag = `v${cargoVersion}`;
+const expectedVersions = resolvePublicVersion({
+  cargoVersion: cargoVersionMatch[1],
+  roadmapText: readRepoFile("ROADMAP.md"),
+  docsDir: path.join(repoRoot, "docs"),
+});
 
 const indexHtml = readRepoFile("site/index.html");
-
-const versionPillMatch = indexHtml.match(/<span id="version">([^<]+)<\/span>/);
-assert.ok(versionPillMatch, "site/index.html must contain #version");
-assert.equal(
-  versionPillMatch[1].trim(),
-  versionTag,
-  `site/index.html #version must match Cargo.toml version (${versionTag})`,
-);
-
-assert.match(
-  indexHtml,
-  new RegExp(
-    `releases/download/${versionTag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/AudTato-Setup-${escapedVersion}-x64\\.exe`,
-  ),
-  `site/index.html must reference AudTato-Setup-${cargoVersion}-x64.exe`,
-);
-assert.match(
-  indexHtml,
-  new RegExp(
-    `releases/download/${versionTag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/AudTato-${escapedVersion}-win64-portable\\.zip`,
-  ),
-  `site/index.html must reference AudTato-${cargoVersion}-win64-portable.zip`,
-);
-assert.match(
-  indexHtml,
-  new RegExp(
-    `releases/download/${versionTag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/SHA256SUMS\\.txt`,
-  ),
-  `site/index.html must reference ${versionTag}/SHA256SUMS.txt`,
-);
-assert.match(
-  indexHtml,
-  new RegExp(
-    `releases/download/${versionTag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/audtato\\.exe`,
-  ),
-  `site/index.html must reference ${versionTag}/audtato.exe`,
-);
-
-for (const [found] of indexHtml.matchAll(/\d+\.\d+\.\d+/g)) {
-  assert.equal(found, cargoVersion, "site/index.html must not mention another version");
-}
+verifySiteVersionLinks(indexHtml, expectedVersions);
 for (const url of ["https://github.com/sponsors/Ry0x7", "https://ko-fi.com/ry0x7"]) {
   assert.ok(indexHtml.includes(`href="${url}"`), `site/index.html must link to ${url}`);
 }
@@ -149,43 +117,15 @@ for (const tag of [
   assert.match(indexHtml, tag, `site/index.html must contain ${tag}`);
 }
 
-const innoIss = readRepoFile("installer/AudTatoSetup.iss");
-assert.match(
-  innoIss,
-  new RegExp(`#define\\s+MyAppVersion\\s+"${escapedVersion}"`),
-  `installer/AudTatoSetup.iss must define MyAppVersion "${cargoVersion}"`,
+verifyInstallerVersionLinks(
+  {
+    innoIss: readRepoFile("installer/AudTatoSetup.iss"),
+    installPs1: readRepoFile("installer/install-audtato.ps1"),
+    installerReadme: readRepoFile("installer/README.md"),
+  },
+  expectedVersions,
 );
-
-const installPs1 = readRepoFile("installer/install-audtato.ps1");
-assert.match(
-  installPs1,
-  new RegExp(`DisplayVersion\\s+-Value\\s+'${escapedVersion}'`),
-  `installer/install-audtato.ps1 must set DisplayVersion '${cargoVersion}'`,
-);
-
-const installerReadme = readRepoFile("installer/README.md");
-assert.match(
-  installerReadme,
-  new RegExp(`AudTato-Setup-${escapedVersion}-x64\\.exe`),
-  `installer/README.md must reference AudTato-Setup-${cargoVersion}-x64.exe`,
-);
-
-const rootReadme = readRepoFile("README.md");
-assert.match(
-  rootReadme,
-  new RegExp(`badge/release-v${escapedVersion}-`),
-  `README.md release badge must match ${versionTag}`,
-);
-assert.match(
-  rootReadme,
-  new RegExp(`releases/download/v${escapedVersion}/AudTato-Setup-${escapedVersion}-x64\\.exe`),
-  `README.md must reference AudTato-Setup-${cargoVersion}-x64.exe`,
-);
-assert.match(
-  rootReadme,
-  new RegExp(`releases/download/v${escapedVersion}/AudTato-${escapedVersion}-win64-portable\\.zip`),
-  `README.md must reference AudTato-${cargoVersion}-win64-portable.zip`,
-);
+verifyReadmeVersionLinks(readRepoFile("README.md"), expectedVersions);
 
 const fundingYml = readRepoFile(".github/FUNDING.yml");
 assert.match(fundingYml, /github:\s*\[?\s*Ry0x7\s*\]?/i, ".github/FUNDING.yml must include github: [Ry0x7]");

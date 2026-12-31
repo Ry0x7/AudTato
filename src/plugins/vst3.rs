@@ -852,7 +852,7 @@ impl Vst3Plugin {
             .instantiate(&class.cid)
             .map_err(|e| plugin_error(path, e))?;
         plugin
-            .activate(sample_rate, max_block)
+            .activate_inner(sample_rate, max_block)
             .map_err(|e| plugin_error(path, e))?;
         Ok(plugin)
     }
@@ -959,11 +959,14 @@ impl Vst3Plugin {
         0
     }
 
-    fn activate(
+    fn activate_inner(
         &mut self,
         sample_rate: u32,
         max_block: u32,
     ) -> std::result::Result<(), &'static str> {
+        if self.active {
+            return Ok(());
+        }
         let block = max_block.clamp(1, 16_384) as usize;
         let (c, p) = (self.component, self.processor);
         // SAFETY: live component/processor; arrays outlive the calls.
@@ -1020,7 +1023,7 @@ impl Vst3Plugin {
         Ok(())
     }
 
-    fn deactivate(&mut self) {
+    fn deactivate_inner(&mut self) {
         // SAFETY: live component/processor.
         unsafe {
             if self.processing {
@@ -1156,9 +1159,22 @@ impl PluginInstance for Vst3Plugin {
     }
 
     fn set_format(&mut self, sample_rate: u32, max_block: u32) -> Result<()> {
-        self.deactivate();
-        self.activate(sample_rate, max_block)
+        self.deactivate_inner();
+        self.activate_inner(sample_rate, max_block)
             .map_err(|e| plugin_error(&self.name, e))
+    }
+
+    fn is_active(&self) -> bool {
+        self.active
+    }
+
+    fn activate(&mut self, sample_rate: u32, max_block: u32) -> Result<()> {
+        self.activate_inner(sample_rate, max_block)
+            .map_err(|e| plugin_error(&self.name, e))
+    }
+
+    fn deactivate(&mut self) {
+        self.deactivate_inner();
     }
 
     fn parameters(&mut self) -> Vec<PluginParamValue> {
@@ -1227,7 +1243,7 @@ impl PluginInstance for Vst3Plugin {
 
 impl Drop for Vst3Plugin {
     fn drop(&mut self) {
-        self.deactivate();
+        self.deactivate_inner();
         // SAFETY: reverse of `instantiate`; every pointer is either null or owned here.
         unsafe {
             let (a, b) = self.connection;

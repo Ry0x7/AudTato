@@ -8,8 +8,12 @@ use parking_lot::Mutex;
 
 use crate::audio::app_discovery::{process_stem, snapshot_processes};
 use crate::audio::classify_virtual_sink;
-use crate::domain::models::{AudioDeviceInfo, AudioDirection, AudioSource, BananaBus};
+use crate::domain::models::{
+    AudioDeviceInfo, AudioDirection, AudioSource, BananaBus, ChannelState, InputChannelMode,
+    SpatialMode,
+};
 use crate::domain::service::MixerService;
+use crate::system::settings::{default_settings_path, load_settings, UserSettings};
 
 /// shortcut: kept in memory only, write to a file when a crash needs diagnosing.
 const MAX_LOG_LINES: usize = 200;
@@ -48,8 +52,17 @@ impl io::Write for LogWriter {
     }
 }
 
-/// Builds the report. Runs device and process queries, so call it off the UI thread.
+/// Builds the report. Runs device, process, and settings queries, so call it off the UI thread.
 pub fn build_report(service: &MixerService) -> String {
+    let settings = load_settings(&default_settings_path()).ok();
+    build_report_with_settings(service, settings.as_ref())
+}
+
+/// Builds the report with an explicit optional `UserSettings` snapshot (used by tests).
+pub fn build_report_with_settings(
+    service: &MixerService,
+    settings: Option<&UserSettings>,
+) -> String {
     let state = service.state_snapshot();
     let status = service.engine_status();
     let devices = service.list_devices().unwrap_or_default();
@@ -85,6 +98,13 @@ pub fn build_report(service: &MixerService) -> String {
         state.master.discord_stream_safe,
         state.master.voicemeeter_mode
     );
+    if let Some(s) = settings {
+        let _ = writeln!(
+            o,
+            "  low resource: {}, mini mode: {}",
+            s.low_resource_mode, s.mini_mode
+        );
+    }
 
     if let Ok(d) = service.routing_diagnostics() {
         let _ = writeln!(o, "\nRouting");
@@ -173,8 +193,7 @@ pub fn build_report(service: &MixerService) -> String {
             .filter(|b| ch.bus_routes.get(*b))
             .map(|b| format!("{b:?}"))
             .collect();
-        let _ = writeln!(
-            o,
+        let mut line = format!(
             "  {}. {:?}: {source}, to {}, gaps {}",
             i + 1,
             ch.kind,
@@ -185,6 +204,20 @@ pub fn build_report(service: &MixerService) -> String {
             },
             status.capture_gaps.get(i).copied().unwrap_or(0)
         );
+        if ch.kind == crate::domain::models::ChannelKind::Mic
+            || ch.input_mode != InputChannelMode::Stereo
+        {
+            let _ = write!(line, ", input: {:?}", ch.input_mode);
+        }
+        if let Some(dsp_summary) = format_channel_dsp(ch) {
+            let _ = write!(line, ", dsp: {dsp_summary}");
+        }
+        if !ch.plugins.is_empty() {
+            let on = ch.plugins.iter().filter(|p| p.enabled).count();
+            let off = ch.plugins.len() - on;
+            let _ = write!(line, ", plugins: {on} on / {off} off");
+        }
+        let _ = writeln!(o, "{line}");
     }
 
     let _ = writeln!(o, "\nAudio devices");
@@ -216,6 +249,74 @@ pub fn build_report(service: &MixerService) -> String {
 
     let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"));
     hide_home(&out, &home.unwrap_or_default())
+}
+
+fn format_channel_dsp(ch: &ChannelState) -> Option<String> {
+    let d = &ch.dsp_chain;
+    if d.dsp_bypass {
+        return Some("bypassed".to_owned());
+    }
+    let mut stages = Vec::new();
+    if d.noise_suppression.enabled {
+        stages.push(format!(
+            "RNNoise({:.0}%)",
+            d.noise_suppression.strength * 100.0
+        ));
+    }
+    if d.noise_gate.enabled {
+        stages.push(format!("Gate({:.0}dB)", d.noise_gate.threshold_db));
+    }
+    if d.auto_gain.enabled {
+        stages.push(format!("AGC({:.0}LUFS)", d.auto_gain.target_lufs));
+    }
+    if d.voice_enhancer.enabled {
+        stages.push("VoiceEnhancer".to_owned());
+    }
+    if d.audio_enhancer.enabled {
+        stages.push(format!("AudioEnhancer({:?})", d.audio_enhancer.preset));
+    }
+    if d.eq.enabled {
+        stages.push(if d.eq.high_pass.enabled {
+            "EQ+HPF".to_owned()
+        } else {
+            "EQ".to_owned()
+        });
+    } else if d.eq.high_pass.enabled {
+        stages.push("HPF".to_owned());
+    }
+    if d.de_esser.enabled {
+        stages.push("DeEsser".to_owned());
+    }
+    if d.anti_feedback.enabled {
+        stages.push(if d.anti_feedback.echo_cancel {
+            "Anti-Feedback+AEC".to_owned()
+        } else {
+            "Anti-Feedback".to_owned()
+        });
+    }
+    if d.compressor.enabled {
+        stages.push(format!(
+            "Comp({:.0}dB/{:.1}:1)",
+            d.compressor.threshold_db, d.compressor.ratio
+        ));
+    }
+    if d.sidechain_duck.enabled {
+        stages.push(format!("Duck(-{:.0}dB)", d.sidechain_duck.depth_db));
+    }
+    if d.limiter.enabled {
+        stages.push(format!("Limiter({:.1}dB)", d.limiter.ceiling_db));
+    }
+    if d.spatial.mode != SpatialMode::Off {
+        stages.push(format!("Spatial({:?})", d.spatial.mode));
+    }
+    if ch.intellipan.enabled {
+        stages.push(format!("Intellipan({:?})", ch.intellipan.mode));
+    }
+    if stages.is_empty() {
+        None
+    } else {
+        Some(stages.join(", "))
+    }
 }
 
 fn device_name(devices: &[AudioDeviceInfo], id: &str) -> String {
@@ -394,5 +495,132 @@ mod tests {
             "expected exclusive active mismatch in report:\n{report}"
         );
         assert!(report.contains("32-bit Float Exclusive"));
+    }
+
+    #[test]
+    fn report_includes_dsp_input_mode_plugin_counts_and_power_settings_without_leaking_paths() {
+        use tokio::sync::watch;
+        use uuid::Uuid;
+
+        use crate::domain::models::{
+            AudioEngineConfig, AudioEngineStatus, ChannelKind, MeterSnapshot, PluginFormat,
+            PluginSlotState,
+        };
+        use crate::domain::ports::AudioBackend;
+        use crate::error::Result;
+
+        struct NoPluginLoadBackend(MockAudioBackend);
+
+        impl AudioBackend for NoPluginLoadBackend {
+            fn backend_name(&self) -> &'static str {
+                self.0.backend_name()
+            }
+            fn list_devices(&self) -> Result<Vec<AudioDeviceInfo>> {
+                self.0.list_devices()
+            }
+            fn start(
+                &self,
+                _config: &AudioEngineConfig,
+                _initial_state: &MixerState,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn stop(&self) -> Result<()> {
+                self.0.stop()
+            }
+            fn reconfigure(&self, _config: &AudioEngineConfig, _state: &MixerState) -> Result<()> {
+                Ok(())
+            }
+            fn apply_mixer_state(&self, _state: &MixerState) -> Result<()> {
+                Ok(())
+            }
+            fn meter_snapshot(&self) -> MeterSnapshot {
+                self.0.meter_snapshot()
+            }
+            fn subscribe_meters(&self) -> watch::Receiver<MeterSnapshot> {
+                self.0.subscribe_meters()
+            }
+            fn status(&self) -> AudioEngineStatus {
+                self.0.status()
+            }
+        }
+
+        let mut state = MixerState::default_studio();
+        let mic = state
+            .channels
+            .iter_mut()
+            .find(|c| c.kind == ChannelKind::Mic)
+            .expect("default studio has Mic");
+        mic.input_mode = InputChannelMode::MonoLeft;
+        mic.dsp_chain.noise_suppression.enabled = true;
+        mic.dsp_chain.noise_suppression.strength = 0.65;
+        mic.dsp_chain.noise_gate.enabled = true;
+        mic.dsp_chain.noise_gate.threshold_db = -48.0;
+        mic.dsp_chain.eq.enabled = true;
+        mic.dsp_chain.anti_feedback.enabled = true;
+        mic.dsp_chain.anti_feedback.echo_cancel = false;
+        mic.plugins.push(PluginSlotState {
+            slot_id: Uuid::new_v4(),
+            plugin_id: "vst3:secret".into(),
+            name: "SecretPluginName".into(),
+            format: PluginFormat::Vst3,
+            path: r"C:\Users\Alice\Plugins\SecretPlugin.vst3".into(),
+            enabled: true,
+            parameters: Vec::new(),
+        });
+        mic.plugins.push(PluginSlotState {
+            slot_id: Uuid::new_v4(),
+            plugin_id: "vst3:off".into(),
+            name: "OtherSecretPlugin".into(),
+            format: PluginFormat::Vst3,
+            path: r"C:\Users\Alice\Plugins\OtherSecret.vst3".into(),
+            enabled: false,
+            parameters: Vec::new(),
+        });
+
+        let bypassed = state
+            .channels
+            .iter_mut()
+            .find(|c| c.kind == ChannelKind::System)
+            .expect("default studio has System");
+        bypassed.dsp_chain.dsp_bypass = true;
+
+        let service = MixerService::new(
+            state,
+            Arc::new(NoPluginLoadBackend(MockAudioBackend::new())),
+            Arc::new(InMemoryProfileRepository::with_default_profiles()),
+        )
+        .unwrap();
+        let settings = UserSettings {
+            low_resource_mode: true,
+            mini_mode: true,
+            ..UserSettings::default()
+        };
+
+        let report = build_report_with_settings(&service, Some(&settings));
+        for expected in [
+            "low resource: true, mini mode: true",
+            "input: MonoLeft",
+            "dsp: RNNoise(65%), Gate(-48dB), EQ, Anti-Feedback",
+            "plugins: 1 on / 1 off",
+            "dsp: bypassed",
+        ] {
+            assert!(
+                report.contains(expected),
+                "missing {expected:?} in\n{report}"
+            );
+        }
+        for forbidden in [
+            "SecretPluginName",
+            "OtherSecretPlugin",
+            "SecretPlugin.vst3",
+            "OtherSecret.vst3",
+            "Alice",
+        ] {
+            assert!(
+                !report.contains(forbidden),
+                "leaked {forbidden:?} in\n{report}"
+            );
+        }
     }
 }

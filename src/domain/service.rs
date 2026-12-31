@@ -111,6 +111,11 @@ impl MixerService {
         self.audio.set_telemetry_power_mode(eco_mode, ui_hidden);
     }
 
+    /// Hints the audio backend whether a local UI surface currently renders the master FFT spectrum.
+    pub fn set_master_spectrum_active(&self, active: bool) {
+        self.audio.set_master_spectrum_active(active);
+    }
+
     pub fn list_devices(&self) -> Result<Vec<AudioDeviceInfo>> {
         self.audio.list_devices()
     }
@@ -2953,6 +2958,7 @@ mod tests {
         virtual_sinks: RwLock<Vec<(String, String)>>,
         reset_pids: RwLock<Vec<u32>>,
         telemetry_power: RwLock<(bool, bool)>,
+        master_spectrum_active: AtomicBool,
         exclusive_active: AtomicBool,
     }
 
@@ -2977,6 +2983,7 @@ mod tests {
                 virtual_sinks: RwLock::new(Vec::new()),
                 reset_pids: RwLock::new(Vec::new()),
                 telemetry_power: RwLock::new((false, false)),
+                master_spectrum_active: AtomicBool::new(false),
                 exclusive_active: AtomicBool::new(false),
             }
         }
@@ -3111,6 +3118,10 @@ mod tests {
 
         fn set_telemetry_power_mode(&self, eco_mode: bool, ui_hidden: bool) {
             *self.telemetry_power.write() = (eco_mode, ui_hidden);
+        }
+
+        fn set_master_spectrum_active(&self, active: bool) {
+            self.master_spectrum_active.store(active, Ordering::Relaxed);
         }
     }
 
@@ -5131,6 +5142,11 @@ mod tests {
         let (svc, audio) = make_service(MixerState::default_studio());
         svc.set_telemetry_power_mode(true, true);
         assert_eq!(*audio.telemetry_power.read(), (true, true));
+        assert!(!audio.master_spectrum_active.load(Ordering::Relaxed));
+        svc.set_master_spectrum_active(true);
+        assert!(audio.master_spectrum_active.load(Ordering::Relaxed));
+        svc.set_master_spectrum_active(false);
+        assert!(!audio.master_spectrum_active.load(Ordering::Relaxed));
 
         let mut rx = svc.subscribe_events();
         let vm = svc.set_voicemeeter_mode(true).unwrap();

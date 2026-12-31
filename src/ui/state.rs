@@ -189,6 +189,27 @@ pub(crate) fn should_poll_potato_sessions(
         && layout == MixerLayout::Vertical
 }
 
+/// True when any visible UI surface currently displays the master 32-band FFT spectrum.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_compute_master_spectrum(
+    mini_mode: bool,
+    onboarding_open: bool,
+    ui_hidden: bool,
+    active_page: NavPage,
+    simple_mixer: bool,
+    voicemeeter_mode: bool,
+    potato_studio_dock: bool,
+    potato_spectrum_source: SpectrumSource,
+) -> bool {
+    if mini_mode || onboarding_open || ui_hidden || active_page != NavPage::Mixer || simple_mixer {
+        return false;
+    }
+    if voicemeeter_mode && potato_studio_dock {
+        return potato_spectrum_source == SpectrumSource::Master;
+    }
+    true
+}
+
 /// Immediately updates cached per-app session volumes on the UI snapshot for zero-latency drags.
 pub(crate) fn apply_optimistic_session_volume(
     sessions: &mut [EndpointAppSession],
@@ -235,6 +256,86 @@ pub(crate) fn toggle_optimistic_session_mute(
         }
     }
     Some(next)
+}
+
+/// True when the visible mixer has exactly one mic/hardware capture input and two output mixes
+/// (e.g. a single FIFINE hardware input with `A1` and `B1` in Potato, with no app or extra inputs).
+pub(crate) fn is_simple_mixer_auto(state: &MixerState) -> bool {
+    if state.visible_mix_count() != 2 {
+        return false;
+    }
+    let mut visible = state.channels.iter().filter(|c| !c.hidden);
+    let Some(only) = visible.next() else {
+        return false;
+    };
+    if visible.next().is_some() {
+        return false;
+    }
+    crate::ui::pages::effects::is_hardware_input_channel(only)
+        && !matches!(
+            only.source,
+            AudioSource::Application { .. }
+                | AudioSource::LoopbackDevice { .. }
+                | AudioSource::DefaultSystemLoopback
+        )
+}
+
+/// Resolves the active Simple Mixer state from persisted preference (`None` = Auto,
+/// `Some(true)` = Simple, `Some(false)` = Full) without mutating mixer layout or routing.
+pub(crate) fn resolve_simple_mixer_active(preference: Option<bool>, state: &MixerState) -> bool {
+    preference.unwrap_or_else(|| is_simple_mixer_auto(state))
+}
+
+/// Resolves the active Effects channel using the same fallback order as `active_effects_channel`.
+pub(crate) fn resolve_active_effects_channel(
+    state: &MixerState,
+    effects_channel: Option<ChannelId>,
+    selected_channel: Option<ChannelId>,
+) -> Option<&ChannelState> {
+    effects_channel
+        .and_then(|id| state.channels.iter().find(|c| c.id == id))
+        .or_else(|| selected_channel.and_then(|id| state.channels.iter().find(|c| c.id == id)))
+        .or_else(|| state.channels.first())
+}
+
+/// Resolves whether Effects should show the Mic tab (`true`) or Audio tab (`false`).
+/// An explicit override applies only while it still matches the active channel id and its
+/// hardware-input classification.
+pub(crate) fn resolve_effects_mic_tab(
+    active: Option<&ChannelState>,
+    tab_override: Option<(ChannelId, bool, bool)>,
+) -> bool {
+    let Some(ch) = active else {
+        return false;
+    };
+    let default_mic = crate::ui::pages::effects::is_hardware_input_channel(ch);
+    match tab_override {
+        Some((oid, orig_mic, chosen_mic)) if oid == ch.id && orig_mic == default_mic => chosen_mic,
+        _ => default_mic,
+    }
+}
+
+/// Toggles mic cleanup (noise suppression + noise gate) as one control while preserving
+/// user-tuned strengths and unrelated DSP stages. Returns `true` when cleanup is now active.
+pub(crate) fn toggle_mic_cleanup_dsp(dsp: &mut DspChainConfig) -> bool {
+    let active = !dsp.dsp_bypass && (dsp.noise_suppression.enabled || dsp.noise_gate.enabled);
+    if active {
+        dsp.noise_suppression.enabled = false;
+        dsp.noise_gate.enabled = false;
+        false
+    } else {
+        dsp.dsp_bypass = false;
+        dsp.noise_suppression.enabled = true;
+        dsp.noise_gate.enabled = true;
+        if !dsp.noise_suppression.strength.is_finite() || dsp.noise_suppression.strength <= 0.01 {
+            dsp.noise_suppression.strength = 0.65;
+        }
+        true
+    }
+}
+
+fn channels_match_ids(a: &[ChannelState], b: &[ChannelState]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.id == y.id)
 }
 
 /// Main GPUI studio console entity.
@@ -284,6 +385,7 @@ pub struct MixerView {
     ui_hidden: Rc<Cell<bool>>,
     ui_hidden_flag: Arc<AtomicBool>,
     ui_visibility_notify: Arc<tokio::sync::Notify>,
+    suppress_wake_until: Rc<Cell<Option<web_time::Instant>>>,
     pub(crate) diagnostic_banner_dismissed: bool,
     pub(crate) support_banner_visible: bool,
     pub(crate) separating_apps: bool,
@@ -350,6 +452,8 @@ pub struct MixerView {
 
     // Effects & VST/CLAP plugin rack
     pub(crate) effects_channel: Option<ChannelId>,
+    /// Explicit Mic/Audio tab choice scoped to `(channel_id, channel_was_mic, chosen_mic_tab)`.
+    effects_tab_override: Option<(ChannelId, bool, bool)>,
     pub(crate) selected_eq_band: usize,
     pub(crate) plugin_catalog: Option<Vec<PluginDescriptor>>,
     pub(crate) plugin_picker_open: bool,
@@ -476,6 +580,7 @@ impl MixerView {
         let ui_hidden = Rc::new(Cell::new(initial_hidden));
         let ui_hidden_flag = Arc::new(AtomicBool::new(initial_hidden));
         let ui_visibility_notify = Arc::new(tokio::sync::Notify::new());
+        let suppress_wake_until = Rc::new(Cell::new(None));
 
         let meter_store = cx.new(|_| {
             let mut store = MeterStore::new(meters, initial_palette);
@@ -486,6 +591,7 @@ impl MixerView {
                 ui_hidden.clone(),
                 ui_hidden_flag.clone(),
                 ui_visibility_notify.clone(),
+                suppress_wake_until.clone(),
             );
             store
         });
@@ -493,7 +599,7 @@ impl MixerView {
         service.set_telemetry_power_mode(settings.low_resource_mode, initial_hidden);
 
         // Single zero-idle-poll listener awaiting domain broadcasts and active meter updates.
-        // Incoming 60 Hz meter updates notify ONLY `meter_store` (mounted leaf meter & spectrum
+        // Incoming ~30 Hz meter updates notify ONLY `meter_store` (mounted leaf meter & spectrum
         // canvases), so `MixerView::render` never runs on meter ticks — zero full-window DOM
         // rebuilds, zero hover/click flicker, and zero D3D11 frames when hidden or silent.
         let mut event_rx = service.subscribe_events();
@@ -568,6 +674,7 @@ impl MixerView {
                             None
                         };
                         let alive = this.update(cx, |view, cx| {
+                            view.sync_master_spectrum_active();
                             if view.recorder.is_recording && view._rec_task.is_none() {
                                 view.sync_recorder_timer(cx);
                             }
@@ -626,10 +733,18 @@ impl MixerView {
                         }
                         let eco = eco_mode_for_events.get();
                         let min_interval = match (eco, tier) {
-                            (true, crate::ui::WindowRenderTier::Background) => Duration::from_millis(150),
-                            (true, crate::ui::WindowRenderTier::Foreground) => Duration::from_millis(66),
-                            (false, crate::ui::WindowRenderTier::Background) => Duration::from_millis(48),
-                            (false, crate::ui::WindowRenderTier::Foreground) => Duration::from_millis(14),
+                            (true, crate::ui::WindowRenderTier::Background) => {
+                                Duration::from_millis(200)
+                            }
+                            (true, crate::ui::WindowRenderTier::Foreground) => {
+                                Duration::from_millis(83)
+                            }
+                            (false, crate::ui::WindowRenderTier::Background) => {
+                                Duration::from_millis(100)
+                            }
+                            (false, crate::ui::WindowRenderTier::Foreground) => {
+                                Duration::from_millis(33)
+                            }
                             (_, crate::ui::WindowRenderTier::Hidden) => unreachable!(),
                         };
                         if last_meter_notify.elapsed() < min_interval {
@@ -717,6 +832,7 @@ impl MixerView {
             ui_hidden,
             ui_hidden_flag,
             ui_visibility_notify,
+            suppress_wake_until,
             diagnostic_banner_dismissed: false,
             support_banner_visible,
             separating_apps: false,
@@ -766,6 +882,7 @@ impl MixerView {
             flashing_pad_id: None,
             pad_flash_nonce: 0,
             effects_channel: selected_channel,
+            effects_tab_override: None,
             selected_eq_band: 0,
             plugin_catalog,
             plugin_picker_open: false,
@@ -824,6 +941,7 @@ impl MixerView {
         view.refresh_endpoint_sessions(cx);
         view.sync_sessions_poll_timer(cx);
         view.sync_selected_spectrum_channel();
+        view.sync_master_spectrum_active();
         view.sync_meter_store(cx);
         view
     }
@@ -855,6 +973,62 @@ impl MixerView {
 
     pub(crate) fn is_pro(&self) -> bool {
         self.prefs.ui_mode == UiMode::Pro
+    }
+
+    /// Whether the Mixer should display the simplified layout (`None` = Auto, `Some(true)` = Simple, `Some(false)` = Full).
+    pub(crate) fn simple_mixer_active(&self) -> bool {
+        resolve_simple_mixer_active(self.settings.simple_mixer, &self.state)
+    }
+
+    /// Persisted Simple Mixer override: `None` = Auto (default), `Some(true)` = Simple, `Some(false)` = Full.
+    pub(crate) fn simple_mixer_preference(&self) -> Option<bool> {
+        self.settings.simple_mixer
+    }
+
+    /// Updates and persists the Simple Mixer override without modifying channels, mixes, layout, or routing.
+    pub(crate) fn set_simple_mixer_preference(
+        &mut self,
+        value: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.simple_mixer != value {
+            self.settings.simple_mixer = value;
+            self.save_user_settings();
+            self.sync_master_spectrum_active();
+            cx.notify();
+        }
+    }
+
+    /// Whether the Effects page should display the Mic tab (`true`) or Audio tab (`false`).
+    pub(crate) fn effects_mic_tab(&self) -> bool {
+        resolve_effects_mic_tab(
+            resolve_active_effects_channel(
+                &self.state,
+                self.effects_channel,
+                self.selected_channel,
+            ),
+            self.effects_tab_override,
+        )
+    }
+
+    /// Explicitly switches the Effects Mic/Audio tab for the active channel without changing DSP or selection.
+    pub(crate) fn set_effects_mic_tab(&mut self, mic: bool, cx: &mut Context<Self>) {
+        let Some(ch) = resolve_active_effects_channel(
+            &self.state,
+            self.effects_channel,
+            self.selected_channel,
+        ) else {
+            return;
+        };
+        let next = Some((
+            ch.id,
+            crate::ui::pages::effects::is_hardware_input_channel(ch),
+            mic,
+        ));
+        if self.effects_tab_override != next {
+            self.effects_tab_override = next;
+            cx.notify();
+        }
     }
 
     /// Resolved output device ID currently driving `A1` (primary listening mix), falling back to Windows default.
@@ -928,9 +1102,35 @@ impl MixerView {
         {
             self.state.selected_spectrum_channel = want;
         }
+        self.sync_master_spectrum_active();
+    }
+
+    /// Keeps `service.set_master_spectrum_active` synced with whether any visible UI surface
+    /// currently displays the master 32-band FFT spectrum (O(1) lock-free atomic store).
+    pub(crate) fn sync_master_spectrum_active(&self) {
+        let active = should_compute_master_spectrum(
+            self.mini_mode,
+            self.onboarding.is_some(),
+            self.ui_hidden.get(),
+            self.active_page,
+            self.simple_mixer_active(),
+            self.state.master.voicemeeter_mode,
+            self.settings.potato_studio_dock,
+            self.settings.potato_spectrum_source,
+        );
+        self.service.set_master_spectrum_active(active);
     }
 
     pub(crate) fn select_effects_channel(&mut self, id: ChannelId, cx: &mut Context<Self>) {
+        let prev_active = resolve_active_effects_channel(
+            &self.state,
+            self.effects_channel,
+            self.selected_channel,
+        )
+        .map(|c| c.id);
+        if prev_active != Some(id) {
+            self.effects_tab_override = None;
+        }
         self.effects_channel = Some(id);
         self.selected_channel = Some(id);
         self.sync_selected_spectrum_channel();
@@ -958,9 +1158,15 @@ impl MixerView {
                     self.recordings = list_recordings(&self.recordings_dir());
                 }
                 NavPage::Effects => {
-                    if self.effects_channel.is_none() {
-                        self.effects_channel = self.selected_channel;
+                    if let Some(sel) = self
+                        .selected_channel
+                        .filter(|id| self.channel(*id).is_some())
+                    {
+                        self.effects_channel = Some(sel);
+                    } else if self.effects_channel.is_none() {
+                        self.effects_channel = self.state.channels.first().map(|c| c.id);
                     }
+                    self.effects_tab_override = None;
                     if self.plugin_catalog.is_none()
                         && !self.scanning_plugins
                         && !self.plugin_auto_scanned
@@ -988,8 +1194,14 @@ impl MixerView {
     pub(crate) fn open_effects_for_channel(&mut self, id: ChannelId, cx: &mut Context<Self>) {
         self.selected_channel = Some(id);
         self.effects_channel = Some(id);
-        self.navigate(NavPage::Effects, cx);
-        self.sync_selected_spectrum_channel();
+        self.effects_tab_override = None;
+        if self.active_page == NavPage::Effects {
+            self.sync_selected_spectrum_channel();
+            self.sync_meter_store(cx);
+            cx.notify();
+        } else {
+            self.navigate(NavPage::Effects, cx);
+        }
     }
 
     pub(crate) fn is_sidebar_collapsed(&self, window: &Window) -> bool {
@@ -1042,11 +1254,59 @@ impl MixerView {
             size(px(FULL_WINDOW_WIDTH_PX), px(FULL_WINDOW_HEIGHT_PX))
         };
         crate::ui::sync_window_mini_mode(window, self.mini_mode);
+        crate::ui::sync_window_always_on_top(
+            window,
+            self.mini_mode && self.settings.mini_always_on_top,
+        );
         window.resize(target);
         self.sync_meter_visibility_flag();
         self.sync_sessions_poll_timer(cx);
         self.sync_meter_store(cx);
         cx.notify();
+    }
+
+    pub(crate) fn mini_always_on_top(&self) -> bool {
+        self.settings.mini_always_on_top
+    }
+
+    pub(crate) fn toggle_mini_always_on_top(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.settings.mini_always_on_top = !self.settings.mini_always_on_top;
+        self.save_user_settings();
+        crate::ui::sync_window_always_on_top(
+            window,
+            self.mini_mode && self.settings.mini_always_on_top,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_mini_mic_cleanup(&mut self, id: ChannelId, cx: &mut Context<Self>) {
+        self.mutate_channel_dsp(
+            id,
+            |d| {
+                toggle_mic_cleanup_dsp(d);
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn open_effects_from_mini(
+        &mut self,
+        id: ChannelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mini_mode {
+            self.toggle_mini_mode(window, cx);
+        }
+        self.open_effects_for_channel(id, cx);
+    }
+
+    /// Marks the window hidden while suppressing trailing pre-minimize/pre-hide GPUI paints
+    /// from calling `wake_telemetry_if_visible` before the async Win32 hide/minimize completes.
+    pub(crate) fn mark_window_hidden_from_user(&mut self, cx: &mut Context<Self>) {
+        self.suppress_wake_until
+            .set(Some(web_time::Instant::now() + Duration::from_millis(250)));
+        self.mark_window_hidden(cx);
     }
 
     pub(crate) fn mark_window_hidden(&mut self, cx: &mut Context<Self>) {
@@ -1058,14 +1318,17 @@ impl MixerView {
         self.cancel_recording_hotkey();
         self.service
             .set_telemetry_power_mode(self.settings.low_resource_mode, true);
+        self.sync_master_spectrum_active();
         if !was_hidden {
             self.ui_visibility_notify.notify_one();
         }
     }
 
     pub(crate) fn mark_window_visible(&mut self, cx: &mut Context<Self>) {
+        self.suppress_wake_until.set(None);
         let was_cell_hidden = self.ui_hidden.replace(false);
         let was_flag_hidden = self.ui_hidden_flag.swap(false, Ordering::AcqRel);
+        self.sync_master_spectrum_active();
         if was_cell_hidden || was_flag_hidden {
             self.service
                 .set_telemetry_power_mode(self.settings.low_resource_mode, false);
@@ -1086,7 +1349,7 @@ impl MixerView {
     }
 
     pub(crate) fn handle_minimize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.mark_window_hidden(cx);
+        self.mark_window_hidden_from_user(cx);
         if self.settings.minimize_to_tray && self.tray_available {
             crate::ui::hide_window_to_tray(window);
         } else {
@@ -1096,7 +1359,7 @@ impl MixerView {
 
     pub(crate) fn handle_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.close_to_tray && self.tray_available {
-            self.mark_window_hidden(cx);
+            self.mark_window_hidden_from_user(cx);
             crate::ui::hide_window_to_tray(window);
         } else {
             cx.quit();
@@ -1108,7 +1371,12 @@ impl MixerView {
     fn apply_event(&mut self, event: MixerEvent) {
         match event {
             MixerEvent::StateUpdated { state, .. } => {
+                let channels_replaced = !channels_match_ids(&self.state.channels, &state.channels);
                 self.state = *state;
+                if channels_replaced {
+                    self.effects_channel = None;
+                    self.effects_tab_override = None;
+                }
                 self.engine_status = self.service.engine_status();
                 self.sound_pads = self.service.sound_pads();
                 if let Ok(profiles) = self.service.list_profiles() {
@@ -1135,8 +1403,13 @@ impl MixerView {
                 self.state.channels.retain(|c| c.id != channel_id);
             }
             MixerEvent::ChannelsReordered { .. } | MixerEvent::ProfileActivated { .. } => {
+                let is_profile = matches!(event, MixerEvent::ProfileActivated { .. });
                 self.state = self.service.state_snapshot();
                 self.profiles = self.service.list_profiles().unwrap_or_default();
+                if is_profile {
+                    self.effects_channel = None;
+                    self.effects_tab_override = None;
+                }
             }
             MixerEvent::MasterUpdated { revision, master } => {
                 self.state.revision = revision;
@@ -1447,6 +1720,8 @@ impl MixerView {
     ) {
         let had_state = summary.imported_mixer_state;
         if had_state {
+            self.effects_channel = None;
+            self.effects_tab_override = None;
             flush_mixer_state(&self.service, &default_state_path());
         }
         if let Some(settings) = backup.settings {
@@ -1487,6 +1762,8 @@ impl MixerView {
         self.settings.pro_mode = pro;
         self.prefs.ui_mode = if pro { UiMode::Pro } else { UiMode::Simple };
         self.apps_modal_channel = None;
+        self.effects_channel = None;
+        self.effects_tab_override = None;
         self.popover = None;
         self.focused_field = None;
         self.cancel_recording_hotkey();
@@ -1566,6 +1843,7 @@ impl MixerView {
                 .should_show(current_unix_secs());
 
         self.popover = None;
+        self.effects_tab_override = None;
         self.apps_modal_channel = None;
         self.focused_field = None;
         self.cancel_recording_hotkey();
@@ -1616,6 +1894,7 @@ impl MixerView {
     }
 
     fn ensure_valid_selection(&mut self) {
+        let prev_effects = self.effects_channel;
         let valid = self
             .selected_channel
             .is_some_and(|id| self.state.channels.iter().any(|c| c.id == id && !c.hidden));
@@ -1624,9 +1903,24 @@ impl MixerView {
         }
         if self
             .effects_channel
-            .is_some_and(|id| !self.state.channels.iter().any(|c| c.id == id))
+            .is_none_or(|id| !self.state.channels.iter().any(|c| c.id == id))
         {
             self.effects_channel = self.selected_channel;
+        }
+        if self.effects_channel != prev_effects {
+            self.effects_tab_override = None;
+        } else if let Some((oid, orig_mic, _)) = self.effects_tab_override {
+            let active = resolve_active_effects_channel(
+                &self.state,
+                self.effects_channel,
+                self.selected_channel,
+            );
+            let still_valid = active.is_some_and(|ch| {
+                ch.id == oid && crate::ui::pages::effects::is_hardware_input_channel(ch) == orig_mic
+            });
+            if !still_valid {
+                self.effects_tab_override = None;
+            }
         }
         if let Some((id, _)) = self.fx_sheet {
             if !self.state.channels.iter().any(|c| c.id == id) {
@@ -1676,8 +1970,12 @@ impl MixerView {
         .unwrap_or(p.accent);
         let eco = self.eco_mode.get();
         self.meter_store.update(cx, |store, cx| {
+            let epoch_before = store.visual_epoch;
             store.set_eco_mode(eco);
             store.sync_visuals(p, master_accent, eq_accent);
+            if store.visual_epoch == epoch_before {
+                store.bump_visual_epoch();
+            }
             cx.notify();
         });
     }
@@ -1715,9 +2013,18 @@ impl MixerView {
 
     pub(crate) fn sync_meter_visibility_flag(&self) {
         self.ui_shows_meters.set(self.shows_meters());
+        self.sync_master_spectrum_active();
     }
 
     fn sync_telemetry_visibility(&self) {
+        if self.suppress_wake_until.get().is_some()
+            && crate::ui::components::live_meters::is_wake_suppressed(
+                &self.suppress_wake_until,
+                web_time::Instant::now(),
+            )
+        {
+            return;
+        }
         if (self.ui_hidden.get() || self.ui_hidden_flag.load(Ordering::Acquire))
             && crate::ui::window_render_tier(self.window_hwnd.get())
                 != crate::ui::WindowRenderTier::Hidden
@@ -1726,6 +2033,7 @@ impl MixerView {
             let was_flag_hidden = self.ui_hidden_flag.swap(false, Ordering::AcqRel);
             self.service
                 .set_telemetry_power_mode(self.eco_mode.get(), false);
+            self.sync_master_spectrum_active();
             if was_flag_hidden {
                 self.ui_visibility_notify.notify_one();
             }
@@ -1975,6 +2283,8 @@ impl MixerView {
     pub(crate) fn select_channel(&mut self, id: ChannelId, cx: &mut Context<Self>) {
         if self.selected_channel != Some(id) {
             self.selected_channel = Some(id);
+            self.effects_channel = Some(id);
+            self.effects_tab_override = None;
             self.sync_selected_spectrum_channel();
             self.sync_meter_store(cx);
             cx.notify();
@@ -1993,6 +2303,8 @@ impl MixerView {
         let res = self.service.create_app_channel(app);
         if let Some(created) = self.commit(res, cx) {
             self.selected_channel = Some(created.id);
+            self.effects_channel = Some(created.id);
+            self.effects_tab_override = None;
             let msg = match &created.source {
                 AudioSource::Application {
                     isolated_device_name: Some(sink),
@@ -2027,6 +2339,8 @@ impl MixerView {
         });
         if let Some(created) = self.commit(res, cx) {
             self.selected_channel = Some(created.id);
+            self.effects_channel = Some(created.id);
+            self.effects_tab_override = None;
         }
     }
 
@@ -3444,6 +3758,8 @@ impl MixerView {
         self.mix_list_filter = MixKindFilter::All;
         self.diagnostic_banner_dismissed = false;
         self.page_nonce = self.page_nonce.wrapping_add(1);
+        self.effects_channel = None;
+        self.effects_tab_override = None;
         self.ensure_valid_selection();
         self.save_user_settings();
         flush_mixer_state(&self.service, &state_path);
@@ -3509,6 +3825,8 @@ impl MixerView {
         self.mix_list_filter = MixKindFilter::All;
         self.diagnostic_banner_dismissed = false;
         self.page_nonce = self.page_nonce.wrapping_add(1);
+        self.effects_channel = None;
+        self.effects_tab_override = None;
         self.ensure_valid_selection();
         self.save_user_settings();
         flush_mixer_state(&self.service, &state_path);
@@ -3785,6 +4103,8 @@ impl MixerView {
                     view.settings.pro_mode = true;
                     view.popover = None;
                     view.apps_modal_channel = None;
+                    view.effects_channel = None;
+                    view.effects_tab_override = None;
                     view.focused_field = None;
                     view.save_user_settings();
                     flush_mixer_state(&view.service, &state_path);
@@ -3998,6 +4318,9 @@ impl MixerView {
             self.settings.pro_mode = pro;
             self.prefs.ui_mode = if pro { UiMode::Pro } else { UiMode::Simple };
             self.apps_modal_channel = None;
+            self.effects_channel = None;
+            self.effects_tab_override = None;
+            self.ensure_valid_selection();
             self.mix_list_filter = MixKindFilter::All;
             self.sync_dual_output_to_service();
             self.save_user_settings();
@@ -4033,6 +4356,10 @@ impl MixerView {
                 self.settings.voicemeeter_mode = true;
                 self.settings.set_mixer_layout(MixerLayout::Vertical);
                 self.apps_modal_channel = None;
+                self.effects_channel = None;
+                self.effects_tab_override = None;
+                self.ensure_valid_selection();
+                self.sync_meter_store(cx);
                 self.save_user_settings();
                 flush_mixer_state(&self.service, &state_path);
                 self.refresh_endpoint_sessions(cx);
@@ -4046,6 +4373,10 @@ impl MixerView {
             self.settings.voicemeeter_mode = false;
             self.settings.set_mixer_layout(MixerLayout::Matrix);
             self.apps_modal_channel = None;
+            self.effects_channel = None;
+            self.effects_tab_override = None;
+            self.ensure_valid_selection();
+            self.sync_meter_store(cx);
             self.save_user_settings();
             self.sync_dual_output_to_service();
             flush_mixer_state(&self.service, &state_path);
@@ -4628,9 +4959,13 @@ impl MixerView {
     pub(crate) fn open_fx(&mut self, id: ChannelId, cx: &mut Context<Self>) {
         self.popover = None;
         self.selected_channel = Some(id);
+        self.effects_channel = Some(id);
+        self.effects_tab_override = None;
         self.sheet_nonce = self.sheet_nonce.wrapping_add(1);
         self.reset_fx_sheet_scroll();
         self.fx_sheet = Some((id, FxTab::Easy));
+        self.sync_selected_spectrum_channel();
+        self.sync_meter_store(cx);
         cx.notify();
     }
 
@@ -5869,6 +6204,238 @@ mod tests {
     }
 
     #[test]
+    fn simple_mixer_auto_matches_single_mic_with_two_mixes_only() {
+        let make_ch = |name: &str, kind: ChannelKind, source: AudioSource, hidden: bool| {
+            let mut ch = ChannelState::from_config(
+                ChannelConfig {
+                    name: name.into(),
+                    kind,
+                    input_device_id: None,
+                    color_accent: None,
+                    source: Some(source),
+                },
+                0,
+            );
+            ch.hidden = hidden;
+            ch
+        };
+
+        // Screenshot scenario: Potato mode with FIFINE HW Input 1 visible and A1/B1 visible only.
+        let mut potato_single = MixerState::voicemeeter_potato_preset(&[]);
+        potato_single.channels = vec![
+            make_ch(
+                "FIFINE HW Input 1",
+                ChannelKind::Aux,
+                AudioSource::InputDevice {
+                    device_id: "fifine-usb".into(),
+                },
+                false,
+            ),
+            make_ch("HW Input 2", ChannelKind::Aux, AudioSource::None, true),
+            make_ch(
+                "VAIO · System",
+                ChannelKind::System,
+                AudioSource::DefaultSystemLoopback,
+                true,
+            ),
+        ];
+        potato_single.custom_mixes.clear();
+        potato_single.mix_order = vec![MixColumnId::Monitor, MixColumnId::Stream];
+        assert!(is_simple_mixer_auto(&potato_single));
+        assert!(resolve_simple_mixer_active(None, &potato_single));
+        assert!(!resolve_simple_mixer_active(Some(false), &potato_single));
+        assert!(resolve_simple_mixer_active(Some(true), &potato_single));
+
+        // Extra visible app or unassigned input disables Auto Simple.
+        let mut with_app = potato_single.clone();
+        with_app.channels.push(make_ch(
+            "Spotify",
+            ChannelKind::Aux,
+            AudioSource::Application {
+                process_name: "Spotify.exe".into(),
+                pid: None,
+                isolated_device_id: None,
+                isolated_device_name: None,
+            },
+            false,
+        ));
+        assert!(!is_simple_mixer_auto(&with_app));
+        assert!(resolve_simple_mixer_active(Some(true), &with_app));
+
+        // Single visible app, system loopback, unassigned Aux, or Mic re-sourced to an app stays Full.
+        for (name, kind, src) in [
+            (
+                "Spotify",
+                ChannelKind::Aux,
+                AudioSource::Application {
+                    process_name: "Spotify.exe".into(),
+                    pid: None,
+                    isolated_device_id: None,
+                    isolated_device_name: None,
+                },
+            ),
+            (
+                "System",
+                ChannelKind::System,
+                AudioSource::DefaultSystemLoopback,
+            ),
+            (
+                "Loopback",
+                ChannelKind::Aux,
+                AudioSource::LoopbackDevice {
+                    device_id: "vaio-1".into(),
+                },
+            ),
+            ("HW Input 2", ChannelKind::Aux, AudioSource::None),
+            (
+                "Mic as App",
+                ChannelKind::Mic,
+                AudioSource::Application {
+                    process_name: "Discord.exe".into(),
+                    pid: None,
+                    isolated_device_id: None,
+                    isolated_device_name: None,
+                },
+            ),
+        ] {
+            let mut st = potato_single.clone();
+            st.channels = vec![make_ch(name, kind, src, false)];
+            assert!(
+                !is_simple_mixer_auto(&st),
+                "{name} should not auto-simplify"
+            );
+        }
+
+        // Standard Mic + 2 mixes auto-simplifies; 1 mix or 3 mixes does not.
+        let mut mic_only = potato_single.clone();
+        mic_only.master.voicemeeter_mode = false;
+        mic_only.channels = vec![make_ch(
+            "Mic",
+            ChannelKind::Mic,
+            AudioSource::DefaultInput,
+            false,
+        )];
+        assert!(is_simple_mixer_auto(&mic_only));
+
+        let mut one_mix = mic_only.clone();
+        one_mix.master.hide_stream_mix = true;
+        assert!(!is_simple_mixer_auto(&one_mix));
+
+        let full_potato = MixerState::voicemeeter_potato_preset(&[]);
+        assert!(!is_simple_mixer_auto(&full_potato));
+        assert!(resolve_simple_mixer_active(Some(true), &full_potato));
+        assert!(!resolve_simple_mixer_active(None, &full_potato));
+
+        let mut empty = potato_single;
+        empty.channels.clear();
+        assert!(!is_simple_mixer_auto(&empty));
+    }
+
+    #[test]
+    fn effects_mic_tab_defaults_tracks_overrides_and_resets_stale_state() {
+        let make_ch = |name: &str, kind: ChannelKind, source: AudioSource| {
+            ChannelState::from_config(
+                ChannelConfig {
+                    name: name.into(),
+                    kind,
+                    input_device_id: None,
+                    color_accent: None,
+                    source: Some(source),
+                },
+                0,
+            )
+        };
+
+        let mic = make_ch("Mic 1", ChannelKind::Mic, AudioSource::DefaultInput);
+        let hw_aux = make_ch(
+            "FIFINE HW Input 1",
+            ChannelKind::Aux,
+            AudioSource::InputDevice {
+                device_id: "fifine-usb".into(),
+            },
+        );
+        let app = make_ch(
+            "Spotify",
+            ChannelKind::Aux,
+            AudioSource::Application {
+                process_name: "Spotify.exe".into(),
+                pid: None,
+                isolated_device_id: None,
+                isolated_device_name: None,
+            },
+        );
+        let sys = make_ch(
+            "System",
+            ChannelKind::System,
+            AudioSource::DefaultSystemLoopback,
+        );
+
+        let mut state = MixerState::default_studio();
+        state.channels = vec![mic.clone(), hw_aux.clone(), app.clone(), sys.clone()];
+
+        // Empty state falls back safely.
+        let empty = MixerState {
+            channels: Vec::new(),
+            ..state.clone()
+        };
+        assert_eq!(resolve_active_effects_channel(&empty, None, None), None);
+        assert!(!resolve_effects_mic_tab(None, None));
+
+        // Defaults follow hardware mic vs playback/app source & kind logic.
+        assert!(resolve_effects_mic_tab(Some(&mic), None));
+        assert!(resolve_effects_mic_tab(Some(&hw_aux), None));
+        assert!(!resolve_effects_mic_tab(Some(&app), None));
+        assert!(!resolve_effects_mic_tab(Some(&sys), None));
+
+        // Explicit tab switch works for the same channel without changing channel/DSP.
+        let mic_to_audio = Some((mic.id, true, false));
+        assert!(!resolve_effects_mic_tab(Some(&mic), mic_to_audio));
+        let app_to_mic = Some((app.id, false, true));
+        assert!(resolve_effects_mic_tab(Some(&app), app_to_mic));
+
+        // Switching to a different channel ignores stale override and uses new channel's default.
+        assert!(!resolve_effects_mic_tab(Some(&app), mic_to_audio));
+        assert!(resolve_effects_mic_tab(Some(&hw_aux), app_to_mic));
+
+        // Flipping source/kind on the same channel id invalidates the stale override.
+        let mut flipped = hw_aux;
+        flipped.source = AudioSource::Application {
+            process_name: "Discord.exe".into(),
+            pid: None,
+            isolated_device_id: None,
+            isolated_device_name: None,
+        };
+        assert!(!resolve_effects_mic_tab(
+            Some(&flipped),
+            Some((flipped.id, true, true))
+        ));
+
+        // Active channel fallback order: effects_channel -> selected_channel -> first().
+        assert_eq!(
+            resolve_active_effects_channel(&state, Some(app.id), Some(mic.id)).map(|c| c.id),
+            Some(app.id)
+        );
+        assert_eq!(
+            resolve_active_effects_channel(&state, None, Some(sys.id)).map(|c| c.id),
+            Some(sys.id)
+        );
+        assert_eq!(
+            resolve_active_effects_channel(&state, Some(ChannelId::new()), Some(app.id))
+                .map(|c| c.id),
+            Some(app.id)
+        );
+        assert_eq!(
+            resolve_active_effects_channel(&state, None, Some(ChannelId::new())).map(|c| c.id),
+            Some(mic.id)
+        );
+
+        assert!(channels_match_ids(&state.channels, &state.channels));
+        let mut reordered = state.channels.clone();
+        reordered.swap(0, 1);
+        assert!(!channels_match_ids(&state.channels, &reordered));
+    }
+
+    #[test]
     fn folder_source_label_normalizes_legacy_app_folders() {
         assert_eq!(
             folder_source_label(Path::new(r"C:\Users\Test\AppData\Local\AudLink")),
@@ -5884,5 +6451,178 @@ mod tests {
             "Audiorist"
         );
         assert_eq!(folder_source_label(Path::new(r"D:\Backups\MyMix")), "MyMix");
+    }
+
+    #[test]
+    fn toggle_mic_cleanup_dsp_handles_bypass_defaults_and_preserves_tuning() {
+        let mut dsp = DspChainConfig::default();
+        dsp.noise_suppression.enabled = false;
+        dsp.noise_suppression.strength = 0.0;
+        dsp.noise_gate.enabled = false;
+        dsp.noise_gate.threshold_db = -38.5;
+        dsp.eq.enabled = true;
+        dsp.compressor.enabled = true;
+        dsp.compressor.threshold_db = -14.0;
+        dsp.dsp_bypass = true;
+
+        // Turning on from off clears bypass, enables NR + gate, seeds 0.65 when <= 0.01, preserves tuning.
+        assert!(toggle_mic_cleanup_dsp(&mut dsp));
+        assert!(!dsp.dsp_bypass);
+        assert!(dsp.noise_suppression.enabled);
+        assert!(dsp.noise_gate.enabled);
+        assert!((dsp.noise_suppression.strength - 0.65).abs() < f32::EPSILON);
+        assert!((dsp.noise_gate.threshold_db - (-38.5)).abs() < f32::EPSILON);
+        assert!(dsp.eq.enabled);
+        assert!(dsp.compressor.enabled);
+        assert!((dsp.compressor.threshold_db - (-14.0)).abs() < f32::EPSILON);
+
+        // Non-finite strength also resets to 0.65.
+        dsp.noise_suppression.enabled = false;
+        dsp.noise_gate.enabled = false;
+        dsp.noise_suppression.strength = f32::NAN;
+        assert!(toggle_mic_cleanup_dsp(&mut dsp));
+        assert!((dsp.noise_suppression.strength - 0.65).abs() < f32::EPSILON);
+
+        // Turning off disables both NR and gate without touching other stages or tuning.
+        dsp.noise_suppression.strength = 0.42;
+        assert!(!toggle_mic_cleanup_dsp(&mut dsp));
+        assert!(!dsp.noise_suppression.enabled);
+        assert!(!dsp.noise_gate.enabled);
+        assert!((dsp.noise_suppression.strength - 0.42).abs() < f32::EPSILON);
+        assert!(dsp.eq.enabled);
+        assert!(dsp.compressor.enabled);
+
+        // Re-enabling preserves user-tuned non-zero strength.
+        assert!(toggle_mic_cleanup_dsp(&mut dsp));
+        assert!((dsp.noise_suppression.strength - 0.42).abs() < f32::EPSILON);
+
+        // Re-enabling when dsp_bypass is true clears bypass and keeps NR + gate enabled.
+        dsp.dsp_bypass = true;
+        assert!(toggle_mic_cleanup_dsp(&mut dsp));
+        assert!(!dsp.dsp_bypass);
+        assert!(dsp.noise_suppression.enabled);
+        assert!(dsp.noise_gate.enabled);
+        assert!((dsp.noise_suppression.strength - 0.42).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn master_spectrum_gate_covers_every_visible_and_hidden_surface() {
+        // Full Wave Link Matrix/Vertical/Horizontal Mixer shows the master spectrum.
+        assert!(should_compute_master_spectrum(
+            false,
+            false,
+            false,
+            NavPage::Mixer,
+            false,
+            false,
+            false,
+            SpectrumSource::Master,
+        ));
+        assert!(should_compute_master_spectrum(
+            false,
+            false,
+            false,
+            NavPage::Mixer,
+            false,
+            false,
+            true,
+            SpectrumSource::Selected,
+        ));
+
+        // Simple Mixer, Mini Mode, Effects/other pages, Onboarding, and Hidden suppress it.
+        assert!(!should_compute_master_spectrum(
+            false,
+            false,
+            false,
+            NavPage::Mixer,
+            true,
+            false,
+            false,
+            SpectrumSource::Master,
+        ));
+        assert!(!should_compute_master_spectrum(
+            true,
+            false,
+            false,
+            NavPage::Mixer,
+            false,
+            false,
+            false,
+            SpectrumSource::Master,
+        ));
+        assert!(!should_compute_master_spectrum(
+            false,
+            false,
+            false,
+            NavPage::Effects,
+            false,
+            false,
+            false,
+            SpectrumSource::Master,
+        ));
+        assert!(!should_compute_master_spectrum(
+            false,
+            false,
+            false,
+            NavPage::Recorder,
+            false,
+            false,
+            false,
+            SpectrumSource::Master,
+        ));
+        assert!(!should_compute_master_spectrum(
+            false,
+            true,
+            false,
+            NavPage::Mixer,
+            false,
+            false,
+            false,
+            SpectrumSource::Master,
+        ));
+        assert!(!should_compute_master_spectrum(
+            false,
+            false,
+            true,
+            NavPage::Mixer,
+            false,
+            false,
+            false,
+            SpectrumSource::Master,
+        ));
+
+        // Potato with Studio Dock on follows Studio Dock spectrum source (Master vs Selected).
+        assert!(should_compute_master_spectrum(
+            false,
+            false,
+            false,
+            NavPage::Mixer,
+            false,
+            true,
+            true,
+            SpectrumSource::Master,
+        ));
+        assert!(!should_compute_master_spectrum(
+            false,
+            false,
+            false,
+            NavPage::Mixer,
+            false,
+            true,
+            true,
+            SpectrumSource::Selected,
+        ));
+
+        // Potato without Studio Dock renders the right-rack mini master spectrum.
+        assert!(should_compute_master_spectrum(
+            false,
+            false,
+            false,
+            NavPage::Mixer,
+            false,
+            true,
+            false,
+            SpectrumSource::Selected,
+        ));
     }
 }

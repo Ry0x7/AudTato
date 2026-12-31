@@ -6,8 +6,8 @@
 use crate::domain::models::{
     db_to_linear, AudioEngineConfig, AudioSource, AuditionMode, BananaBus, BusState, ChannelId,
     ChannelKind, DspChainConfig, InputChannelMode, IntellipanConfig, LimiterConfig, MasterBusState,
-    MeterReading, MeterSnapshot, MixId, MixMeter, MixerState, OutputBus, SpectrumData,
-    MAX_CHANNELS, MAX_CUSTOM_MIXES,
+    MeterReading, MeterSnapshot, MixId, MixMeter, MixerState, OutputBus, SidechainDuckConfig,
+    SpectrumData, MAX_CHANNELS, MAX_CUSTOM_MIXES,
 };
 use crate::dsp::{
     mono_downmix, ChannelDspProcessor, Intellipan, Limiter, SpectrumAnalyzer, StereoMeter,
@@ -142,6 +142,26 @@ fn duck_exp_coeff(ms: f32, sample_rate: u32) -> f32 {
     (-1.0f32 / samples).exp()
 }
 
+/// Control-rate cached sidechain ducking coefficients so audio blocks never invoke `powf`/`exp`.
+#[derive(Debug, Clone, Copy)]
+struct DuckCoeffs {
+    threshold_linear: f32,
+    depth_gain: f32,
+    attack_coeff: f32,
+    release_coeff: f32,
+}
+
+impl DuckCoeffs {
+    fn from_config(cfg: &SidechainDuckConfig, sample_rate: u32) -> Self {
+        Self {
+            threshold_linear: db_to_linear(cfg.threshold_db),
+            depth_gain: db_to_linear(-cfg.depth_db.clamp(1.0, 24.0)),
+            attack_coeff: duck_exp_coeff(cfg.attack_ms, sample_rate),
+            release_coeff: duck_exp_coeff(cfg.release_ms, sample_rate),
+        }
+    }
+}
+
 #[inline]
 fn block_is_zero(l: &[f32], r: &[f32]) -> bool {
     l.iter().all(|&x| x == 0.0) && r.iter().all(|&x| x == 0.0)
@@ -224,6 +244,7 @@ pub struct AudioMixerEngine {
     mic_duck_env: Vec<f32>,
     duck_env: [f32; MAX_CHANNELS],
     duck_gain_lin: [f32; MAX_CHANNELS],
+    duck_coeffs: [DuckCoeffs; MAX_CHANNELS],
     any_duck_enabled: bool,
     // Flattened per-channel control targets (updated by `set_state`, control rate).
     channel_ids: Vec<Option<ChannelId>>,
@@ -264,7 +285,9 @@ pub struct AudioMixerEngine {
     pan_l: [f32; MAX_CHANNELS],
     pan_r: [f32; MAX_CHANNELS],
     master_spectrum: SpectrumAnalyzer,
+    master_spectrum_was_active: bool,
     selected_spectrum: Option<Box<SpectrumAnalyzer>>,
+    selected_spectrum_was_active: bool,
     selected_spectrum_channel: Option<ChannelId>,
     aux: [AuxBus; 3],
     custom: Vec<AuxBus>,
@@ -321,6 +344,8 @@ impl AudioMixerEngine {
             mic_duck_env: vec![0.0; frames],
             duck_env: [0.0; MAX_CHANNELS],
             duck_gain_lin: [1.0; MAX_CHANNELS],
+            duck_coeffs: [DuckCoeffs::from_config(&SidechainDuckConfig::default(), sr);
+                MAX_CHANNELS],
             any_duck_enabled: false,
             channel_ids: vec![None; MAX_CHANNELS],
             channel_source_active: [false; MAX_CHANNELS],
@@ -359,7 +384,9 @@ impl AudioMixerEngine {
             pan_l: [1.0; MAX_CHANNELS],
             pan_r: [1.0; MAX_CHANNELS],
             master_spectrum: SpectrumAnalyzer::new(sr),
+            master_spectrum_was_active: false,
             selected_spectrum: None,
+            selected_spectrum_was_active: false,
             selected_spectrum_channel: None,
             aux: AUX_BUSES.map(|_| AuxBus::new(sr, frames)),
             custom: (0..MAX_CUSTOM_MIXES)
@@ -414,6 +441,9 @@ impl AudioMixerEngine {
         self.smooth_coeff = gain_smooth_coeff(sr);
         for p in &mut self.dsp {
             p.set_sample_rate(sr);
+        }
+        for i in 0..MAX_CHANNELS {
+            self.duck_coeffs[i] = DuckCoeffs::from_config(&self.dsp_configs[i].sidechain_duck, sr);
         }
         self.monitor_limiter.set_config(&SAFETY_LIMITER, sr);
         self.stream_limiter.set_config(&SAFETY_LIMITER, sr);
@@ -525,6 +555,8 @@ impl AudioMixerEngine {
                 self.dsp[i].reset();
                 self.dsp[i].update_config(&ch.dsp_chain);
                 self.dsp_configs[i] = ch.dsp_chain;
+                self.duck_coeffs[i] =
+                    DuckCoeffs::from_config(&ch.dsp_chain.sidechain_duck, self.sample_rate);
                 self.intellipan[i].reset();
                 self.intellipan[i].set_config(&ch.intellipan, self.sample_rate);
                 self.intellipan_silent_frames[i] = 0;
@@ -547,6 +579,8 @@ impl AudioMixerEngine {
                 if self.dsp_configs[i] != ch.dsp_chain {
                     self.dsp[i].update_config(&ch.dsp_chain);
                     self.dsp_configs[i] = ch.dsp_chain;
+                    self.duck_coeffs[i] =
+                        DuckCoeffs::from_config(&ch.dsp_chain.sidechain_duck, self.sample_rate);
                 }
                 if *self.intellipan[i].config() != ch.intellipan {
                     self.intellipan[i].set_config(&ch.intellipan, self.sample_rate);
@@ -614,6 +648,8 @@ impl AudioMixerEngine {
                 self.dsp[i].reset();
                 self.dsp[i].update_config(&DspChainConfig::default());
                 self.dsp_configs[i] = DspChainConfig::default();
+                self.duck_coeffs[i] =
+                    DuckCoeffs::from_config(&SidechainDuckConfig::default(), self.sample_rate);
                 self.intellipan[i].reset();
                 self.intellipan[i].set_config(&IntellipanConfig::default(), self.sample_rate);
                 self.intellipan_silent_frames[i] = 0;
@@ -632,6 +668,7 @@ impl AudioMixerEngine {
         self.master = state.master.clone();
         if self.selected_spectrum_channel != state.selected_spectrum_channel {
             self.selected_spectrum_channel = state.selected_spectrum_channel;
+            self.selected_spectrum_was_active = false;
             if state.selected_spectrum_channel.is_some() {
                 if let Some(spec) = self.selected_spectrum.as_mut() {
                     spec.reset();
@@ -827,12 +864,14 @@ impl AudioMixerEngine {
             stream_l,
             stream_r,
             spectrum_hop,
+            spectrum_hop,
             snapshot_out,
             ActiveSinkMask::all(),
         );
     }
 
-    /// Zero-allocation real-time core mix with explicit active-sink pruning.
+    /// Zero-allocation real-time core mix with explicit active-sink pruning and independent
+    /// master vs. selected-channel FFT spectrum gating.
     ///
     /// Channels and buses whose outputs are not consumed (and not needed for live meters,
     /// spectrum, sidechain ducking, or anti-feedback reference) skip DSP, plugin hosting,
@@ -845,7 +884,8 @@ impl AudioMixerEngine {
         monitor_r: &mut [f32],
         stream_l: &mut [f32],
         stream_r: &mut [f32],
-        spectrum_hop: Option<usize>,
+        master_spectrum_hop: Option<usize>,
+        selected_spectrum_hop: Option<usize>,
         snapshot_out: Option<&mut MeterSnapshot>,
         sinks: ActiveSinkMask,
     ) {
@@ -898,7 +938,7 @@ impl AudioMixerEngine {
 
         let monitor_needed = sinks.monitor_consumed || sinks.need_meters;
         let stream_needed = sinks.stream_consumed || sinks.need_meters;
-        let spectrum_needs_both = spectrum_hop.is_some()
+        let spectrum_needs_both = master_spectrum_hop.is_some()
             && self.master.dual_output_mirror_audition
             && active_audition_custom.is_none()
             && active_audition_mode == AuditionMode::Both;
@@ -960,7 +1000,7 @@ impl AudioMixerEngine {
             str_targets[i] = str_t;
             both_targets[i] = both_t;
 
-            let selected_spec = spectrum_hop.is_some()
+            let selected_spec = selected_spectrum_hop.is_some()
                 && self.channel_ids[i].is_some()
                 && self.channel_ids[i] == self.selected_spectrum_channel;
             let aux_consumed_i = self
@@ -1119,11 +1159,11 @@ impl AudioMixerEngine {
                         && self.dsp_configs[i].sidechain_duck.enabled
                         && !self.dsp_configs[i].dsp_bypass
                     {
-                        let sd = self.dsp_configs[i].sidechain_duck;
-                        let thr = db_to_linear(sd.threshold_db);
-                        let floor = db_to_linear(-sd.depth_db.clamp(1.0, 24.0));
-                        let att = duck_exp_coeff(sd.attack_ms, self.sample_rate);
-                        let rel = duck_exp_coeff(sd.release_ms, self.sample_rate);
+                        let dc = self.duck_coeffs[i];
+                        let thr = dc.threshold_linear;
+                        let floor = dc.depth_gain;
+                        let att = dc.attack_coeff;
+                        let rel = dc.release_coeff;
                         let mut env = self.duck_env[i];
                         let mut g = self.duck_gain_lin[i];
                         if env > 1e-6
@@ -1148,7 +1188,7 @@ impl AudioMixerEngine {
                             };
                         }
                     }
-                    if spectrum_hop.is_some()
+                    if selected_spectrum_hop.is_some()
                         && self.channel_ids[i].is_some()
                         && self.channel_ids[i] == self.selected_spectrum_channel
                     {
@@ -1252,9 +1292,12 @@ impl AudioMixerEngine {
                 } else {
                     self.dsp[i].process_block(scratch_l, scratch_r);
                 }
-                // Scoped strictly to this channel's plugin step (lock-free when no plugins are active).
-                if let (Some(rack), Some(id)) = (self.plugin_rack.as_ref(), self.channel_ids[i]) {
-                    rack.try_process_channel(id, scratch_l, scratch_r);
+                // Scoped strictly to this channel's plugin step (skip lookup on pluginless channels).
+                if has_active_plugin {
+                    if let (Some(rack), Some(id)) = (self.plugin_rack.as_ref(), self.channel_ids[i])
+                    {
+                        rack.try_process_channel(id, scratch_l, scratch_r);
+                    }
                 }
                 // Isolate this channel before ducking/metering/bus summing so one misbehaving
                 // DSP stage or plugin can never NaN-wipe or spike other channels on a shared bus.
@@ -1270,11 +1313,11 @@ impl AudioMixerEngine {
                     } else if self.dsp_configs[i].sidechain_duck.enabled
                         && !self.dsp_configs[i].dsp_bypass
                     {
-                        let sd = self.dsp_configs[i].sidechain_duck;
-                        let thr = db_to_linear(sd.threshold_db);
-                        let floor = db_to_linear(-sd.depth_db.clamp(1.0, 24.0));
-                        let att = duck_exp_coeff(sd.attack_ms, self.sample_rate);
-                        let rel = duck_exp_coeff(sd.release_ms, self.sample_rate);
+                        let dc = self.duck_coeffs[i];
+                        let thr = dc.threshold_linear;
+                        let floor = dc.depth_gain;
+                        let att = dc.attack_coeff;
+                        let rel = dc.release_coeff;
                         let mut env = self.duck_env[i];
                         let mut g = self.duck_gain_lin[i];
                         let mut min_g = 1.0f32;
@@ -1303,7 +1346,7 @@ impl AudioMixerEngine {
                     }
                 }
                 let scratch_has_audio = !block_is_zero(scratch_l, scratch_r);
-                if spectrum_hop.is_some()
+                if selected_spectrum_hop.is_some()
                     && self.channel_ids[i].is_some()
                     && self.channel_ids[i] == self.selected_spectrum_channel
                 {
@@ -1832,7 +1875,8 @@ impl AudioMixerEngine {
             self.prev_speaker_ref_zeroed = true;
         }
 
-        if let Some(hop) = spectrum_hop {
+        if let Some(hop) = master_spectrum_hop {
+            self.master_spectrum_was_active = true;
             let (spec_l, spec_r, spec_known_zero): (&[f32], &[f32], bool) =
                 if !self.master.dual_output_mirror_audition {
                     (
@@ -1871,11 +1915,22 @@ impl AudioMixerEngine {
                 self.master_spectrum.push_block(spec_l, spec_r);
                 self.master_spectrum.update_if_ready(hop);
             }
+        } else if self.master_spectrum_was_active {
+            self.master_spectrum.reset();
+            self.master_spectrum_was_active = false;
+        }
+        if let Some(hop) = selected_spectrum_hop {
             if selected_fed {
+                self.selected_spectrum_was_active = true;
                 if let Some(spec) = self.selected_spectrum.as_mut() {
                     spec.update_if_ready(hop);
                 }
             }
+        } else if self.selected_spectrum_was_active {
+            if let Some(spec) = self.selected_spectrum.as_mut() {
+                spec.reset();
+            }
+            self.selected_spectrum_was_active = false;
         }
 
         self.total_samples += n as u64;
@@ -1906,12 +1961,12 @@ impl AudioMixerEngine {
                     });
                 }
             }
-            out.master_spectrum = if spectrum_hop.is_some() {
+            out.master_spectrum = if master_spectrum_hop.is_some() {
                 self.master_spectrum.snapshot()
             } else {
                 SpectrumData::default()
             };
-            out.selected_spectrum = if selected_fed && spectrum_hop.is_some() {
+            out.selected_spectrum = if selected_fed && selected_spectrum_hop.is_some() {
                 self.selected_spectrum
                     .as_ref()
                     .map_or_else(SpectrumData::default, |s| s.snapshot())
@@ -2782,6 +2837,7 @@ mod tests {
                 &mut sr,
                 None,
                 None,
+                None,
                 tray_mask,
             );
         }
@@ -2811,6 +2867,7 @@ mod tests {
                 &mut sl,
                 &mut sr,
                 None,
+                None,
                 Some(&mut snap),
                 meter_mask,
             );
@@ -2837,6 +2894,7 @@ mod tests {
                 &mut mr,
                 &mut sl,
                 &mut sr,
+                None,
                 None,
                 None,
                 stream_mask,
@@ -2889,6 +2947,7 @@ mod tests {
                 &mut sr,
                 None,
                 None,
+                None,
                 tray_mask,
             );
         }
@@ -2901,6 +2960,7 @@ mod tests {
                 &mut mr,
                 &mut sl,
                 &mut sr,
+                None,
                 None,
                 None,
                 tray_mask,
@@ -2972,5 +3032,169 @@ mod tests {
             "stream R peak {}",
             peak(&sr)
         );
+    }
+
+    #[test]
+    fn master_spectrum_stays_idle_when_disabled_while_selected_spectrum_updates() {
+        let mut state = MixerState::empty();
+        let ch = chan("Tone", ChannelKind::Music, 0);
+        let ch_id = ch.id;
+        state.channels = vec![ch];
+        state.selected_spectrum_channel = Some(ch_id);
+
+        let mut engine = AudioMixerEngine::new(48_000, 256);
+        engine.set_state(&state);
+        assert!(engine.master_spectrum.is_settled_floor());
+
+        let mut ml = vec![0.0f32; 256];
+        let mut mr = vec![0.0f32; 256];
+        let mut sl = vec![0.0f32; 256];
+        let mut sr = vec![0.0f32; 256];
+        let mut snap = MeterSnapshot::default();
+        let tone_block = |blk: usize| -> Vec<f32> {
+            (0..256)
+                .map(|i| {
+                    let t = (blk * 256 + i) as f32 / 48_000.0;
+                    (2.0 * std::f32::consts::PI * 1_000.0 * t).sin() * 0.5
+                })
+                .collect()
+        };
+
+        // Master spectrum disabled (`None`), selected spectrum active (`Some(256)`):
+        // master FFT stays untouched at settled floor while selected EQ backdrop tracks 1 kHz.
+        for blk in 0..16 {
+            let tone = tone_block(blk);
+            engine.process_block_into_with_sinks(
+                &[(&tone, &tone)],
+                &mut ml,
+                &mut mr,
+                &mut sl,
+                &mut sr,
+                None,
+                Some(256),
+                Some(&mut snap),
+                ActiveSinkMask::all(),
+            );
+        }
+        let peak_band = |spec: &SpectrumData| {
+            spec.bands_db
+                .iter()
+                .copied()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+                .unwrap()
+        };
+        assert!(
+            engine.master_spectrum.is_settled_floor(),
+            "master spectrum must perform zero FFT work while disabled"
+        );
+        assert_eq!(snap.master_spectrum, SpectrumData::default());
+        let (s_idx, s_db) = peak_band(&snap.selected_spectrum);
+        assert!((850.0..=1_200.0).contains(&crate::dsp::band_center_hz(s_idx)));
+        assert!(
+            s_db > -15.0,
+            "selected spectrum must still update, got {s_db}"
+        );
+
+        // Enabling master spectrum starts tracking immediately.
+        for blk in 16..32 {
+            let tone = tone_block(blk);
+            engine.process_block_into_with_sinks(
+                &[(&tone, &tone)],
+                &mut ml,
+                &mut mr,
+                &mut sl,
+                &mut sr,
+                Some(256),
+                Some(256),
+                Some(&mut snap),
+                ActiveSinkMask::all(),
+            );
+        }
+        assert!(!engine.master_spectrum.is_settled_floor());
+        let (m_idx, m_db) = peak_band(&snap.master_spectrum);
+        assert!((850.0..=1_200.0).contains(&crate::dsp::band_center_hz(m_idx)));
+        assert!(m_db > -15.0);
+
+        // Disabling master spectrum again resets analyzer state so no stale peaks linger.
+        let tone = tone_block(32);
+        engine.process_block_into_with_sinks(
+            &[(&tone, &tone)],
+            &mut ml,
+            &mut mr,
+            &mut sl,
+            &mut sr,
+            None,
+            Some(256),
+            Some(&mut snap),
+            ActiveSinkMask::all(),
+        );
+        assert!(engine.master_spectrum.is_settled_floor());
+        assert_eq!(snap.master_spectrum, SpectrumData::default());
+    }
+
+    #[test]
+    fn cached_ducking_coeffs_match_formula_and_update_on_reconfigure() {
+        let mut state = MixerState::empty();
+        let mut game = chan("Game", ChannelKind::Game, 0);
+        game.set_route(BananaBus::A1, true);
+        let cfg = SidechainDuckConfig {
+            enabled: true,
+            depth_db: 12.0,
+            threshold_db: -28.0,
+            attack_ms: 4.0,
+            release_ms: 80.0,
+        };
+        game.dsp_chain.sidechain_duck = cfg;
+        let mut mic = chan("Mic", ChannelKind::Mic, 1);
+        mic.set_route(BananaBus::A1, false);
+        mic.set_route(BananaBus::B1, true);
+        state.channels = vec![game, mic];
+
+        let mut engine = AudioMixerEngine::new(48_000, 256);
+        engine.set_state(&state);
+        let c48 = engine.duck_coeffs[0];
+        assert!((c48.threshold_linear - db_to_linear(-28.0)).abs() < 1e-6);
+        assert!((c48.depth_gain - db_to_linear(-12.0)).abs() < 1e-6);
+        assert!((c48.attack_coeff - duck_exp_coeff(4.0, 48_000)).abs() < 1e-6);
+        assert!((c48.release_coeff - duck_exp_coeff(80.0, 48_000)).abs() < 1e-6);
+
+        // Reconfiguring to 96 kHz refreshes cached time-constant coefficients immediately.
+        engine.reconfigure(&AudioEngineConfig {
+            sample_rate: 96_000,
+            buffer_frames: 512,
+            ..Default::default()
+        });
+        let c96 = engine.duck_coeffs[0];
+        assert!((c96.attack_coeff - duck_exp_coeff(4.0, 96_000)).abs() < 1e-6);
+        assert!((c96.release_coeff - duck_exp_coeff(80.0, 96_000)).abs() < 1e-6);
+        assert!(c96.attack_coeff > c48.attack_coeff);
+
+        // Verify cached 96 kHz coefficients drive expected ~12 dB attenuation and recovery.
+        let game_tone = vec![0.4f32; 512];
+        let silent = vec![0.0f32; 512];
+        let loud_mic = vec![0.3f32; 512];
+        let mut ml = Vec::new();
+        for _ in 0..8 {
+            ml = engine
+                .mix_block(&[(&game_tone, &game_tone), (&silent, &silent)])
+                .0;
+        }
+        assert!(ml[400] > 0.35);
+        for _ in 0..10 {
+            ml = engine
+                .mix_block(&[(&game_tone, &game_tone), (&loud_mic, &loud_mic)])
+                .0;
+        }
+        assert!(
+            ml[400] < 0.14,
+            "expected ~12 dB duck at 96 kHz, got {}",
+            ml[400]
+        );
+
+        // Updating depth_db via set_state updates cached depth_gain immediately.
+        state.channels[0].dsp_chain.sidechain_duck.depth_db = 18.0;
+        engine.set_state(&state);
+        assert!((engine.duck_coeffs[0].depth_gain - db_to_linear(-18.0)).abs() < 1e-6);
     }
 }

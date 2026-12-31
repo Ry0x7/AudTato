@@ -501,7 +501,7 @@ impl ClapPlugin {
             outputs: Vec::new(),
             _module: module,
         };
-        this.activate(sample_rate, max_block)
+        this.activate_inner(sample_rate, max_block)
             .map_err(|e| plugin_error(path, e))?;
         Ok(this)
     }
@@ -525,11 +525,14 @@ impl ClapPlugin {
         }
     }
 
-    fn activate(
+    fn activate_inner(
         &mut self,
         sample_rate: u32,
         max_block: u32,
     ) -> std::result::Result<(), &'static str> {
+        if self.active {
+            return Ok(());
+        }
         let block = max_block.clamp(1, 16_384) as usize;
         let in_ch = self.port_channels(true);
         let out_ch = self.port_channels(false);
@@ -582,7 +585,7 @@ impl ClapPlugin {
         }
     }
 
-    fn deactivate(&mut self) {
+    fn deactivate_inner(&mut self) {
         // SAFETY: live plugin; stop_processing precedes deactivate.
         unsafe {
             if self.started {
@@ -692,9 +695,22 @@ impl PluginInstance for ClapPlugin {
     }
 
     fn set_format(&mut self, sample_rate: u32, max_block: u32) -> Result<()> {
-        self.deactivate();
-        self.activate(sample_rate, max_block)
+        self.deactivate_inner();
+        self.activate_inner(sample_rate, max_block)
             .map_err(|e| plugin_error(&self.name, e))
+    }
+
+    fn is_active(&self) -> bool {
+        self.active
+    }
+
+    fn activate(&mut self, sample_rate: u32, max_block: u32) -> Result<()> {
+        self.activate_inner(sample_rate, max_block)
+            .map_err(|e| plugin_error(&self.name, e))
+    }
+
+    fn deactivate(&mut self) {
+        self.deactivate_inner();
     }
 
     fn parameters(&mut self) -> Vec<PluginParamValue> {
@@ -760,7 +776,7 @@ impl PluginInstance for ClapPlugin {
 
 impl Drop for ClapPlugin {
     fn drop(&mut self) {
-        self.deactivate();
+        self.deactivate_inner();
         // SAFETY: plugin destroyed exactly once; `module` unloads afterwards.
         unsafe { ((*self.plugin).destroy)(self.plugin) };
     }

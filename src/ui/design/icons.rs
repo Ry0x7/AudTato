@@ -50,6 +50,8 @@ pub const ARROW_DOWN: IconName = IconName::ArrowDown;
 pub const REFRESH: IconName = IconName::RefreshCw;
 pub const SEARCH: IconName = IconName::Search;
 pub const PENCIL: IconName = IconName::Pencil;
+pub const PIN: IconName = IconName::Pin;
+pub const PIN_OFF: IconName = IconName::PinOff;
 
 // --- Utility & window-control glyphs ---
 
@@ -126,6 +128,8 @@ gpui::assets::icon_assets!(
         Music,
         Pencil,
         PictureInPicture2,
+        Pin,
+        PinOff,
         Play,
         Plug,
         Plus,
@@ -239,7 +243,7 @@ mod tests {
     use super::*;
     use gpui::AssetSource;
 
-    const ALL: [IconName; 63] = [
+    const ALL: [IconName; 65] = [
         WAVE,
         HEADPHONES,
         IEM_EARPHONE,
@@ -274,6 +278,8 @@ mod tests {
         REFRESH,
         SEARCH,
         PENCIL,
+        PIN,
+        PIN_OFF,
         LINK,
         UNLINK,
         VOLUME,

@@ -1,9 +1,9 @@
 //! RNNoise (nnnoiseless) neural noise suppression with a fixed 480-sample frame ring.
 //!
-//! Adds `2 * FRAME_SIZE` samples (20 ms at 48 kHz) of latency while enabled: one frame of
-//! buffering plus RNNoise's own overlap-add frame. The dry path is delayed by the same
-//! amount so the wet/dry blend stays phase-aligned. Heavy RNNoise state (~180 KB per channel)
-//! is lazily allocated at control rate in `set_config` when enabled and freed when disabled;
+//! Adds 20 ms of latency while active, one frame of buffering plus RNNoise's own
+//! overlap-add frame. The dry path is delayed by the same amount. The 96 kHz filters
+//! add frequency-dependent phase shift. Heavy RNNoise state (~180 KB per channel)
+//! is lazily allocated at control rate in `set_config` when active and freed on bypass;
 //! `process_block` performs zero heap allocations.
 
 use nnnoiseless::DenoiseState;
@@ -14,8 +14,9 @@ use super::biquad::{sanitize_sample, Biquad, BiquadCoefficients};
 
 pub const FRAME_SIZE: usize = DenoiseState::FRAME_SIZE;
 const PCM_SCALE: f32 = 32_768.0;
-/// Difference threshold (> ~ -96 dBFS in `PCM_SCALE`) so 1-LSB dual-mono mic jitter stays mono.
-const STEREO_DIFF_THRESH: f32 = 0.5;
+/// Difference threshold (`2e-3` linear ~= -54 dBFS in `PCM_SCALE`) so 2-ch USB mic ADC
+/// noise-floor mismatch stays mono while genuine stereo engages dual-channel RNNoise.
+const STEREO_DIFF_THRESH: f32 = 2e-3 * PCM_SCALE;
 /// Consecutive mono frames (~160 ms at 48 kHz) before releasing the right-channel RNNoise pass.
 const MONO_RECOVER_FRAMES: u16 = 16;
 /// Peak threshold (< ~ -110 dBFS in `PCM_SCALE`) for deep-silence RNNoise skip.
@@ -32,11 +33,12 @@ struct NoiseSuppressorBuffers {
     dry: [[f32; 4 * FRAME_SIZE]; 2],
     pos: usize,
     dry_pos: usize,
+    mix: f32,
+    speech_gain: f32,
     /// 96 kHz 2:1 anti-aliasing / anti-imaging biquads and interpolator state.
     lp_in: [Biquad; 2],
     lp_out: [Biquad; 2],
     prev_in_lp: [f32; 2],
-    prev_wet: [f32; 2],
     half_phase: bool,
     /// True while processing independent L/R channels; clears after `MONO_RECOVER_FRAMES` mono frames.
     stereo_seen: bool,
@@ -47,7 +49,7 @@ struct NoiseSuppressorBuffers {
 }
 
 impl NoiseSuppressorBuffers {
-    fn new_primed() -> Box<Self> {
+    fn new_primed(strength: f32) -> Box<Self> {
         let lp = BiquadCoefficients::low_pass(19_500.0, 0.707, 96_000.0);
         let mut lp_in = [Biquad::new(); 2];
         let mut lp_out = [Biquad::new(); 2];
@@ -62,10 +64,11 @@ impl NoiseSuppressorBuffers {
             dry: [[0.0; 4 * FRAME_SIZE]; 2],
             pos: 0,
             dry_pos: 0,
+            mix: strength,
+            speech_gain: 1.0,
             lp_in,
             lp_out,
             prev_in_lp: [0.0; 2],
-            prev_wet: [0.0; 2],
             half_phase: false,
             stereo_seen: false,
             mono_streak: 0,
@@ -89,11 +92,11 @@ impl NoiseSuppressorBuffers {
         }
         self.pos = 0;
         self.dry_pos = 0;
+        self.speech_gain = 1.0;
         for b in self.lp_in.iter_mut().chain(self.lp_out.iter_mut()) {
             b.reset();
         }
         self.prev_in_lp = [0.0; 2];
-        self.prev_wet = [0.0; 2];
         self.half_phase = false;
         self.stereo_seen = false;
         self.mono_streak = 0;
@@ -109,6 +112,12 @@ impl NoiseSuppressorBuffers {
         for state in &mut self.states {
             state.process_frame(&mut out, &silence);
         }
+    }
+
+    #[inline]
+    fn wet_pair(&self) -> (f32, f32) {
+        let sample = |x| sanitize_sample(x / PCM_SCALE).clamp(-2.0, 2.0);
+        (sample(self.wet[0][self.pos]), sample(self.wet[1][self.pos]))
     }
 
     fn recover_if_wet_corrupt(&mut self, check_stereo: bool) -> bool {
@@ -175,7 +184,7 @@ impl NoiseSuppressorBuffers {
             }
         }
 
-        st_l.process_frame(wet_l, in_l);
+        let mut speech = st_l.process_frame(wet_l, in_l);
         if self.stereo_seen {
             if !was_stereo && self.st_r_needs_prime {
                 // Zero-allocation flush of stale right-channel overlap-add state before stereo resumes.
@@ -185,7 +194,12 @@ impl NoiseSuppressorBuffers {
                 st_r.process_frame(&mut scratch, &silence);
                 self.st_r_needs_prime = false;
             }
-            st_r.process_frame(wet_r, in_r);
+            speech = speech.max(st_r.process_frame(wet_r, in_r));
+            // The first output still belongs to the preceding mono frame. The right
+            // state was asleep then and cannot synthesize that frame's overlap.
+            if !was_stereo {
+                wet_r.copy_from_slice(wet_l);
+            }
             self.st_r_ran = true;
         } else {
             if self.st_r_ran {
@@ -194,8 +208,25 @@ impl NoiseSuppressorBuffers {
             wet_r.copy_from_slice(wet_l);
         }
 
-        let is_stereo = self.stereo_seen;
-        self.recover_if_wet_corrupt(is_stereo);
+        if self.recover_if_wet_corrupt(self.stereo_seen) {
+            return;
+        }
+
+        // RNNoise can leave stationary hiss in the wet signal. Ease down by at
+        // most 0.075 per 10 ms frame, but restore speech within one overlap.
+        // Link the channels and leave the user's dry contribution untouched.
+        let target = (0.25 + 1.25 * sanitize_sample(speech)).clamp(0.25, 1.0);
+        let end = target.max(self.speech_gain - 0.075);
+        if end != 1.0 || self.speech_gain != 1.0 {
+            let step = (end - self.speech_gain) / FRAME_SIZE as f32;
+            let [wet_l, wet_r] = &mut self.wet;
+            for (i, (l, r)) in wet_l.iter_mut().zip(wet_r).enumerate() {
+                let gain = self.speech_gain + step * (i + 1) as f32;
+                *l *= gain;
+                *r *= gain;
+            }
+            self.speech_gain = end;
+        }
     }
 }
 
@@ -247,11 +278,7 @@ impl NoiseSuppressor {
         }
         self.sample_rate_ok = new_ok;
         self.ratio_2x = new_2x;
-        if !self.sample_rate_ok {
-            self.buffers = None;
-        } else if self.enabled {
-            self.buffers = Some(NoiseSuppressorBuffers::new_primed());
-        }
+        self.reset();
     }
 
     /// Active at 48 kHz (native RNNoise rate) and 96 kHz (via anti-aliased 2:1 resampler)
@@ -278,9 +305,9 @@ impl NoiseSuppressor {
         } else {
             0.0
         };
-        if config.enabled && self.sample_rate_ok {
+        if self.is_active() {
             if self.buffers.is_none() {
-                self.buffers = Some(NoiseSuppressorBuffers::new_primed());
+                self.reset();
             }
         } else {
             self.buffers = None;
@@ -295,8 +322,8 @@ impl NoiseSuppressor {
     }
 
     pub fn reset(&mut self) {
-        if self.enabled && self.sample_rate_ok {
-            self.buffers = Some(NoiseSuppressorBuffers::new_primed());
+        if self.is_active() {
+            self.buffers = Some(NoiseSuppressorBuffers::new_primed(self.strength));
         } else {
             self.buffers = None;
         }
@@ -310,11 +337,14 @@ impl NoiseSuppressor {
         let Some(buf) = self.buffers.as_mut() else {
             return;
         };
-        let s = self.strength;
+        // Slew a full-scale strength change over 10 ms, independent of block size.
+        let step = if self.ratio_2x { 0.5 } else { 1.0 } / FRAME_SIZE as f32;
         let n = left.len().min(right.len());
         if !self.ratio_2x {
             let dry_len = 2 * FRAME_SIZE;
             for i in 0..n {
+                buf.mix += (self.strength - buf.mix).clamp(-step, step);
+                let s = buf.mix;
                 let (l, r) = (sanitize_sample(left[i]), sanitize_sample(right[i]));
                 buf.input[0][buf.pos] = (l * PCM_SCALE).clamp(-PCM_SCALE, PCM_SCALE - 1.0);
                 buf.input[1][buf.pos] = (r * PCM_SCALE).clamp(-PCM_SCALE, PCM_SCALE - 1.0);
@@ -323,8 +353,7 @@ impl NoiseSuppressor {
                 let dr = buf.dry[1][buf.dry_pos];
                 buf.dry[0][buf.dry_pos] = l;
                 buf.dry[1][buf.dry_pos] = r;
-                let wl = sanitize_sample(buf.wet[0][buf.pos] / PCM_SCALE).clamp(-2.0, 2.0);
-                let wr = sanitize_sample(buf.wet[1][buf.pos] / PCM_SCALE).clamp(-2.0, 2.0);
+                let (wl, wr) = buf.wet_pair();
                 left[i] = sanitize_sample(dl * (1.0 - s) + wl * s);
                 right[i] = sanitize_sample(dr * (1.0 - s) + wr * s);
 
@@ -341,6 +370,8 @@ impl NoiseSuppressor {
         // 96 kHz anti-aliased 2:1 downsample -> 48 kHz RNNoise -> 2x interpolated upsample.
         let dry_len = 4 * FRAME_SIZE;
         for i in 0..n {
+            buf.mix += (self.strength - buf.mix).clamp(-step, step);
+            let s = buf.mix;
             let (l, r) = (sanitize_sample(left[i]), sanitize_sample(right[i]));
             let fl = sanitize_sample(buf.lp_in[0].process(l));
             let fr = sanitize_sample(buf.lp_in[1].process(r));
@@ -351,29 +382,27 @@ impl NoiseSuppressor {
             buf.dry[1][buf.dry_pos] = r;
             buf.dry_pos = (buf.dry_pos + 1) % dry_len;
 
-            let cur_wet_l = sanitize_sample(buf.wet[0][buf.pos] / PCM_SCALE).clamp(-2.0, 2.0);
-            let cur_wet_r = sanitize_sample(buf.wet[1][buf.pos] / PCM_SCALE).clamp(-2.0, 2.0);
+            let (cur_wet_l, cur_wet_r) = buf.wet_pair();
 
+            // Interpolate forward on the odd sample. Even at a frame boundary the
+            // next wet sample is ready as soon as we submit the new input pair.
             let (wl_raw, wr_raw) = if !buf.half_phase {
                 buf.prev_in_lp = [fl, fr];
                 buf.half_phase = true;
-                (
-                    0.5 * (buf.prev_wet[0] + cur_wet_l),
-                    0.5 * (buf.prev_wet[1] + cur_wet_r),
-                )
+                (cur_wet_l, cur_wet_r)
             } else {
                 let avg_l = 0.5 * (buf.prev_in_lp[0] + fl);
                 let avg_r = 0.5 * (buf.prev_in_lp[1] + fr);
                 buf.input[0][buf.pos] = (avg_l * PCM_SCALE).clamp(-PCM_SCALE, PCM_SCALE - 1.0);
                 buf.input[1][buf.pos] = (avg_r * PCM_SCALE).clamp(-PCM_SCALE, PCM_SCALE - 1.0);
-                buf.prev_wet = [cur_wet_l, cur_wet_r];
                 buf.half_phase = false;
                 buf.pos += 1;
                 if buf.pos == FRAME_SIZE {
                     buf.pos = 0;
                     buf.run_frame();
                 }
-                (cur_wet_l, cur_wet_r)
+                let (next_l, next_r) = buf.wet_pair();
+                (0.5 * (cur_wet_l + next_l), 0.5 * (cur_wet_r + next_r))
             };
 
             let wl = sanitize_sample(buf.lp_out[0].process(wl_raw));
@@ -387,6 +416,140 @@ impl NoiseSuppressor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rms(samples: &[f32]) -> f32 {
+        (samples.iter().map(|x| x * x).sum::<f32>() / samples.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn suppresses_residual_hiss_without_ducking_voiced_harmonics() {
+        use std::f32::consts::TAU;
+
+        for sr in [48_000, 96_000] {
+            let ms = sr as usize / 1000;
+            let mut seed = 12_345_678u32;
+            let mut phase = 0.0f32;
+            // Hiss alone, then the same hiss under a moving fundamental and harmonics.
+            let input: Vec<f32> = (0..1400 * ms)
+                .map(|i| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let hiss = 0.02 * ((seed >> 9) as f32 / 4194304.0 - 1.0);
+                    let t = i as f32 / sr as f32;
+                    phase += TAU * (145.0 + 25.0 * (TAU * 3.0 * t).sin()) / sr as f32;
+                    if i < 700 * ms {
+                        return hiss;
+                    }
+                    hiss + 0.08
+                        * (phase.sin()
+                            + 0.9 * (phase * 3.0).sin()
+                            + 0.6 * (phase * 5.0).sin()
+                            + 0.4 * (phase * 11.0).sin()
+                            + 0.3 * (phase * 19.0).sin())
+                })
+                .collect();
+            let mut ns = NoiseSuppressor::new(sr);
+            ns.set_config(&NoiseSuppressionConfig {
+                enabled: true,
+                strength: 0.85,
+            });
+            let mut left = input.clone();
+            let mut right = input.clone();
+            for (l, r) in left.chunks_mut(257).zip(right.chunks_mut(257)) {
+                ns.process_block(l, r);
+            }
+            assert_eq!(left, right);
+            assert_eq!(ns.latency_samples(), 20 * ms);
+            let hiss = rms(&left[400 * ms..700 * ms]) / rms(&input[380 * ms..680 * ms]);
+            let voiced = &left[800 * ms..];
+            let dry = &input[780 * ms..1380 * ms];
+            let level = rms(voiced) / rms(dry);
+            let correlation = voiced.iter().zip(dry).map(|(a, b)| a * b).sum::<f32>()
+                / voiced.len() as f32
+                / rms(voiced)
+                / rms(dry);
+            assert!(hiss < 0.5, "{sr} Hz hiss ratio {hiss}");
+            assert!(
+                (0.90..1.05).contains(&level),
+                "{sr} Hz voiced ratio {level}"
+            );
+            assert!(correlation > 0.95, "{sr} Hz correlation {correlation}");
+        }
+    }
+
+    #[test]
+    fn live_strength_slews_and_zero_strength_discards_delayed_audio() {
+        for sr in [48_000, 96_000] {
+            let ms = sr as usize / 1000;
+            let mut ns = NoiseSuppressor::new(sr);
+            let config = |strength| NoiseSuppressionConfig {
+                enabled: true,
+                strength,
+            };
+            ns.set_config(&config(0.1));
+            // RNNoise removes DC, so the delayed dry component exposes mix discontinuities.
+            let mut left = vec![0.15; 300 * ms];
+            let mut right = left.clone();
+            ns.process_block(&mut left, &mut right);
+            let mut previous = *left.last().unwrap();
+            ns.set_config(&config(0.9));
+            left.fill(0.15);
+            right.fill(0.15);
+            ns.process_block(&mut left[..11 * ms], &mut right[..11 * ms]);
+            for &sample in &left[..11 * ms] {
+                assert!((sample - previous).abs() < 0.0005);
+                previous = sample;
+            }
+            assert!((previous - 0.015).abs() < 0.001);
+            ns.set_config(&config(0.0));
+            assert_eq!(ns.latency_samples(), 0);
+            ns.set_config(&config(0.1));
+            left.fill(0.0);
+            right.fill(0.0);
+            ns.process_block(&mut left[..20 * ms], &mut right[..20 * ms]);
+            assert!(left[..20 * ms]
+                .iter()
+                .chain(&right[..20 * ms])
+                .all(|&x| x == 0.0));
+        }
+    }
+
+    #[test]
+    fn wet_interpolation_centers_impulses_on_even_96khz_samples() {
+        let mut ns = NoiseSuppressor::new(96_000);
+        ns.set_config(&NoiseSuppressionConfig {
+            enabled: true,
+            strength: 1.0,
+        });
+        let buf = ns.buffers.as_mut().unwrap();
+        // Isolate the interpolator from the network and anti-imaging filter.
+        buf.lp_out = [Biquad::new(); 2];
+        buf.wet[0][1] = PCM_SCALE;
+        buf.wet[1][1] = -PCM_SCALE;
+        let mut l = [0.0; 5];
+        let mut r = l;
+        ns.process_block(&mut l[..3], &mut r[..3]);
+        ns.process_block(&mut l[3..], &mut r[3..]);
+        assert_eq!(l, [0.0, 0.5, 1.0, 0.5, 0.0]);
+        assert_eq!(r, [0.0, -0.5, -1.0, -0.5, 0.0]);
+    }
+
+    #[test]
+    fn switching_to_stereo_keeps_the_last_mono_overlap_in_both_ears() {
+        let mut ns = NoiseSuppressor::new(48_000);
+        ns.set_config(&NoiseSuppressionConfig {
+            enabled: true,
+            strength: 1.0,
+        });
+        let mut left: Vec<_> = (0..12 * FRAME_SIZE)
+            .map(|i| 0.2 * (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let mut right = left.clone();
+        right[10 * FRAME_SIZE..].fill(0.0);
+        ns.process_block(&mut left, &mut right);
+        let last_mono = &left[11 * FRAME_SIZE..];
+        assert!(rms(last_mono) > 0.01);
+        assert_eq!(last_mono, &right[11 * FRAME_SIZE..]);
+    }
 
     #[test]
     fn lazy_buffers_allocate_on_enable_and_free_on_disable() {
@@ -457,13 +620,13 @@ mod tests {
         };
         let mut l: Vec<f32> = (0..192_000).map(|_| 0.05 * next_noise()).collect();
         let mut r = l.clone();
-        let in_rms = (l[96_000..].iter().map(|x| x * x).sum::<f32>() / 96_000.0).sqrt();
+        let in_rms = rms(&l[96_000..]);
         for chunk_idx in (0..l.len()).step_by(512) {
             let end = (chunk_idx + 512).min(l.len());
             ns.process_block(&mut l[chunk_idx..end], &mut r[chunk_idx..end]);
         }
         assert!(l.iter().all(|s| s.is_finite()));
-        let out_rms = (l[96_000..].iter().map(|x| x * x).sum::<f32>() / 96_000.0).sqrt();
+        let out_rms = rms(&l[96_000..]);
         let atten_db = 20.0 * (out_rms / in_rms).log10();
         assert!(
             atten_db < -8.0,
@@ -656,5 +819,82 @@ mod tests {
             .iter()
             .chain(&post_r)
             .all(|&x| x.is_finite() && x.abs() <= 2.0));
+    }
+
+    #[test]
+    fn usb_mic_adc_noise_mismatch_stays_mono_and_true_stereo_transitions_cleanly() {
+        let mut ns = NoiseSuppressor::new(48_000);
+        ns.set_config(&NoiseSuppressionConfig {
+            enabled: true,
+            strength: 1.0,
+        });
+        let buf_ptr = std::ptr::from_ref(ns.buffers.as_deref().unwrap());
+
+        let mut seed = 0xCAFE_1234u32;
+        let mut next_noise = |amp: f32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (((seed >> 8) as f32 / 16_777_216.0) * 2.0 - 1.0) * amp
+        };
+
+        // 2-ch USB mic with ~1e-4 (-80 dBFS) uncorrelated L/R ADC noise mismatch stays single-channel mono.
+        for frame in 0..20 {
+            let mut l = vec![0.0f32; FRAME_SIZE];
+            let mut r = vec![0.0f32; FRAME_SIZE];
+            for i in 0..FRAME_SIZE {
+                let sample_idx = frame * FRAME_SIZE + i;
+                let voice =
+                    0.2 * (std::f32::consts::TAU * 440.0 * sample_idx as f32 / 48_000.0).sin();
+                l[i] = voice + next_noise(1e-4);
+                r[i] = voice + next_noise(1e-4);
+            }
+            ns.process_block(&mut l, &mut r);
+            assert_eq!(
+                l, r,
+                "mono RNNoise pass must output identical L/R wet audio"
+            );
+        }
+        let buf = ns.buffers.as_ref().unwrap();
+        assert!(
+            !buf.stereo_seen && !buf.st_r_ran,
+            "~1e-4 (-80 dBFS) USB mic ADC mismatch must not trigger second RNNoise neural net"
+        );
+
+        // True stereo signal (> 2e-3 divergence) engages dual-channel RNNoise cleanly,
+        // keeping the preceding mono overlap in both ears on the transition frame.
+        let mut stereo_l: Vec<f32> = (0..2 * FRAME_SIZE)
+            .map(|i| 0.25 * (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let mut stereo_r = vec![0.0f32; 2 * FRAME_SIZE];
+        ns.process_block(&mut stereo_l, &mut stereo_r);
+        assert!(ns.buffers.as_ref().unwrap().stereo_seen);
+        assert!(ns.buffers.as_ref().unwrap().st_r_ran);
+        assert_eq!(
+            &stereo_l[FRAME_SIZE..],
+            &stereo_r[FRAME_SIZE..],
+            "last mono overlap frame must stay intact in both ears on mono->stereo transition"
+        );
+
+        // Returning to 2-ch USB mic (~1e-4 ADC mismatch) relaxes cleanly back to mono after MONO_RECOVER_FRAMES.
+        for frame in 0..MONO_RECOVER_FRAMES {
+            let mut l = vec![0.0f32; FRAME_SIZE];
+            let mut r = vec![0.0f32; FRAME_SIZE];
+            for i in 0..FRAME_SIZE {
+                let voice = 0.2 * (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin();
+                l[i] = voice + next_noise(1e-4);
+                r[i] = voice + next_noise(1e-4);
+            }
+            ns.process_block(&mut l, &mut r);
+            assert!(l.iter().chain(&r).all(|x| x.is_finite() && x.abs() <= 2.0));
+            if frame + 1 < MONO_RECOVER_FRAMES {
+                assert!(ns.buffers.as_ref().unwrap().stereo_seen);
+            } else {
+                assert!(!ns.buffers.as_ref().unwrap().stereo_seen);
+            }
+        }
+        assert_eq!(
+            std::ptr::from_ref(ns.buffers.as_deref().unwrap()),
+            buf_ptr,
+            "warmed-up process_block must never reallocate RNNoise buffers"
+        );
     }
 }

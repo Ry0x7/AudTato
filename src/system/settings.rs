@@ -385,6 +385,8 @@ pub struct UserSettings {
     pub keybinds: Vec<KeybindEntry>,
     pub pro_mode: bool,
     pub mini_mode: bool,
+    #[serde(default)]
+    pub mini_always_on_top: bool,
     /// Legacy pre-0.1.5 flag, still written so older builds keep their layout.
     pub horizontal_mixer: bool,
     pub mixer_layout: MixerLayout,
@@ -417,6 +419,9 @@ pub struct UserSettings {
     pub wavelink_pro_mode: Option<bool>,
     #[serde(default)]
     pub voicemeeter_pro_mode: Option<bool>,
+    /// `None` = Auto (default), `Some(true)` = Simple mixer, `Some(false)` = Full mixer.
+    #[serde(default)]
+    pub simple_mixer: Option<bool>,
     #[serde(default)]
     pub potato_apps_display: PotatoAppsDisplay,
     pub potato_studio_dock: bool,
@@ -503,6 +508,7 @@ impl Default for UserSettings {
             keybinds: default_keybinds(),
             pro_mode: false,
             mini_mode: false,
+            mini_always_on_top: false,
             horizontal_mixer: false,
             mixer_layout: MixerLayout::Matrix,
             console_horizontal: false,
@@ -523,6 +529,7 @@ impl Default for UserSettings {
             low_resource_mode: false,
             wavelink_pro_mode: None,
             voicemeeter_pro_mode: None,
+            simple_mixer: None,
             potato_apps_display: PotatoAppsDisplay::InlineBay,
             potato_studio_dock: true,
             potato_spectrum_style: SpectrumStyle::Bars,
@@ -846,6 +853,29 @@ mod tests {
     }
 
     #[test]
+    fn simple_mixer_preference_defaults_to_auto_and_roundtrips() {
+        let empty: UserSettings = serde_json::from_str("{}").expect("empty json");
+        assert_eq!(empty.simple_mixer, None);
+
+        let legacy: UserSettings =
+            serde_json::from_str(r#"{"voicemeeter_mode": true, "pro_mode": true}"#)
+                .expect("legacy json");
+        assert_eq!(legacy.simple_mixer, None);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        for pref in [None, Some(true), Some(false)] {
+            let s = UserSettings {
+                simple_mixer: pref,
+                ..UserSettings::default()
+            };
+            save_settings(&path, &s).expect("save");
+            let loaded = load_settings(&path).expect("load");
+            assert_eq!(loaded.simple_mixer, pref);
+        }
+    }
+
+    #[test]
     fn support_prompt_schedule_and_persistence_work_cleanly() {
         assert_eq!(GITHUB_SPONSORS_URL, "https://github.com/sponsors/Ry0x7");
         assert_eq!(KOFI_URL, "https://ko-fi.com/ry0x7");
@@ -899,5 +929,25 @@ mod tests {
         save_settings(&path, &custom).expect("save");
         let loaded = load_settings(&path).expect("load");
         assert_eq!(loaded.support_prompt, custom.support_prompt);
+    }
+
+    #[test]
+    fn mini_always_on_top_defaults_false_and_roundtrips() {
+        let legacy: UserSettings =
+            serde_json::from_str(r#"{"mini_mode": true}"#).expect("legacy json missing flag");
+        assert!(legacy.mini_mode);
+        assert!(!legacy.mini_always_on_top);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let custom = UserSettings {
+            mini_mode: true,
+            mini_always_on_top: true,
+            ..UserSettings::default()
+        };
+        save_settings(&path, &custom).expect("save");
+        let loaded = load_settings(&path).expect("load");
+        assert!(loaded.mini_always_on_top);
+        assert_eq!(loaded, custom);
     }
 }

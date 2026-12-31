@@ -32,6 +32,7 @@ pub mod scanner;
 pub mod vst2;
 pub mod vst3;
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -59,6 +60,17 @@ pub trait PluginInstance: Send {
     fn set_parameter(&mut self, index: u32, normalized: f32);
     /// Editor handle for the GUI thread, `None` when the plugin has no editor.
     fn editor(&mut self) -> Option<Box<dyn PluginEditor>>;
+    /// Returns whether the plugin instance is currently active.
+    fn is_active(&self) -> bool {
+        true
+    }
+    /// Deactivates a bypassed plugin so internal worker/metering threads go idle (idempotent).
+    /// Never called concurrently with `process`.
+    fn deactivate(&mut self) {}
+    /// Re-activates a deactivated plugin for `(sample_rate, max_block)` (idempotent).
+    fn activate(&mut self, _sample_rate: u32, _max_block: u32) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Plugin GUI handle; every method is called on the editor GUI thread.
@@ -206,11 +218,59 @@ impl RackGuard<'_> {
     }
 }
 
+struct TrackedEditor {
+    inner: Box<dyn PluginEditor>,
+    slot_id: Uuid,
+    open_editors: Arc<Mutex<HashSet<Uuid>>>,
+    registered: bool,
+}
+
+impl TrackedEditor {
+    fn unregister(&mut self) {
+        if self.registered {
+            self.open_editors.lock().remove(&self.slot_id);
+            self.registered = false;
+        }
+    }
+}
+
+impl PluginEditor for TrackedEditor {
+    fn size(&mut self) -> Option<(i32, i32)> {
+        self.inner.size()
+    }
+
+    fn open(&mut self, parent: isize) -> bool {
+        let opened = self.inner.open(parent);
+        if opened && !self.registered {
+            self.open_editors.lock().insert(self.slot_id);
+            self.registered = true;
+        }
+        opened
+    }
+
+    fn idle(&mut self) {
+        self.inner.idle();
+    }
+
+    fn close(&mut self) {
+        self.inner.close();
+        self.unregister();
+    }
+}
+
+impl Drop for TrackedEditor {
+    fn drop(&mut self) {
+        self.unregister();
+    }
+}
+
 struct AppliedSlot {
     channel_id: ChannelId,
     slot: PluginSlotState,
     /// Shared with the live `RackEntry` when loaded; `None` for unloaded bypassed/skipped slots.
     enabled: Option<Arc<AtomicBool>>,
+    /// Mirrors `entry.instance.is_active()` so bypass deactivation/reactivation never drifts.
+    active: bool,
 }
 
 fn slots_exact_match(state: &MixerState, applied: &[AppliedSlot]) -> bool {
@@ -244,8 +304,13 @@ fn slot_matches_except_enabled(a: &PluginSlotState, b: &PluginSlotState) -> bool
         && *parameters == b.parameters
 }
 
-/// True when only `enabled` flags changed and every newly-enabled slot is already loaded.
-fn can_toggle_atomically(state: &MixerState, applied: &[AppliedSlot]) -> bool {
+/// True when only `enabled` flags changed and every transition can run atomically
+/// without loading, activating, or deactivating any plugin instance.
+fn can_toggle_atomically(
+    state: &MixerState,
+    applied: &[AppliedSlot],
+    mut is_editor_open: impl FnMut(Uuid) -> bool,
+) -> bool {
     let mut iter = applied.iter();
     for ch in &state.channels {
         for slot in &ch.plugins {
@@ -253,7 +318,11 @@ fn can_toggle_atomically(state: &MixerState, applied: &[AppliedSlot]) -> bool {
                 Some(a)
                     if a.channel_id == ch.id
                         && slot_matches_except_enabled(&a.slot, slot)
-                        && (!slot.enabled || a.enabled.is_some()) => {}
+                        && if slot.enabled {
+                            a.enabled.is_some() && a.active
+                        } else {
+                            a.enabled.is_none() || !a.active || is_editor_open(slot.slot_id)
+                        } => {}
                 _ => return false,
             }
         }
@@ -267,6 +336,7 @@ pub struct PluginHostManager {
     format: Mutex<(u32, u32)>,
     /// Last applied slots plus their atomic bypass flags; avoids allocations and rack locking on fast paths.
     applied: Mutex<Vec<AppliedSlot>>,
+    open_editors: Arc<Mutex<HashSet<Uuid>>>,
     editors: OnceLock<std::result::Result<editor_window::EditorThread, String>>,
 }
 
@@ -279,7 +349,23 @@ impl PluginHostManager {
             rack,
             format: Mutex::new((sample_rate.max(1), max_block.max(1))),
             applied: Mutex::new(Vec::new()),
+            open_editors: Arc::new(Mutex::new(HashSet::new())),
             editors: OnceLock::new(),
+        }
+    }
+
+    fn is_editor_open(&self, slot_id: Uuid) -> bool {
+        self.open_editors.lock().contains(&slot_id)
+    }
+
+    fn run_lifecycle<T: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T> {
+        if let Some(Ok(gui)) = self.editors.get() {
+            gui.run_on_gui(f)
+        } else {
+            Ok(f())
         }
     }
 
@@ -317,10 +403,20 @@ impl PluginHostManager {
         resilient: bool,
     ) -> Result<Vec<(ChannelId, Uuid, String)>> {
         let mut applied = self.applied.lock();
-        if slots_exact_match(state, &applied) {
+        let has_active_bypassed = applied
+            .iter()
+            .any(|a| a.enabled.is_some() && !a.slot.enabled && a.active);
+        let has_closed_bypassed = has_active_bypassed
+            && applied.iter().any(|a| {
+                a.enabled.is_some()
+                    && !a.slot.enabled
+                    && a.active
+                    && !self.is_editor_open(a.slot.slot_id)
+            });
+        if slots_exact_match(state, &applied) && !has_closed_bypassed {
             return Ok(Vec::new());
         }
-        if can_toggle_atomically(state, &applied) {
+        if can_toggle_atomically(state, &applied, |id| self.is_editor_open(id)) {
             let mut active = 0usize;
             let mut idx = 0usize;
             for ch in &state.channels {
@@ -400,59 +496,158 @@ impl PluginHostManager {
             }
         }
 
-        let mut next_applied = Vec::with_capacity(desired.len());
-        let mut active = 0usize;
+        let open_snapshot: HashSet<Uuid> = self.open_editors.lock().clone();
+        let mut to_deactivate: Vec<RackEntry> = Vec::new();
+        let mut to_activate: Vec<(RackEntry, PluginSlotState)> = Vec::new();
         let removed: Vec<RackEntry> = {
             let mut entries = self.rack.entries.lock();
             let mut pool: Vec<RackEntry> = entries.drain(..).chain(fresh).collect();
+            let mut active = 0usize;
             for (channel_id, slot) in &desired {
                 if let Some(pos) = pool.iter().position(|e| e.slot.slot_id == slot.slot_id) {
                     let mut e = pool.swap_remove(pos);
-                    for p in &slot.parameters {
-                        let old = e.slot.parameters.iter().find(|o| o.id == p.id);
-                        if old.map(|o| o.normalized) != Some(p.normalized) {
-                            e.instance.set_parameter(p.id, p.normalized);
-                        }
-                    }
                     e.channel_id = *channel_id;
-                    e.enabled.store(slot.enabled, Ordering::Release);
-                    let flag = Arc::clone(&e.enabled);
-                    e.slot = slot.clone();
-                    if slot.enabled {
+                    let currently_active = e.instance.is_active();
+                    if slot.enabled && !currently_active {
+                        e.enabled.store(false, Ordering::Release);
+                        to_activate.push((e, slot.clone()));
+                    } else if !slot.enabled
+                        && currently_active
+                        && !open_snapshot.contains(&slot.slot_id)
+                    {
+                        for p in &slot.parameters {
+                            let old = e.slot.parameters.iter().find(|o| o.id == p.id);
+                            if old.map(|o| o.normalized) != Some(p.normalized) {
+                                e.instance.set_parameter(p.id, p.normalized);
+                            }
+                        }
+                        e.enabled.store(false, Ordering::Release);
+                        e.slot = slot.clone();
+                        to_deactivate.push(e);
+                    } else {
+                        for p in &slot.parameters {
+                            let old = e.slot.parameters.iter().find(|o| o.id == p.id);
+                            if old.map(|o| o.normalized) != Some(p.normalized) {
+                                e.instance.set_parameter(p.id, p.normalized);
+                            }
+                        }
+                        let run = slot.enabled && currently_active;
+                        e.enabled.store(run, Ordering::Release);
+                        e.slot = slot.clone();
+                        if run {
+                            active += 1;
+                        }
+                        entries.push(e);
+                    }
+                }
+            }
+            self.rack.active_count.store(active, Ordering::Release);
+            pool
+        };
+
+        for e in &removed {
+            let _ = self.close_plugin_editor(e.slot.slot_id);
+        }
+
+        let mut lifecycle_err: Option<AudTatoError> = None;
+        let (deactivated, activated, activate_failures) =
+            if !to_deactivate.is_empty() || !to_activate.is_empty() || !removed.is_empty() {
+                self.run_lifecycle(move || {
+                    for e in &mut to_deactivate {
+                        e.instance.deactivate();
+                    }
+                    let mut activated = Vec::with_capacity(to_activate.len());
+                    let mut act_failures = Vec::new();
+                    for (mut e, desired_slot) in to_activate {
+                        match e.instance.activate(sr, block) {
+                            Ok(()) => {
+                                for p in &desired_slot.parameters {
+                                    let old = e.slot.parameters.iter().find(|o| o.id == p.id);
+                                    if old.map(|o| o.normalized) != Some(p.normalized) {
+                                        e.instance.set_parameter(p.id, p.normalized);
+                                    }
+                                }
+                                e.enabled.store(true, Ordering::Release);
+                                e.slot = desired_slot;
+                            }
+                            Err(err) => {
+                                e.enabled.store(false, Ordering::Release);
+                                e.slot = desired_slot;
+                                act_failures.push((
+                                    e.channel_id,
+                                    e.slot.slot_id,
+                                    e.slot.name.clone(),
+                                    err,
+                                ));
+                            }
+                        }
+                        activated.push(e);
+                    }
+                    drop(removed);
+                    (to_deactivate, activated, act_failures)
+                })?
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            };
+
+        for (ch_id, slot_id, name, err) in activate_failures {
+            if resilient {
+                warn!(
+                    channel_id = %ch_id,
+                    slot_id = %slot_id,
+                    plugin = %name,
+                    "skipping plugin slot that failed to re-activate: {err}"
+                );
+                failures.push((ch_id, slot_id, err.to_string()));
+            } else if lifecycle_err.is_none() {
+                lifecycle_err = Some(err);
+            }
+        }
+
+        let mut next_applied = Vec::with_capacity(desired.len());
+        {
+            let mut entries = self.rack.entries.lock();
+            entries.extend(deactivated);
+            entries.extend(activated);
+            entries.sort_by_key(|e| {
+                desired
+                    .iter()
+                    .position(|(_, s)| s.slot_id == e.slot.slot_id)
+                    .unwrap_or(usize::MAX)
+            });
+            let mut active = 0usize;
+            for (channel_id, slot) in &desired {
+                if let Some(e) = entries.iter().find(|e| e.slot.slot_id == slot.slot_id) {
+                    let is_active = e.instance.is_active();
+                    if e.enabled.load(Ordering::Acquire) && is_active {
                         active += 1;
                     }
-                    entries.push(e);
                     next_applied.push(AppliedSlot {
                         channel_id: *channel_id,
                         slot: slot.clone(),
-                        enabled: Some(flag),
+                        enabled: Some(Arc::clone(&e.enabled)),
+                        active: is_active,
                     });
                 } else {
                     next_applied.push(AppliedSlot {
                         channel_id: *channel_id,
                         slot: slot.clone(),
                         enabled: None,
+                        active: false,
                     });
                 }
             }
             self.rack.active_count.store(active, Ordering::Release);
-            pool
-        };
-        for e in &removed {
-            let _ = self.close_plugin_editor(e.slot.slot_id);
-        }
-        if !removed.is_empty() {
-            if let Some(Ok(gui)) = self.editors.get() {
-                let _ = gui.run_on_gui(move || drop(removed));
-            } else {
-                drop(removed);
-            }
         }
         *applied = next_applied;
+        if let Some(err) = lifecycle_err {
+            return Err(err);
+        }
         Ok(failures)
     }
 
-    /// Re-activates every instance for a new engine format (control rate).
+    /// Re-activates every currently active instance for a new engine format (control rate).
+    /// Deactivated bypassed slots stay inactive and pick up the new format when re-enabled.
     pub fn set_format(&self, sample_rate: u32, max_block: u32) -> Result<()> {
         let fmt = (sample_rate.max(1), max_block.max(1));
         *self.format.lock() = fmt;
@@ -465,31 +660,23 @@ impl PluginHostManager {
             self.rack.active_count.store(0, Ordering::Release);
             std::mem::take(&mut *entries)
         };
-        let (reconfigured, outcome) = if let Some(Ok(gui)) = self.editors.get() {
-            let (sr, blk) = fmt;
-            gui.run_on_gui(move || {
-                let mut res = Ok(());
-                for e in &mut parked {
-                    if let Err(err) = e.instance.set_format(sr, blk) {
-                        res = Err(err);
-                        break;
-                    }
-                }
-                (parked, res)
-            })?
-        } else {
+        let (sr, blk) = fmt;
+        let (reconfigured, outcome) = self.run_lifecycle(move || {
             let mut res = Ok(());
             for e in &mut parked {
-                if let Err(err) = e.instance.set_format(fmt.0, fmt.1) {
+                if !e.instance.is_active() {
+                    continue;
+                }
+                if let Err(err) = e.instance.set_format(sr, blk) {
                     res = Err(err);
                     break;
                 }
             }
             (parked, res)
-        };
+        })?;
         let active = reconfigured
             .iter()
-            .filter(|e| e.enabled.load(Ordering::Acquire))
+            .filter(|e| e.enabled.load(Ordering::Acquire) && e.instance.is_active())
             .count();
         *self.rack.entries.lock() = reconfigured;
         self.rack.active_count.store(active, Ordering::Release);
@@ -513,17 +700,55 @@ impl PluginHostManager {
     }
 
     /// Opens (or focuses) the slot's native editor window titled `AudTato — <name>`.
+    /// Re-activates a bypassed deactivated slot while keeping audio bypassed so GUI edits work.
     pub fn open_plugin_editor(&self, channel_id: ChannelId, slot_id: Uuid) -> Result<()> {
         let (title, editor) = {
+            let mut applied = self.applied.lock();
+            let inactive_entry = {
+                let mut entries = self.rack.entries.lock();
+                let pos = entries
+                    .iter()
+                    .position(|e| e.channel_id == channel_id && e.slot.slot_id == slot_id)
+                    .ok_or_else(|| AudTatoError::not_found("plugin slot", slot_id.to_string()))?;
+                if !entries[pos].instance.is_active() {
+                    Some((pos, entries.remove(pos)))
+                } else {
+                    None
+                }
+            };
+            if let Some((pos, mut entry)) = inactive_entry {
+                let (sr, block) = *self.format.lock();
+                let (entry, res) = self.run_lifecycle(move || {
+                    let res = entry.instance.activate(sr, block);
+                    (entry, res)
+                })?;
+                let is_active = entry.instance.is_active();
+                {
+                    let mut entries = self.rack.entries.lock();
+                    let idx = pos.min(entries.len());
+                    entries.insert(idx, entry);
+                }
+                if let Some(a) = applied.iter_mut().find(|a| a.slot.slot_id == slot_id) {
+                    a.active = is_active;
+                }
+                res?;
+            }
+
             let mut entries = self.rack.entries.lock();
             let entry = entries
                 .iter_mut()
                 .find(|e| e.channel_id == channel_id && e.slot.slot_id == slot_id)
                 .ok_or_else(|| AudTatoError::not_found("plugin slot", slot_id.to_string()))?;
-            let editor = entry
+            let inner = entry
                 .instance
                 .editor()
                 .ok_or_else(|| AudTatoError::validation("plugin", "this plugin has no editor"))?;
+            let editor: Box<dyn PluginEditor> = Box::new(TrackedEditor {
+                inner,
+                slot_id,
+                open_editors: Arc::clone(&self.open_editors),
+                registered: false,
+            });
             (format!("AudTato \u{2014} {}", entry.slot.name), editor)
         };
         self.editor_thread()?.open(slot_id, title, editor)
@@ -626,6 +851,7 @@ mod tests {
             channel_id: ch_id,
             slot: s.clone(),
             enabled: Some(Arc::clone(&flag)),
+            active: true,
         });
         state.channels[0].plugins.push(s);
 
@@ -636,8 +862,11 @@ mod tests {
         host.rack.try_process_channel(ch_id, &mut l, &mut r);
         assert_eq!(l, [0.5; 4]);
 
-        // Hold the rack mutex on this thread: both unchanged sync and enabled-only toggle
-        // must complete without locking `rack.entries` (otherwise this would deadlock).
+        // Hold the rack mutex on this thread: unchanged sync and atomic toggle while editor
+        // is open must complete without locking `rack.entries` (otherwise this would deadlock).
+        host.open_editors
+            .lock()
+            .insert(state.channels[0].plugins[0].slot_id);
         let _audio_lock = host.rack.entries.lock();
         state.channels[0].monitor_gain_db = -3.0;
         host.sync_state(&state).expect("unchanged fast path");
@@ -656,6 +885,198 @@ mod tests {
         host.sync_state(&state).expect("atomic re-enable fast path");
         assert!(flag.load(Ordering::Acquire));
         assert!(host.rack.has_active_plugins());
+    }
+
+    #[test]
+    fn bypass_deactivates_and_reenable_reactivates_preserving_order_and_params() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct LifecyclePlugin {
+            active: bool,
+            activations: Arc<AtomicUsize>,
+            deactivations: Arc<AtomicUsize>,
+            gain: f32,
+        }
+
+        impl PluginInstance for LifecyclePlugin {
+            fn name(&self) -> &str {
+                "Lifecycle"
+            }
+            fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+                if !self.active {
+                    return;
+                }
+                for s in left.iter_mut().chain(right.iter_mut()) {
+                    *s *= self.gain;
+                }
+            }
+            fn set_format(&mut self, _sample_rate: u32, _max_block: u32) -> Result<()> {
+                Ok(())
+            }
+            fn parameters(&mut self) -> Vec<PluginParamValue> {
+                vec![PluginParamValue {
+                    id: 0,
+                    name: "Gain".into(),
+                    normalized: self.gain,
+                }]
+            }
+            fn set_parameter(&mut self, _index: u32, normalized: f32) {
+                self.gain = normalized;
+            }
+            fn editor(&mut self) -> Option<Box<dyn PluginEditor>> {
+                None
+            }
+            fn is_active(&self) -> bool {
+                self.active
+            }
+            fn deactivate(&mut self) {
+                if self.active {
+                    self.active = false;
+                    self.deactivations.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            fn activate(&mut self, _sample_rate: u32, _max_block: u32) -> Result<()> {
+                if !self.active {
+                    self.active = true;
+                    self.activations.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            }
+        }
+
+        let host = PluginHostManager::new(48_000, 256);
+        let mut state = MixerState::default_studio();
+        let ch_id = state.channels[0].id;
+        let act_a = Arc::new(AtomicUsize::new(0));
+        let deact_a = Arc::new(AtomicUsize::new(0));
+        let s_a = slot("A", "synthetic://a", true);
+        let s_b = slot("B", "synthetic://b", true);
+        let flag_a = Arc::new(AtomicBool::new(true));
+        let flag_b = Arc::new(AtomicBool::new(true));
+
+        {
+            let mut entries = host.rack.entries.lock();
+            entries.push(RackEntry {
+                channel_id: ch_id,
+                slot: s_a.clone(),
+                enabled: Arc::clone(&flag_a),
+                instance: Box::new(LifecyclePlugin {
+                    active: true,
+                    activations: Arc::clone(&act_a),
+                    deactivations: Arc::clone(&deact_a),
+                    gain: 0.75,
+                }),
+            });
+            entries.push(RackEntry {
+                channel_id: ch_id,
+                slot: s_b.clone(),
+                enabled: Arc::clone(&flag_b),
+                instance: Box::new(GainPlugin(1.0)),
+            });
+        }
+        host.rack.active_count.store(2, Ordering::Release);
+        {
+            let mut applied = host.applied.lock();
+            applied.push(AppliedSlot {
+                channel_id: ch_id,
+                slot: s_a.clone(),
+                enabled: Some(Arc::clone(&flag_a)),
+                active: true,
+            });
+            applied.push(AppliedSlot {
+                channel_id: ch_id,
+                slot: s_b.clone(),
+                enabled: Some(Arc::clone(&flag_b)),
+                active: true,
+            });
+        }
+        state.channels[0].plugins.push(s_a.clone());
+        state.channels[0].plugins.push(s_b.clone());
+
+        // Bypass slot A while editor is closed -> must deactivate A without affecting B.
+        state.channels[0].plugins[0].enabled = false;
+        host.sync_state(&state).expect("deactivate A");
+        assert_eq!(deact_a.load(Ordering::Relaxed), 1);
+        assert_eq!(act_a.load(Ordering::Relaxed), 0);
+        assert!(!flag_a.load(Ordering::Acquire));
+        assert!(flag_b.load(Ordering::Acquire));
+        assert!(!host.applied.lock()[0].active);
+        assert_eq!(host.rack.active_count.load(Ordering::Acquire), 1);
+
+        // Format change leaves deactivated slot A inactive.
+        host.set_format(44_100, 512).expect("set_format");
+        assert_eq!(act_a.load(Ordering::Relaxed), 0);
+        assert!(!host.rack.entries.lock()[0].instance.is_active());
+
+        // Re-enable slot A -> must re-activate A, keep chain order [A, B], and preserve gain.
+        state.channels[0].plugins[0].enabled = true;
+        host.sync_state(&state).expect("reactivate A");
+        assert_eq!(act_a.load(Ordering::Relaxed), 1);
+        assert!(flag_a.load(Ordering::Acquire));
+        assert!(host.applied.lock()[0].active);
+        assert_eq!(host.rack.active_count.load(Ordering::Acquire), 2);
+        let order: Vec<Uuid> = host
+            .rack
+            .entries
+            .lock()
+            .iter()
+            .map(|e| e.slot.slot_id)
+            .collect();
+        assert_eq!(order, vec![s_a.slot_id, s_b.slot_id]);
+        let (mut l, mut r) = ([1.0f32; 4], [1.0f32; 4]);
+        host.rack.try_process_channel(ch_id, &mut l, &mut r);
+        assert_eq!(l, [0.75; 4]);
+
+        // Bypass while editor is open -> keeps A active; closing editor triggers deactivation on sync.
+        host.open_editors.lock().insert(s_a.slot_id);
+        state.channels[0].plugins[0].enabled = false;
+        host.sync_state(&state).expect("bypass with editor open");
+        assert_eq!(deact_a.load(Ordering::Relaxed), 1);
+        assert!(host.applied.lock()[0].active);
+
+        host.open_editors.lock().remove(&s_a.slot_id);
+        host.sync_state(&state)
+            .expect("deferred deactivate after editor close");
+        assert_eq!(deact_a.load(Ordering::Relaxed), 2);
+        assert!(!host.applied.lock()[0].active);
+    }
+
+    #[test]
+    fn tracked_editor_handles_duplicate_open_without_clearing_state() {
+        struct DummyEditor;
+        impl PluginEditor for DummyEditor {
+            fn size(&mut self) -> Option<(i32, i32)> {
+                Some((100, 100))
+            }
+            fn open(&mut self, _parent: isize) -> bool {
+                true
+            }
+            fn close(&mut self) {}
+        }
+
+        let open_editors = Arc::new(Mutex::new(HashSet::new()));
+        let slot_id = Uuid::new_v4();
+        let mut first = TrackedEditor {
+            inner: Box::new(DummyEditor),
+            slot_id,
+            open_editors: Arc::clone(&open_editors),
+            registered: false,
+        };
+        assert!(first.open(1));
+        assert!(open_editors.lock().contains(&slot_id));
+
+        // Dropping an unopened duplicate (focus existing window path) must not unregister `slot_id`.
+        let second = TrackedEditor {
+            inner: Box::new(DummyEditor),
+            slot_id,
+            open_editors: Arc::clone(&open_editors),
+            registered: false,
+        };
+        drop(second);
+        assert!(open_editors.lock().contains(&slot_id));
+
+        first.close();
+        assert!(!open_editors.lock().contains(&slot_id));
     }
 
     #[test]

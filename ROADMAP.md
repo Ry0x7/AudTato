@@ -7,6 +7,7 @@
 
 ## Done
 
+- **v0.4.0:** vertical studio Simple Mixer (`Auto | Simple | Full`), adaptive `400×560` Mini Mode with always-on-top pin and 1-click mic cleanup, split Mic & Audio Effects tabs with room presets and smooth 8-band EQ dragging, improved RNNoise and noise gate response, and lower idle/DSP CPU (on-demand master FFT, occlusion-aware diffed meters, batched secondary outputs, mono-first USB mic DSP, and off-RT bypassed plugin deactivation).
 - **v0.3.2:** prevents sudden loud static on Realtek/USB Exclusive outputs, auto-recovers after format changes or sleep/wake, blocks virtual-cable and mixer feedback loops, and hardens AEC, RNNoise, and VST3/CLAP hosts.
 - **v0.3.1:** much lower CPU use in the tray, zero hidden window wakeups, cleaner Audio and Voice Enhancers, and DSP/UI fixes.
 - **v0.3.0:** bring whole Voicemeeter and Wave Link 3 setups over with a review and undo, plainer words and look, just "AudTato" in Task Manager, less CPU use while minimized, the app as a demo on the website.
